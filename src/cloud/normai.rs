@@ -42,6 +42,15 @@ pub(super) async fn connect_for(
     bearer: &str,
 ) -> Result<UpstreamView, ApiError> {
     let _guard = lock_integrations(state, format!("normai:{}", user.id)).await;
+    // The workspace calls this on every load. While the account runs on Norm,
+    // minting a credential would put a second, unused endpoint next to the one
+    // Threads actually use. Switching back clears the Norm row first, so this
+    // gate never stands in the way of that path.
+    if norm::configured(state, user).await? {
+        return Err(ApiError::conflict(
+            "this account runs on Norm; switch back to NormAI from the settings page",
+        ));
+    }
     if let Some(upstream) = connected_upstream(state, user).await? {
         return Ok(upstreams::view(&upstream));
     }
@@ -128,13 +137,21 @@ async fn save_upstream(
             "UPDATE thread_defaults SET upstream_id=? WHERE id=1 AND upstream_id IS NULL",
             [&upstream.id],
         )?;
+        // Threads with no endpoint follow the same rule as the default: nobody
+        // picked one for them, so the hosted gateway adopts them. This is what
+        // makes switching an account back from Norm land on a runnable Thread
+        // rather than one that answers "configure an upstream".
+        transaction.execute(
+            "UPDATE threads SET upstream_id=? WHERE upstream_id IS NULL",
+            [&upstream.id],
+        )?;
         transaction.commit()?;
         Ok(upstreams::view(&upstream))
     })
     .await
 }
 
-fn is_normai(upstream: &Upstream) -> bool {
+pub(super) fn is_normai(upstream: &Upstream) -> bool {
     url::Url::parse(&upstream.base_url)
         .map(|url| url.host_str() == Some("normai.ntnl.io"))
         .unwrap_or(false)

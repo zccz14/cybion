@@ -45,6 +45,7 @@ mod history;
 mod linkit_notifications;
 mod machines;
 mod manual_loads;
+mod norm;
 mod normai;
 mod notes;
 mod objects;
@@ -774,11 +775,7 @@ async fn transcribe_audio(
         .await
         .map_err(|_| ApiError::unavailable("speech-to-text is temporarily unavailable"))?;
     let status = response.status();
-    let request_id = response
-        .headers()
-        .get("x-normai-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let request_id = gateway_request_id(response.headers());
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(ApiError::unavailable(transcription_rejection(
@@ -1186,6 +1183,7 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/integrations/normai", post(normai::connect))
         .route("/api/integrations/normai/rotate", post(normai::rotate))
+        .route("/api/integrations/norm", get(norm::read).put(norm::update))
         .route(
             "/api/integrations/linkit",
             get(linkit_notifications::read)
@@ -3848,17 +3846,22 @@ fn now() -> i64 {
 }
 
 /// The request ID the upstream gateway reported for one call. A gateway that
-/// fronts the upstream names the call in `x-normai-request-id` and hands the
-/// same value down the chain, so that is the ID its own audit and request-cost
-/// query answer; a provider reached directly reports only its load-balancer
-/// header. Reading either is what keeps a Thread's audit link and its settled
-/// cost addressable whichever gateway sits in front.
+/// fronts the upstream names the call in its own header and hands the same
+/// value down the chain, so that is the ID its own audit and request-cost query
+/// answer; a provider reached directly reports only its load-balancer header.
+/// Reading all three is what keeps a Thread's audit link and its settled cost
+/// addressable whichever gateway sits in front: NormAI names it
+/// `x-normai-request-id`, Norm names the same value `x-norm-request-id`.
 fn gateway_request_id(headers: &HeaderMap) -> Option<String> {
-    ["x-normai-request-id", "x-openai-lb-request-id"]
-        .iter()
-        .find_map(|name| headers.get(*name))
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+    [
+        "x-normai-request-id",
+        "x-norm-request-id",
+        "x-openai-lb-request-id",
+    ]
+    .iter()
+    .find_map(|name| headers.get(*name))
+    .and_then(|value| value.to_str().ok())
+    .map(str::to_owned)
 }
 
 fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
@@ -12222,6 +12225,10 @@ mod api_access_tests;
 #[cfg(test)]
 #[path = "cloud_schema_tests.rs"]
 mod schema_tests;
+
+#[cfg(test)]
+#[path = "cloud_norm_tests.rs"]
+mod norm_tests;
 
 #[cfg(test)]
 #[path = "cloud_normai_tests.rs"]
