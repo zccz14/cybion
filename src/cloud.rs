@@ -184,7 +184,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 65;
+const USER_SCHEMA_VERSION: i64 = 66;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2306,6 +2306,9 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     if version < 65 {
         migrate_thread_preset_use_when(&transaction)?;
     }
+    if version < 66 {
+        migrate_search_source(&transaction)?;
+    }
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS worker_calls_exe_pending ON worker_calls(created_at,id)
          WHERE status IN ('queued','delivered') OR (cancel_requested_at IS NOT NULL AND cancel_notified_at IS NULL);",
@@ -2484,6 +2487,25 @@ fn migrate_thread_preset_name(transaction: &rusqlite::Transaction<'_>) -> Result
     )?;
     if !exists {
         transaction.execute_batch("ALTER TABLE threads ADD COLUMN preset_name TEXT;")?;
+    }
+    Ok(())
+}
+
+// COMPATIBILITY: schema 65 shipped both with and without these columns.
+// The schema migration owner can retire this step when upgrades from databases
+// below 66 are no longer supported; keep the upgrade/data-preservation test.
+fn migrate_search_source(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
+    for table in ["threads", "thread_defaults"] {
+        let exists: bool = transaction.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='search_source')"),
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            transaction.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN search_source TEXT;"
+            ))?;
+        }
     }
     Ok(())
 }
@@ -2802,8 +2824,6 @@ fn migrate_user_schema_through_53(
         ("threads", "max_loaded_manuals", "INTEGER"),
         ("threads", "audio_transcription_model", "TEXT"),
         ("thread_defaults", "audio_transcription_model", "TEXT"),
-        ("threads", "search_source", "TEXT"),
-        ("thread_defaults", "search_source", "TEXT"),
         (
             "thread_defaults",
             "max_loaded_manuals",

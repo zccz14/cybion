@@ -16,6 +16,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Keep released database schemas immutable
+        env:
+          SCHEMA_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/check-schema-fixtures.py
       - uses: pnpm/action-setup@v4
         with:
           version: 10.15.0
