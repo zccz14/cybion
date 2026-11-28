@@ -74,6 +74,10 @@ export async function stubWorkspace(page: Page, options: {
       if (!["GET", "HEAD"].includes(request.method())) writes.push({ path, body: request.postDataJSON() ?? {} })
       if (path === "/api/me") return json({ user_id: profile.user_id, hosted: true, is_admin: options.admin ?? false })
       if (path === "/api/thread-defaults") return json(defaults)
+      // The Norm card reads this on every settings load. The fixture always
+      // answers "not switched": its point is the NormAI path, and a fake Norm
+      // upstream would need a second endpoint to keep coherent.
+      if (path === "/api/integrations/norm") return json({ configured: false, base_url: "https://norm.ntnl.io/v1" })
       if (path === "/api/integrations/normai") {
         if (state.connectionFails) return json({ error: "Fixture: model connection unavailable" }, 503)
         defaults.upstream_id ??= upstream.id
