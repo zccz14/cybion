@@ -889,3 +889,69 @@ fn schema_65_upgrade_adds_search_source_and_preserves_history() {
         );
     }
 }
+
+#[test]
+fn frozen_released_schemas_upgrade_to_current_columns() {
+    type Column = (String, String, bool, Option<String>, i64);
+    fn columns(connection: &Connection) -> std::collections::BTreeMap<String, Vec<Column>> {
+        let tables: Vec<String> = connection
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        tables.into_iter().map(|table| {
+            let mut fields = connection.prepare("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info(?) ORDER BY name").unwrap();
+            let fields = fields.query_map([&table], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            (table,fields)
+        }).collect()
+    }
+    let mut fresh = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut fresh).unwrap();
+    let expected = columns(&fresh);
+    let mut latest = 0;
+    for entry in std::fs::read_dir(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/user-schema"
+    ))
+    .unwrap()
+    {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+            continue;
+        }
+        let version: i64 = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+        let mut old = Connection::open_in_memory().unwrap();
+        old.execute_batch(&std::fs::read_to_string(&path).unwrap())
+            .unwrap();
+        assert_eq!(
+            old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+        ensure_user_schema(&mut old).unwrap();
+        let actual = columns(&old);
+        for (table, fields) in &expected {
+            let actual_fields = actual
+                .get(table)
+                .unwrap_or_else(|| panic!("schema {version}: missing table {table}"));
+            // Old installations may retain unused columns; every column the
+            // current code creates must exist with the same definition.
+            for field in fields {
+                assert_eq!(
+                    actual_fields.iter().find(|f| f.0 == field.0),
+                    Some(field),
+                    "schema {version}, table {table}: bump USER_SCHEMA_VERSION and add a migration; never rewrite a released fixture"
+                );
+            }
+        }
+        latest = latest.max(version);
+    }
+    assert_eq!(
+        latest, USER_SCHEMA_VERSION,
+        "add a schema-only snapshot for each new schema version"
+    );
+}
