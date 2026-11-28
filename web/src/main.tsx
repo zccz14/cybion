@@ -586,6 +586,22 @@ const copy = {
     normaiRequestError: "NormAI request failed",
     normaiFallbackUpstreams: "Fallback upstreams",
     normaiFallbackDescription: "Only needed when NormAI is unavailable. Add a Responses-compatible upstream and point threads at it to keep running.",
+    normTitle: "Norm upstream",
+    normDescription: "Point the whole account at Norm instead of the hosted NormAI gateway. Paste a consumer key created on norm.ntnl.io; every Thread moves over and NormAI is no longer used.",
+    normInUse: "Running on Norm",
+    normNotInUse: "Running on NormAI",
+    normKeyLabel: "Norm consumer key",
+    normKeyPlaceholder: "sk-norm-…",
+    normKeyDescription: "Created on norm.ntnl.io under Downstream tokens. Stored per user and never returned to the browser.",
+    normSave: "Use Norm",
+    normSaving: "Switching…",
+    normSaved: "Switched to Norm",
+    normClear: "Switch back to NormAI",
+    normClearing: "Switching back…",
+    normClearConfirm: "Switch back to NormAI? Threads running on Norm move to NormAI, and the stored Norm key is deleted.",
+    normOpenTokens: "Create a key on Norm",
+    normRequestError: "Norm request failed",
+    normaiInactiveOnNorm: "This account runs on Norm, so this credential is not used.",
     integration: "Integrations",
     apiBaseUrl: "Base URL",
     apiBaseUrlDescription: "Cybion sends model requests to this URL with /responses appended.",
@@ -908,6 +924,22 @@ const copy = {
     normaiRequestError: "NormAI 请求失败",
     normaiFallbackUpstreams: "备用上游",
     normaiFallbackDescription: "仅在 NormAI 不可用时需要。添加 Responses-compatible 上游，把线程指向它即可继续运行。",
+    normTitle: "Norm 上游",
+    normDescription: "把整个账户指向 Norm，而不是托管的 NormAI 网关。填入在 norm.ntnl.io 建的下游消费者密钥，所有线程都会切换过去，之后不再使用 NormAI。",
+    normInUse: "当前使用 Norm",
+    normNotInUse: "当前使用 NormAI",
+    normKeyLabel: "Norm 消费者密钥",
+    normKeyPlaceholder: "sk-norm-…",
+    normKeyDescription: "在 norm.ntnl.io 的「下游消费者」页创建。按用户保存，永远不会返回到浏览器。",
+    normSave: "改用 Norm",
+    normSaving: "切换中…",
+    normSaved: "已切换到 Norm",
+    normClear: "切回 NormAI",
+    normClearing: "切回中…",
+    normClearConfirm: "切回 NormAI？跑在 Norm 上的线程会移回 NormAI，已保存的 Norm 密钥会被删除。",
+    normOpenTokens: "在 Norm 创建密钥",
+    normRequestError: "Norm 请求失败",
+    normaiInactiveOnNorm: "当前账户使用 Norm，这张凭据不会被使用。",
     integration: "集成",
     apiBaseUrl: "基础地址",
     apiBaseUrlDescription: "Cybion 会在这个地址后追加 /responses 发送模型请求。",
@@ -2701,6 +2733,7 @@ function ConfigurationPage({ sdk }: { sdk: AuthMiniApi }) {
   const { session } = useAuthMini()
   return <Page title={t("configuration")} description={t("configurationDescription")}>
     <ThreadDefaultsCard key={session?.sessionId} sdk={sdk} />
+    <NormUpstreamCard key={session?.sessionId} sdk={sdk} />
     <NormaiUpstreamCard key={session?.sessionId} sdk={sdk} />
     <LinkitNotifications language={language} sessionId={session?.sessionId} request={(path, init) => api(sdk, path, init)} />
     <Card><CardHeader><CardTitle>{t("api")}</CardTitle><CardDescription>{t("apiDescription")}</CardDescription></CardHeader><CardContent><Button asChild variant="outline"><Link to="/api">{t("api")}</Link></Button></CardContent></Card>
@@ -2708,7 +2741,74 @@ function ConfigurationPage({ sdk }: { sdk: AuthMiniApi }) {
   </Page>
 }
 
+type NormView = { configured: boolean; base_url: string }
+
+const NORM_TOKENS_URL = "https://norm.ntnl.io/#/consumers"
+
+/**
+ * The account-wide switch between Norm and the hosted NormAI gateway.
+ *
+ * Norm answers the same consumption surface as NormAI, so switching is one
+ * pasted key and one upstream row — no second settings object. The card only
+ * reports which gateway the account runs on and takes the key; the row itself is
+ * the record, which is why clearing it is the whole undo.
+ */
+function NormUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
+  const { t } = useUi()
+  const client = useQueryClient()
+  const norm = useQuery({ queryKey: ["norm"], queryFn: ({ signal }) => api<NormView>(sdk, "/api/integrations/norm", { signal }) })
+  const [apiKey, setApiKey] = useState("")
+  const refresh = () => {
+    // Both cards read the same two facts: which gateway is in use, and which
+    // upstreams exist. An upstream list that lags behind the switch would show
+    // the Norm row under Fallback upstreams as just another endpoint.
+    void client.invalidateQueries({ queryKey: ["norm"] })
+    void client.invalidateQueries({ queryKey: ["upstreams"] })
+    void client.invalidateQueries({ queryKey: ["upstream-models"] })
+    void client.invalidateQueries({ queryKey: ["thread-defaults"] })
+  }
+  const save = useMutation({
+    mutationFn: () => api<NormView>(sdk, "/api/integrations/norm", { method: "PUT", body: JSON.stringify({ api_key: apiKey.trim() }) }),
+    onSuccess: () => { setApiKey(""); refresh() },
+  })
+  const clear = useMutation({
+    mutationFn: () => api<NormView>(sdk, "/api/integrations/norm", { method: "PUT", body: JSON.stringify({ api_key: "" }) }),
+    onSuccess: refresh,
+  })
+  const failed = save.error ?? clear.error
+  const configured = norm.data?.configured === true
+  const pending = save.isPending || clear.isPending
+  return <Card>
+    <CardHeader><CardTitle>{t("normTitle")}</CardTitle><CardDescription>{t("normDescription")}</CardDescription></CardHeader>
+    <CardContent className="flex flex-col gap-4">
+      {norm.error && <RequestError error={norm.error} onRetry={() => void norm.refetch()} />}
+      {norm.isLoading && <Skeleton className="h-10" />}
+      {norm.data && <div className="flex flex-wrap items-center gap-3">
+        <Badge variant={configured ? "secondary" : "outline"}>{configured ? t("normInUse") : t("normNotInUse")}</Badge>
+        <span className="font-mono text-xs text-muted-foreground">{norm.data.base_url}</span>
+        {configured && <Button size="sm" variant="outline" disabled={pending} onClick={() => { if (window.confirm(t("normClearConfirm"))) clear.mutate() }}>{clear.isPending ? <Spinner /> : <RefreshCwIcon data-icon="inline-start" />}{clear.isPending ? t("normClearing") : t("normClear")}</Button>}
+        <Button asChild size="sm" variant="outline"><a href={NORM_TOKENS_URL} target="_blank" rel="noreferrer"><ExternalLinkIcon data-icon="inline-start" />{t("normOpenTokens")}</a></Button>
+      </div>}
+      {norm.data && <form className="flex max-w-xl flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (apiKey.trim() && !pending) save.mutate() }}>
+        <FieldGroup>
+          <Field data-disabled={pending}>
+            <FieldLabel htmlFor="norm-consumer-key">{t("normKeyLabel")}</FieldLabel>
+            <FieldDescription>{t("normKeyDescription")}</FieldDescription>
+            <Input id="norm-consumer-key" type="password" autoComplete="new-password" value={apiKey} placeholder={t("normKeyPlaceholder")} disabled={pending} onChange={(event) => setApiKey(event.target.value)} />
+          </Field>
+        </FieldGroup>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button size="sm" disabled={!apiKey.trim() || pending}>{save.isPending ? <Spinner /> : <FileKey2Icon data-icon="inline-start" />}{save.isPending ? t("normSaving") : t("normSave")}</Button>
+          <p role="status" className="text-sm text-muted-foreground">{save.isSuccess && t("normSaved")}</p>
+        </div>
+      </form>}
+      {failed && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("normRequestError")}</AlertTitle><AlertDescription>{errorMessage(failed)}</AlertDescription></Alert>}
+    </CardContent>
+  </Card>
+}
+
 const NORMAI_HOST = "normai.ntnl.io"
+const NORM_HOST = "norm.ntnl.io"
 
 function isNormaiUpstream(upstream: Upstream) {
   try {
@@ -2718,10 +2818,23 @@ function isNormaiUpstream(upstream: Upstream) {
   }
 }
 
+// The Norm row is the switch, not a hand-editable endpoint: it is written only by
+// the Norm card, so it stays out of the fallback list where editing it would let
+// the two disagree.
+function isNormUpstream(upstream: Upstream) {
+  try {
+    return new URL(upstream.base_url).hostname === NORM_HOST
+  } catch {
+    return false
+  }
+}
+
 function NormaiUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
   const { t } = useUi()
   const client = useQueryClient()
   const upstreams = useQuery({ queryKey: ["upstreams"], queryFn: ({ signal }) => api<Upstream[]>(sdk, "/api/integrations/upstreams", { signal }) })
+  const norm = useQuery({ queryKey: ["norm"], queryFn: ({ signal }) => api<NormView>(sdk, "/api/integrations/norm", { signal }) })
+  const onNorm = norm.data?.configured === true
   const connected = upstreams.data?.some((upstream) => isNormaiUpstream(upstream) && upstream.api_key_configured) === true
   const refresh = (upstream: Upstream) => {
     client.setQueryData(["normai-connect", sdk.session.getState().sessionId], upstream)
@@ -2737,12 +2850,13 @@ function NormaiUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
     <CardContent className="flex flex-col gap-4">
       {upstreams.error && <RequestError error={upstreams.error} onRetry={() => void upstreams.refetch()} />}
       {upstreams.isLoading && <Skeleton className="h-10" />}
+      {onNorm && <Alert><InfoIcon /><AlertTitle>{t("normInUse")}</AlertTitle><AlertDescription>{t("normaiInactiveOnNorm")}</AlertDescription></Alert>}
       {upstreams.data && <div className="flex flex-wrap items-center gap-3">
         <Badge variant={connected ? "secondary" : "outline"}>{connected ? t("normaiConnected") : t("normaiNotConnected")}</Badge>
         <span className="font-mono text-xs text-muted-foreground">{NORMAI_HOST}</span>
         {connected
-          ? <Button size="sm" variant="outline" disabled={reissue.isPending} onClick={() => { if (window.confirm(t("normaiReissueConfirm"))) reissue.mutate() }}>{reissue.isPending ? <Spinner /> : <RefreshCwIcon data-icon="inline-start" />}{t("normaiReissue")}</Button>
-          : <Button size="sm" disabled={connect.isPending} onClick={() => connect.mutate()}>{connect.isPending ? <Spinner /> : <FileKey2Icon data-icon="inline-start" />}{t("normaiConnect")}</Button>}
+          ? <Button size="sm" variant="outline" disabled={onNorm || reissue.isPending} onClick={() => { if (window.confirm(t("normaiReissueConfirm"))) reissue.mutate() }}>{reissue.isPending ? <Spinner /> : <RefreshCwIcon data-icon="inline-start" />}{t("normaiReissue")}</Button>
+          : <Button size="sm" disabled={onNorm || connect.isPending} onClick={() => connect.mutate()}>{connect.isPending ? <Spinner /> : <FileKey2Icon data-icon="inline-start" />}{t("normaiConnect")}</Button>}
         <Button asChild size="sm" variant="outline"><a href="https://normai.ntnl.io/#/providers" target="_blank" rel="noreferrer"><ExternalLinkIcon data-icon="inline-start" />{t("normaiOpenProviders")}</a></Button>
       </div>}
       {failed && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("normaiRequestError")}</AlertTitle><AlertDescription>{errorMessage(failed)}</AlertDescription></Alert>}
@@ -2808,7 +2922,7 @@ function UpstreamsManager({ sdk }: { sdk: AuthMiniApi }) {
   const client = useQueryClient()
   const upstreams = useQuery({ queryKey: ["upstreams"], queryFn: ({ signal }) => api<Upstream[]>(sdk, "/api/integrations/upstreams", { signal }) })
   const models = useUpstreamModels(sdk)
-  const others = upstreams.data?.filter((upstream) => !isNormaiUpstream(upstream)) ?? []
+  const others = upstreams.data?.filter((upstream) => !isNormaiUpstream(upstream) && !isNormUpstream(upstream)) ?? []
   const refresh = () => {
     void client.invalidateQueries({ queryKey: ["upstreams"] })
     void client.invalidateQueries({ queryKey: ["upstream-models"] })

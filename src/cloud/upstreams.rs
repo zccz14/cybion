@@ -167,7 +167,7 @@ fn validate_base_url(value: String) -> Result<String, ApiError> {
     Ok(value)
 }
 
-fn validate_api_key(value: String) -> Result<String, ApiError> {
+pub(super) fn validate_api_key(value: String) -> Result<String, ApiError> {
     let value = value.trim().to_owned();
     if value.len() > 4096 || value.chars().any(char::is_control) {
         return Err(ApiError::bad_request(
