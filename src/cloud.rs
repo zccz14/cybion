@@ -182,7 +182,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 66;
+const USER_SCHEMA_VERSION: i64 = 67;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -841,7 +841,7 @@ async fn prepare_input_audio(
     state: &AppState,
     user: &User,
     thread: Option<&ThreadView>,
-    upstream_id: Option<&str>,
+    _upstream_id: Option<&str>,
     item: &mut Value,
 ) -> Result<(), ApiError> {
     let defaults = user_db(state, user, false, |connection| {
@@ -857,19 +857,13 @@ async fn prepare_input_audio(
             "audio input needs a speech-to-text model: pick one from GET {upstream}/models?kind=sst in the settings first",
         ));
     };
-    let upstream = match thread {
-        Some(thread) => load_thread_upstream(state, user, thread).await?,
-        None => {
-            let upstream_id = upstream_id.map(str::to_owned);
-            user_db(state, user, false, move |connection| {
-                upstreams::for_thread_id(connection, upstream_id.as_deref())
-            })
-            .await?
-            .ok_or_else(|| {
-                ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
-            })?
-        }
-    };
+    let upstream = user_db(state, user, false, |connection| {
+        upstreams::account(connection)
+    })
+    .await?
+    .ok_or_else(|| {
+        ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
+    })?;
     for (object, media_type, bytes) in stored {
         let note = match transcribe_audio(state, &upstream, bytes, &media_type, &model, None, None)
             .await
@@ -1053,7 +1047,7 @@ async fn audio_transcription_tool_output(
             keywords.join(", ")
         ));
     }
-    let upstream = match load_thread_upstream(state, user, thread).await {
+    let upstream = match load_account_endpoint(state, user).await {
         Ok(upstream) => upstream,
         Err(_) => {
             return Ok(
@@ -1869,14 +1863,10 @@ CREATE TABLE IF NOT EXISTS integration_settings (
   linkit_bot_token TEXT NOT NULL DEFAULT '',
   linkit_username TEXT NOT NULL DEFAULT '',
   linkit_language TEXT NOT NULL DEFAULT '',
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS upstreams (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  base_url TEXT NOT NULL,
-  api_key TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL,
+  -- The account's one endpoint: the Norm consumer key the user pasted and the
+  -- base URL Cybion calls with it. An empty key means the account has none.
+  norm_base_url TEXT NOT NULL DEFAULT 'https://norm.ntnl.io/v1',
+  norm_api_key TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS workers (
@@ -1984,6 +1974,51 @@ CREATE INDEX IF NOT EXISTS reasoning_audits_thread_id
 // index holding only audits that can still be asked about keeps that walk
 // proportional to what is actually owed, and `id` first keeps the order the
 // query asks for.
+/// Retires `upstreams` into the account's one endpoint, then drops it.
+///
+/// Copies before dropping, so a database that ran on an endpoint keeps the key
+/// it was configured with; `threads.upstream_id` and
+/// `thread_defaults.upstream_id` stay behind as inert legacy columns that
+/// nothing reads.
+const RETIRE_UPSTREAMS: &str = r#"
+-- Schema 67: the account's endpoint replaces the `upstreams` table.
+--
+-- Only Norm may be reached from here on, so "which endpoint does this Thread
+-- use" is no longer a choice anyone can make. What the table still holds is one
+-- fact per account -- the Norm consumer key that account runs on -- and it
+-- belongs in `integration_settings`, beside the other account credentials, not
+-- in a table with a per-Thread foreign key and a model catalog per row.
+--
+-- Priority: a Norm row (the account default first, then the most recently
+-- updated), then a NormAI row, and nothing else: a key minted for some
+-- third-party endpoint must never be transplanted into the account slot and
+-- sent to norm.ntnl.io.
+INSERT INTO integration_settings(id, updated_at)
+SELECT 1, CAST(strftime('%s','now') AS INTEGER)
+ WHERE NOT EXISTS (SELECT 1 FROM integration_settings WHERE id=1);
+WITH reachable AS (
+  SELECT u.id, u.base_url, u.api_key, u.updated_at,
+         lower(substr(u.base_url, instr(u.base_url,'://')+3)) AS authority
+    FROM upstreams u
+),
+candidate AS (
+  SELECT r.base_url, r.api_key FROM reachable r
+   WHERE r.authority IN ('norm.ntnl.io','normai.ntnl.io')
+      OR r.authority LIKE 'norm.ntnl.io/%'
+      OR r.authority LIKE 'normai.ntnl.io/%'
+   ORDER BY CASE WHEN r.authority='norm.ntnl.io' OR r.authority LIKE 'norm.ntnl.io/%' THEN 0 ELSE 1 END,
+            CASE WHEN r.id=(SELECT upstream_id FROM thread_defaults WHERE id=1) THEN 0 ELSE 1 END,
+            r.updated_at DESC, r.id
+   LIMIT 1
+)
+UPDATE integration_settings
+   SET norm_base_url=(SELECT base_url FROM candidate),
+       norm_api_key =(SELECT api_key  FROM candidate),
+       updated_at   =CAST(strftime('%s','now') AS INTEGER)
+ WHERE id=1 AND EXISTS (SELECT 1 FROM candidate);
+DROP TABLE upstreams;
+"#;
+
 const USER_COST_PENDING_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS reasoning_audits_cost_pending
   ON reasoning_audits(id DESC)
@@ -2277,6 +2312,40 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     if version > USER_SCHEMA_VERSION {
         return Err(ApiError::internal("unsupported future user schema"));
     }
+    // The account's endpoint moved out of the `upstreams` table into
+    // `integration_settings`. These columns must exist before the upgrades
+    // below run, because the oldest of them writes the legacy single
+    // configuration straight into them. A database with no
+    // `integration_settings` yet gets them from `USER_SCHEMA` further down.
+    for (name, definition) in [
+        (
+            "norm_base_url",
+            "TEXT NOT NULL DEFAULT 'https://norm.ntnl.io/v1'",
+        ),
+        ("norm_api_key", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let table: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='integration_settings')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !table {
+            break;
+        }
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('integration_settings') WHERE name=?)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            transaction
+                .execute(
+                    &format!("ALTER TABLE integration_settings ADD COLUMN {name} {definition}"),
+                    [],
+                )
+                .map_err(ApiError::internal)?;
+        }
+    }
     if version < 53 {
         migrate_user_schema_through_53(&transaction, version)?;
     }
@@ -2321,6 +2390,20 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     // later version. This one has to land on every hosted database, so it sits
     // beside the version bump where each upgrade passes.
     transaction.execute_batch(USER_COST_PENDING_INDEXES)?;
+    // Schema 67 replaced the `upstreams` table with the account's one endpoint.
+    // Probed, not version-gated: a fresh database never creates the table and
+    // the `USER_SCHEMA` batch above no longer does either, so only the probe
+    // tells a database that still carries one from a database that never did.
+    let retired: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='upstreams')",
+        [],
+        |row| row.get(0),
+    )?;
+    if retired {
+        transaction
+            .execute_batch(RETIRE_UPSTREAMS)
+            .map_err(ApiError::internal)?;
+    }
     // Schema 58 briefly carried a materialized per-Thread spend table. The spend
     // line only needed an aggregate, and a stored copy bought one saved SUM at
     // the price of DDL — which is exactly what broke the service. A derived table
@@ -3011,8 +3094,8 @@ fn migrate_user_schema_through_53(
     Ok(())
 }
 
-/// Materializes the pre-upstream single configuration into an upstream row.
-/// Runs once per database during the schema 16 upgrade.
+/// Materializes the pre-endpoint single configuration into the account's own
+/// endpoint. Runs once per database during the schema 16 upgrade.
 fn migrate_legacy_upstream(connection: &Connection) -> Result<(), ApiError> {
     let legacy: Option<(String, String, String)> = connection
         .query_row(
@@ -3037,25 +3120,12 @@ fn migrate_legacy_upstream(connection: &Connection) -> Result<(), ApiError> {
     } else {
         base_url
     };
-    let id = Uuid::now_v7().to_string();
+    // A direct UPDATE, not `upstreams::store`: this table is old enough to
+    // predate the defaults every other column now carries, so an INSERT that
+    // names only the endpoint columns would fail its NOT NULL constraints.
     connection.execute(
-        "INSERT INTO upstreams(id,name,base_url,api_key,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-        params![
-            id,
-            upstreams::name_from_base_url(&base_url),
-            base_url,
-            api_key,
-            now(),
-            now()
-        ],
-    )?;
-    connection.execute(
-        "UPDATE threads SET upstream_id=? WHERE upstream_id IS NULL",
-        [&id],
-    )?;
-    connection.execute(
-        "UPDATE thread_defaults SET upstream_id=? WHERE upstream_id IS NULL",
-        [&id],
+        "UPDATE integration_settings SET norm_base_url=?,norm_api_key=? WHERE id=1",
+        params![base_url, api_key],
     )?;
     Ok(())
 }
@@ -4056,60 +4126,34 @@ fn image_generation_model(value: String) -> Result<String, ApiError> {
     model_id(value.to_owned())
 }
 
-/// Fails unless the upstream row exists.
-fn require_upstream(connection: &Connection, id: &str) -> Result<(), ApiError> {
-    upstreams::exists(connection, id)?
-        .then_some(())
-        .ok_or_else(|| ApiError::not_found("upstream not found"))
-}
-
-/// Resolves the upstream for a new thread: the explicit choice wins, otherwise
-/// the user default. A user without any upstream cannot create a Thread.
-fn resolve_thread_upstream(
-    connection: &Connection,
-    requested: Option<String>,
-    fallback: Option<String>,
-) -> Result<String, ApiError> {
-    let id = requested.or(fallback).ok_or_else(|| {
-        ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
-    })?;
-    require_upstream(connection, &id)?;
-    Ok(id)
-}
-
-/// Resolves the endpoint a child runs on. A subcontract stays where its parent
-/// runs unless the caller names another endpoint that really exists: the
-/// endpoint is plumbing the parent already answered, so an id that is stale or
-/// copied from somewhere else is skipped instead of blocking the work. Only a
-/// branch with no usable endpoint anywhere is refused.
-fn resolve_child_upstream(
-    connection: &Connection,
-    requested: Option<String>,
-    parent: &ThreadView,
-    default: Option<String>,
-) -> Result<String, ApiError> {
-    for candidate in [requested, parent.upstream_id.clone(), default]
-        .into_iter()
-        .flatten()
-    {
-        if upstreams::exists(connection, &candidate)? {
-            return Ok(candidate);
-        }
+/// Fails unless the account has an endpoint to run on. There is exactly one
+/// per account, so there is nothing to choose between and nothing to name.
+fn require_upstream(connection: &Connection) -> Result<(), ApiError> {
+    if upstreams::has_account(connection)? {
+        return Ok(());
     }
     Err(ApiError::conflict(
         "connect Norm first: paste a consumer key in Personal settings",
     ))
 }
 
-/// Loads the upstream a thread runs on, failing when the thread has none.
-async fn load_thread_upstream(
-    state: &AppState,
-    user: &User,
-    thread: &ThreadView,
-) -> Result<Upstream, ApiError> {
-    let id = thread.upstream_id.clone();
-    user_db(state, user, false, move |connection| {
-        upstreams::for_thread_id(connection, id.as_deref())
+/// Resolves the upstream for a new thread: the explicit choice wins, otherwise
+/// the user default. A user without any upstream cannot create a Thread.
+fn resolve_thread_upstream(connection: &Connection) -> Result<(), ApiError> {
+    require_upstream(connection)
+}
+
+/// Resolves the endpoint a child runs on. There is one per account now, so a
+/// subcontract runs where its parent runs and there is nothing to choose.
+fn resolve_child_upstream(connection: &Connection) -> Result<(), ApiError> {
+    require_upstream(connection)
+}
+
+/// Loads the endpoint the account runs on, failing when it has none. There is
+/// exactly one per account, so a Thread has nothing to add to the question.
+async fn load_account_endpoint(state: &AppState, user: &User) -> Result<Upstream, ApiError> {
+    user_db(state, user, false, |connection| {
+        upstreams::account(connection)
     })
     .await?
     .ok_or_else(|| {
@@ -4127,11 +4171,13 @@ async fn ensure_thread_upstream(
 ) -> Result<(), ApiError> {
     let thread_id = thread_id.to_owned();
     let bound: bool = user_db(state, user, false, move |connection| {
-        connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM upstreams u WHERE u.id=t.upstream_id) FROM threads t WHERE t.id=?",
-            [&thread_id],
-            |row| row.get(0),
-        ).optional()?.ok_or_else(|| ApiError::not_found("thread not found"))
+        connection
+            .query_row("SELECT 1 FROM threads WHERE id=?", [&thread_id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+            .ok_or_else(|| ApiError::not_found("thread not found"))?;
+        upstreams::has_account(connection)
     })
     .await?;
     if !bound {
@@ -4142,16 +4188,14 @@ async fn ensure_thread_upstream(
     Ok(())
 }
 
-/// Fails unless the user has at least one upstream; the Integration API does
-/// not issue keys to a user who cannot run any request.
+/// Fails unless the account has an endpoint; the Integration API does not
+/// issue keys to a user who cannot run any request.
 async fn require_user_upstream(state: &AppState, user: &User) -> Result<(), ApiError> {
-    let count = user_db(state, user, false, |connection| {
-        let count: i64 =
-            connection.query_row("SELECT COUNT(*) FROM upstreams", [], |row| row.get(0))?;
-        Ok(count)
+    let configured = user_db(state, user, false, |connection| {
+        upstreams::has_account(connection)
     })
     .await?;
-    if count == 0 {
+    if !configured {
         return Err(ApiError::conflict(
             "connect Norm first: paste a consumer key in Personal settings",
         ));
@@ -4261,10 +4305,7 @@ fn validate_thread_defaults(input: ThreadDefaults) -> Result<ThreadDefaults, Api
     let defaults = ThreadDefaults {
         search_source: None,
         model: model_id(input.model)?,
-        upstream_id: input
-            .upstream_id
-            .map(|value| upstreams::upstream_id(&value))
-            .transpose()?,
+        upstream_id: input.upstream_id,
         reasoning_effort: reasoning_effort(input.reasoning_effort)?,
         service_tier_fast: input.service_tier_fast,
         context_budget_tokens: context_budget_tokens(input.context_budget_tokens)?,
@@ -4470,9 +4511,6 @@ async fn update_thread_preset(
     let use_when = thread_preset_use_when(&input.use_when)?;
     let settings = validate_thread_defaults(input.settings)?;
     user_db(&state, &identity.user, true, move |connection| {
-        if let Some(id) = settings.upstream_id.as_deref() {
-            require_upstream(connection, id)?;
-        }
         let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1)",
@@ -4552,9 +4590,6 @@ async fn update_thread_defaults(
 ) -> Result<Json<ThreadDefaults>, ApiError> {
     let defaults = validate_thread_defaults(input)?;
     user_db(&state, &identity.user, true, move |connection| {
-        if let Some(id) = defaults.upstream_id.as_deref() {
-            require_upstream(connection, id)?;
-        }
         connection.execute(
             "INSERT INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_source,initial_manual_ids,budget_usd_nanos) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET model=excluded.model,upstream_id=excluded.upstream_id,reasoning_effort=excluded.reasoning_effort,service_tier_fast=excluded.service_tier_fast,context_budget_tokens=excluded.context_budget_tokens,minimal_mode=excluded.minimal_mode,image_generation_model=excluded.image_generation_model,max_loaded_manuals=excluded.max_loaded_manuals,audio_transcription_model=excluded.audio_transcription_model,search_source=excluded.search_source,initial_manual_ids=excluded.initial_manual_ids,budget_usd_nanos=excluded.budget_usd_nanos",
@@ -4862,10 +4897,7 @@ async fn create_thread_for(
 ) -> Result<ThreadView, ApiError> {
     let title = optional_title(input.title)?;
     let model = input.model.map(model_id).transpose()?;
-    let upstream_id = input
-        .upstream_id
-        .map(|value| upstreams::upstream_id(&value))
-        .transpose()?;
+    let upstream_id = input.upstream_id;
     let reasoning_effort = input.reasoning_effort.map(reasoning_effort).transpose()?;
     let service_tier_fast = input.service_tier_fast;
     let external_ref = input
@@ -4951,16 +4983,11 @@ async fn create_thread_for(
             // alone changes the model and keeps the endpoint, and a caller that
             // names neither gets the pair its parent runs on.
             model = Some(model.unwrap_or_else(|| parent.model.clone()));
-            upstream_id = Some(resolve_child_upstream(
-                &transaction,
-                upstream_id,
-                &parent,
-                defaults.upstream_id.clone(),
-            )?);
+            resolve_child_upstream(&transaction)?;
         }
         let loaded_manual_cap = max_loaded_manuals.unwrap_or(defaults.max_loaded_manuals);
         manual_loads::initial_ids_within_cap(&initial_manual_ids, loaded_manual_cap)?;
-        let upstream_id = resolve_thread_upstream(&transaction, upstream_id, defaults.upstream_id)?;
+        resolve_thread_upstream(&transaction)?;
         let thread = ThreadView {
             id: Uuid::now_v7().to_string(),
             purpose: "work".to_owned(),
@@ -4968,7 +4995,7 @@ async fn create_thread_for(
             external_ref,
             title,
             model: model.unwrap_or(defaults.model),
-            upstream_id: Some(upstream_id),
+            upstream_id,
             reasoning_effort: reasoning_effort.unwrap_or(defaults.reasoning_effort),
             service_tier_fast: service_tier_fast.unwrap_or(defaults.service_tier_fast),
             context_budget_tokens,
@@ -5382,7 +5409,7 @@ async fn reasoning_audits(
         let mut statement = connection.prepare(
             "SELECT a.id,a.input_record_id,a.thread_id,COALESCE(t.title,''),a.request_kind,a.model,a.status,a.started_at,a.finished_at,a.input_tokens,a.output_tokens,a.cached_tokens,a.request_id,a.idx_head,a.idx_tail,a.error,a.reasoning_effort,COALESCE(u.base_url,'')
              FROM reasoning_audits a LEFT JOIN threads t ON t.id=a.thread_id
-             LEFT JOIN upstreams u ON u.id=a.upstream_id ORDER BY a.started_at DESC,a.id DESC",
+             ORDER BY a.started_at DESC,a.id DESC",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(ReasoningAuditView {
@@ -5662,10 +5689,7 @@ async fn update_thread(
         .map(|value| label(&value, "title", 160))
         .transpose()?;
     let model = input.model.map(model_id).transpose()?;
-    let upstream_id = input
-        .upstream_id
-        .map(|value| upstreams::upstream_id(&value))
-        .transpose()?;
+    let upstream_id = input.upstream_id;
     let reasoning_effort = input.reasoning_effort.map(reasoning_effort).transpose()?;
     let context_budget = input
         .context_budget_tokens
@@ -5723,9 +5747,6 @@ async fn update_thread(
     let thread = user_db(&state, &identity.user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         load_thread(&transaction, &id)?;
-        if let Some(id) = upstream_id.as_deref() {
-            require_upstream(&transaction, id)?;
-        }
         // The list in force before and after this write: the bindings follow
         // the difference, so the Thread holds what its settings promise.
         let reconcile = match initial_manual_ids.as_ref() {
@@ -5792,7 +5813,7 @@ async fn generate_thread_title_for(
     id: String,
 ) -> Result<ThreadView, ApiError> {
     let thread = read_thread_for(state, user, id.clone()).await?;
-    let upstream = load_thread_upstream(state, user, &thread).await?;
+    let upstream = load_account_endpoint(state, user).await?;
     let title = request_thread_title(state, user, &thread, &upstream).await?;
     let thread_id = thread.id.clone();
     user_db(state, user, true, move |connection| {
@@ -6959,7 +6980,7 @@ async fn process_request(
         let thread_id = thread_id.clone();
         move |connection| {
             let thread = load_thread(connection, &thread_id)?;
-            let upstream = upstreams::for_thread(connection, &thread)?;
+            let upstream = upstreams::account(connection)?;
             Ok((thread, upstream))
         }
     })
@@ -7083,9 +7104,8 @@ async fn maybe_name_thread(state: &AppState, user: &User, thread: &ThreadView) -
     if thread.title != "Untitled thread" {
         return thread.clone();
     }
-    let id = thread.upstream_id.clone();
-    let Ok(Some(upstream)) = user_db(state, user, false, move |connection| {
-        upstreams::for_thread_id(connection, id.as_deref())
+    let Ok(Some(upstream)) = user_db(state, user, false, |connection| {
+        upstreams::account(connection)
     })
     .await
     else {
@@ -10855,7 +10875,7 @@ async fn web_search_tool_output(
             "normai_web_search query must not be empty",
         ));
     }
-    let upstream = load_thread_upstream(state, user, thread).await?;
+    let upstream = load_account_endpoint(state, user).await?;
     // Which source the search runs on is a Thread setting: the caller's own
     // channels may not all serve every source, so the choice travels with the
     // Thread instead of being pinned here.
@@ -10976,7 +10996,7 @@ async fn image_generation_tool_output(
         }
         _ => Vec::new(),
     };
-    let upstream = load_thread_upstream(state, user, thread).await?;
+    let upstream = load_account_endpoint(state, user).await?;
     let mut body = json!({ "model": model, "prompt": prompt });
     if !reference_images.is_empty() {
         body["reference_images"] =
@@ -12492,34 +12512,25 @@ mod tests {
     pub(super) async fn insert_upstream_with_key(
         state: &AppState,
         user: &User,
-        name: &str,
+        _name: &str,
         base_url: &str,
         api_key: &str,
     ) -> Upstream {
-        let upstream = Upstream {
-            id: Uuid::now_v7().to_string(),
-            name: name.to_owned(),
-            base_url: base_url.to_owned(),
-            api_key: api_key.to_owned(),
-        };
-        let saved = upstream.clone();
+        let base_url = base_url.to_owned();
+        let api_key = api_key.to_owned();
         user_db(state, user, true, move |connection| {
-            connection.execute(
-                "INSERT INTO upstreams(id,name,base_url,api_key,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                params![
-                    saved.id,
-                    saved.name,
-                    saved.base_url,
-                    saved.api_key,
-                    now(),
-                    now()
-                ],
-            )?;
+            upstreams::store(connection, &base_url, &api_key)?;
             Ok(())
         })
         .await
         .unwrap();
-        upstream
+        // Hand back what production reads: the account's endpoint as stored.
+        user_db(state, user, false, |connection| {
+            upstreams::account(connection)
+        })
+        .await
+        .unwrap()
+        .expect("the endpoint that was just stored")
     }
 
     pub(super) async fn bind_thread_upstream(

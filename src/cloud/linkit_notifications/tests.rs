@@ -198,23 +198,12 @@ fn identity(f: &Fixture) -> axum::Extension<Caller> {
     })
 }
 async fn upstream_of(f: &Fixture) -> Upstream {
-    let id = f.upstream.id.clone();
-    user_db(&f.state, &f.user, false, move |connection| {
-        Ok(connection.query_row(
-            "SELECT id,name,base_url,api_key FROM upstreams WHERE id=?",
-            [&id],
-            |row| {
-                Ok(Upstream {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    base_url: row.get(2)?,
-                    api_key: row.get(3)?,
-                })
-            },
-        )?)
+    user_db(&f.state, &f.user, false, |connection| {
+        upstreams::account(connection)
     })
     .await
     .unwrap()
+    .expect("the account has an endpoint")
 }
 
 fn saved(f: &Fixture) -> IntegrationSettings {
@@ -619,13 +608,9 @@ async fn linkit_and_upstream_saves_do_not_overwrite_each_other() {
     let mut linkit = saved(&f);
     linkit.linkit_bot_token = "sk-new-linkit".into();
     linkit.linkit_username = "new-name".into();
-    let id = f.upstream.id.clone();
+    let base_url = f.upstream.base_url.clone();
     user_db(&f.state, &f.user, true, move |connection| {
-        connection.execute(
-            "UPDATE upstreams SET name=?,api_key=?,updated_at=? WHERE id=?",
-            params!["renamed", "sk-new-upstream", now(), id],
-        )?;
-        Ok(())
+        upstreams::store(connection, &base_url, "sk-new-upstream")
     })
     .await
     .unwrap();
@@ -634,7 +619,6 @@ async fn linkit_and_upstream_saves_do_not_overwrite_each_other() {
     assert_eq!(result.linkit_bot_token, "sk-new-linkit");
     assert_eq!(result.linkit_username, "new-name");
     let stored = upstream_of(&f).await;
-    assert_eq!(stored.id, f.upstream.id);
-    assert_eq!(stored.name, "renamed");
+    assert_eq!(stored.base_url, f.upstream.base_url);
     assert_eq!(stored.api_key, "sk-new-upstream");
 }

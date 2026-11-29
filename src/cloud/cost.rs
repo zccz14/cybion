@@ -88,10 +88,9 @@ struct PendingCall {
 
 async fn settle_user(state: &AppState, user: &User) -> Result<(), ApiError> {
     let pending = user_db(state, user, false, |connection| {
-        let upstreams = upstreams::load_all(connection)?
-            .into_iter()
-            .map(|upstream| (upstream.id.clone(), upstream))
-            .collect::<HashMap<_, _>>();
+        // One endpoint per account: every pending call settles through it, and
+        // the audit row's own id names an endpoint that no longer exists.
+        let upstream = upstreams::account(connection)?;
         let mut statement = connection.prepare(PENDING_SQL)?;
         let rows = statement
             .query_map(
@@ -107,10 +106,10 @@ async fn settle_user(state: &AppState, user: &User) -> Result<(), ApiError> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows
             .into_iter()
-            .map(|(audit_id, request_id, upstream_id)| PendingCall {
+            .map(|(audit_id, request_id, _upstream_id)| PendingCall {
                 audit_id,
                 request_id,
-                upstream: upstreams.get(&upstream_id).cloned(),
+                upstream: upstream.clone(),
             })
             .collect::<Vec<_>>())
     })

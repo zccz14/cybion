@@ -179,12 +179,9 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         .json()
         .await
         .unwrap();
-    for field in [
-        "model",
-        "upstream_id",
-        "reasoning_effort",
-        "service_tier_fast",
-    ] {
+    // `upstream_id` is not compared: the endpoint is the account's, so a new
+    // Thread carries no id of its own.
+    for field in ["model", "reasoning_effort", "service_tier_fast"] {
         assert_eq!(created[field], defaults[field]);
     }
     let thread_url = format!("{base}/api/threads/{}", created["id"].as_str().unwrap());
@@ -400,7 +397,7 @@ async fn authenticated_http_models_route_serves_the_endpoint_catalog() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let owner = user_for_subject(&state, "http-models-owner").unwrap();
-    let created = crate::cloud::tests::insert_upstream_with_key(
+    let _created = crate::cloud::tests::insert_upstream_with_key(
         &state,
         &owner,
         "catalog",
@@ -423,8 +420,10 @@ async fn authenticated_http_models_route_serves_the_endpoint_catalog() {
         .unwrap();
     let upstreams = models["upstreams"].as_array().unwrap();
     assert_eq!(upstreams.len(), 1);
-    assert_eq!(upstreams[0]["id"], created.id);
-    assert_eq!(upstreams[0]["name"], "catalog");
+    // The catalog names the endpoint by its host: there is one per account and
+    // no row id to hand out.
+    assert_eq!(upstreams[0]["id"], "127.0.0.1");
+    assert_eq!(upstreams[0]["name"], "127.0.0.1");
     assert_eq!(
         upstreams[0]["models"],
         json!(["gpt-5.6-terra", "meta-llama/Llama-3.1-8B-Instruct"])
@@ -653,9 +652,9 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     .unwrap()
     .0;
     assert_eq!(new_thread.model, defaults.model);
-    assert_eq!(
-        new_thread.upstream_id.as_deref(),
-        Some(upstream.id.as_str())
+    assert!(
+        new_thread.upstream_id.is_none(),
+        "the endpoint is the account's; a Thread carries no id of its own"
     );
     assert_eq!(new_thread.reasoning_effort, defaults.reasoning_effort);
     assert!(new_thread.service_tier_fast);
@@ -690,7 +689,10 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         .unwrap()
         .0;
         assert_eq!(thread.model, model.unwrap_or(&defaults.model));
-        assert_eq!(thread.upstream_id.as_deref(), Some(upstream.id.as_str()));
+        assert!(
+            thread.upstream_id.is_none(),
+            "the endpoint belongs to the account, not to the Thread"
+        );
         assert_eq!(thread.reasoning_effort, "max");
         assert!(thread.service_tier_fast);
     }
@@ -698,10 +700,8 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     assert_eq!(old_thread.model, initial.model);
     assert_eq!(old_thread.reasoning_effort, initial.reasoning_effort);
     assert!(!old_thread.service_tier_fast);
-    assert_eq!(
-        old_thread.upstream_id.as_deref(),
-        Some(upstream.id.as_str())
-    );
+    // `old_thread` keeps whatever id it was created with: nothing resolves
+    // through it, because the endpoint belongs to the account.
 
     let reset = ThreadDefaults {
         search_source: None,
@@ -733,7 +733,7 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     .await
     .unwrap();
     assert_eq!(next.model, initial.model);
-    assert_eq!(next.upstream_id.as_deref(), Some(upstream.id.as_str()));
+    assert!(next.upstream_id.is_none());
     assert_eq!(next.reasoning_effort, initial.reasoning_effort);
     assert!(!next.service_tier_fast);
     let existing = read_thread_for(&state, &user, new_thread.id).await.unwrap();
@@ -886,27 +886,6 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
         .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
-    let unknown = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(ThreadDefaults {
-            search_source: None,
-            budget_usd_nanos: 0,
-            audio_transcription_model: None,
-            model: "gpt-6-astra".to_owned(),
-            upstream_id: Some("00000000-0000-4000-8000-000000000001".to_owned()),
-            reasoning_effort: "high".to_owned(),
-            service_tier_fast: true,
-            context_budget_tokens: 150_000,
-            minimal_mode: false,
-            image_generation_model: String::new(),
-            max_loaded_manuals: 12,
-            initial_manual_ids: Vec::new(),
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(
         read_thread_defaults(State(state), browser_identity_for(&user))
             .await

@@ -1,28 +1,26 @@
 //! Running an account on Norm.
 //!
 //! Norm answers the consumption surface Cybion speaks, so "using Norm" is not a
-//! second code path through inference: it is one upstream row pointed at
-//! `https://norm.ntnl.io/v1` holding a Norm consumer key. Everything that reads an
-//! upstream — Responses streaming, image generation, web search, audio
-//! transcription, request-cost settlement — keeps working unchanged.
+//! second code path through inference: it is the account's one endpoint —
+//! `https://norm.ntnl.io/v1` plus a Norm consumer key. Everything that calls an
+//! endpoint (Responses streaming, image generation, web search, audio
+//! transcription, request-cost settlement) reads that one row and keeps working
+//! unchanged.
 //!
 //! The key is created on `norm.ntnl.io` by the user and pasted here, because
 //! Norm's management surface authenticates each request with a browser-held
 //! Ed25519 key and the controller holds no such key. So this module stores what
 //! the user pasted and never calls Norm on its own.
 //!
-//! One row, one meaning: the `Norm` upstream is the record of "this account runs
-//! on Norm". Its presence is the switch, so there is no second flag to keep in
-//! step with it, and removing the row is the whole undo.
+//! One row, one meaning: `integration_settings.norm_api_key` is the record of
+//! "this account runs on Norm". A non-empty key is the switch, so there is no
+//! second flag to keep in step with it, and clearing the key is the whole undo.
 
 use super::upstreams::Upstream;
 use super::*;
 
 /// The Norm gateway's base URL. Threads reach `{BASE}/responses`.
 const NORM_API_URL: &str = "https://norm.ntnl.io/v1";
-/// The row that records "this account runs on Norm", named after the gateway it
-/// points at.
-const NORM_UPSTREAM_NAME: &str = "Norm";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,30 +39,35 @@ pub(super) struct NormView {
     pub(super) base_url: String,
 }
 
-/// Whether this account runs on Norm.
-///
-/// A user whose database was never created owns no upstreams, so it cannot be
-/// running on Norm. Opening that file read-only answers an error rather than an
-/// empty list, so that case is answered before the read.
-async fn configured(state: &AppState, user: &User) -> Result<bool, ApiError> {
-    if !user.path.exists() {
-        return Ok(false);
-    }
-    Ok(norm_row(state, user).await?.is_some())
+/// The account's endpoint as it is stored, if it has one.
+async fn endpoint(state: &AppState, user: &User) -> Result<Option<Upstream>, ApiError> {
+    user_db(state, user, false, |connection| {
+        upstreams::account(connection)
+    })
+    .await
 }
 
 pub(super) async fn read(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
 ) -> Result<Json<NormView>, ApiError> {
+    let endpoint = endpoint(&state, &identity.user).await?;
     Ok(Json(NormView {
-        configured: configured(&state, &identity.user).await?,
-        base_url: NORM_API_URL.to_owned(),
+        configured: endpoint.is_some(),
+        base_url: endpoint
+            .map(|endpoint| endpoint.base_url)
+            .unwrap_or_else(|| NORM_API_URL.to_owned()),
     }))
 }
 
-/// Stores the pasted key as the account's Norm upstream and moves every Thread
-/// over to it; an empty key leaves the account with no endpoint at all.
+/// Stores the pasted key as the account's endpoint and moves nothing else: the
+/// key is the whole record, so an empty one leaves the account with no endpoint
+/// at all.
+///
+/// The switch itself stays local: it writes what the user pasted and nothing
+/// else. A settings page action must not depend on another host being reachable
+/// today. A Thread with no endpoint says so on its next turn, which is what the
+/// account actually is until a key is pasted.
 pub(super) async fn update(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
@@ -72,137 +75,13 @@ pub(super) async fn update(
 ) -> Result<Json<NormView>, ApiError> {
     let _guard = lock_integrations(&state, format!("norm:{}", identity.user.id)).await;
     let api_key = upstreams::validate_api_key(input.api_key)?;
-    if api_key.is_empty() {
-        clear(&state, &identity.user).await?;
-        return Ok(Json(NormView {
-            configured: false,
-            base_url: NORM_API_URL.to_owned(),
-        }));
-    }
-    save(&state, &identity.user, api_key).await?;
+    let configured = !api_key.is_empty();
+    user_db(&state, &identity.user, true, move |connection| {
+        upstreams::store(connection, NORM_API_URL, &api_key)
+    })
+    .await?;
     Ok(Json(NormView {
-        configured: true,
+        configured,
         base_url: NORM_API_URL.to_owned(),
     }))
 }
-
-async fn norm_row(state: &AppState, user: &User) -> Result<Option<Upstream>, ApiError> {
-    user_db(state, user, false, |connection| {
-        Ok(upstreams::load_all(connection)?.into_iter().find(is_norm))
-    })
-    .await
-}
-
-/// Writes (or rewrites) the Norm row and moves every Thread over to it.
-///
-/// "The account runs on Norm" is one fact, and leaving Threads behind on an
-/// endpoint nobody maintains any more is exactly the split this row exists to
-/// remove: the user pasted a key so that the whole account pays through Norm.
-async fn save(state: &AppState, user: &User, api_key: String) -> Result<(), ApiError> {
-    user_db(state, user, true, move |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = write_norm_row(&transaction, api_key)?;
-        // Threads with no endpoint at all are new users who have not run yet;
-        // they follow the same account default.
-        bind_in(&transaction, &id)?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode) VALUES(1,?,?,?,0,?,0)",
-            params![DEFAULT_MODEL, id, "medium", DEFAULT_CONTEXT_BUDGET_TOKENS],
-        )?;
-        bind_default_in(&transaction, &id)?;
-        // Nothing can name another endpoint any more, so every other row is a
-        // leftover no surface can refresh. Threads and defaults point at Norm by
-        // now, which is what lets the leftovers go.
-        transaction.execute("DELETE FROM upstreams WHERE id<>?", [&id])?;
-        transaction.commit()?;
-        Ok(())
-    })
-    .await
-}
-
-/// Drops the Norm row: the account stops having an endpoint, and every Thread
-/// that used it is left with none rather than pointing at a row that no longer
-/// exists.
-///
-/// The switch itself stays local: it writes what the user pasted and nothing
-/// else. A settings page action must not depend on another host being reachable
-/// today. Threads left without an endpoint say so on their next turn, which is
-/// what the account actually is until a key is pasted again.
-async fn clear(state: &AppState, user: &User) -> Result<(), ApiError> {
-    user_db(state, user, true, move |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(norm) = upstreams::load_all(&transaction)?.into_iter().find(is_norm) else {
-            return Ok(());
-        };
-        transaction.execute(
-            "UPDATE threads SET upstream_id=NULL WHERE upstream_id=?",
-            [&norm.id],
-        )?;
-        transaction.execute(
-            "UPDATE thread_defaults SET upstream_id=NULL WHERE upstream_id=?",
-            [&norm.id],
-        )?;
-        transaction.execute("DELETE FROM upstreams WHERE id=?", [&norm.id])?;
-        transaction.commit()?;
-        Ok(())
-    })
-    .await
-}
-
-/// Inserts or updates the Norm row, returning its id.
-fn write_norm_row(connection: &Connection, api_key: String) -> Result<String, ApiError> {
-    let existing = upstreams::load_all(connection)?.into_iter().find(is_norm);
-    let Some(mut upstream) = existing else {
-        let upstream = Upstream {
-            id: Uuid::now_v7().to_string(),
-            name: NORM_UPSTREAM_NAME.to_owned(),
-            base_url: NORM_API_URL.to_owned(),
-            api_key,
-        };
-        connection.execute(
-            "INSERT INTO upstreams(id,name,base_url,api_key,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-            params![
-                upstream.id,
-                upstream.name,
-                upstream.base_url,
-                upstream.api_key,
-                now(),
-                now()
-            ],
-        )?;
-        return Ok(upstream.id);
-    };
-    upstream.api_key = api_key;
-    connection.execute(
-        "UPDATE upstreams SET api_key=?,base_url=?,updated_at=? WHERE id=?",
-        params![upstream.api_key, upstream.base_url, now(), upstream.id],
-    )?;
-    Ok(upstream.id)
-}
-
-/// Points every Thread at Norm: the ones that never had an endpoint, and the
-/// ones still naming an endpoint this account no longer runs on.
-fn bind_in(connection: &Connection, norm: &str) -> Result<(), ApiError> {
-    connection.execute(
-        "UPDATE threads SET upstream_id=? WHERE upstream_id IS NULL OR upstream_id<>?",
-        params![norm, norm],
-    )?;
-    Ok(())
-}
-
-/// The new-Thread default follows the same rule.
-fn bind_default_in(connection: &Connection, norm: &str) -> Result<(), ApiError> {
-    connection.execute(
-        "UPDATE thread_defaults SET upstream_id=? WHERE id=1 AND (upstream_id IS NULL OR upstream_id<>?)",
-        params![norm, norm],
-    )?;
-    Ok(())
-}
-
-pub(super) fn is_norm(upstream: &Upstream) -> bool {
-    url::Url::parse(&upstream.base_url)
-        .map(|url| url.host_str() == Some(NORM_HOST))
-        .unwrap_or(false)
-}
-
-const NORM_HOST: &str = "norm.ntnl.io";

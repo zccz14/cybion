@@ -62,21 +62,8 @@ fn schema_16_materializes_the_legacy_single_configuration_and_binds_threads() {
         assert_eq!(upstream[0].base_url, "https://api.example.com/v1");
         // The explicit key wins over the stored consumer secret.
         assert_eq!(upstream[0].api_key, "sk-legacy");
-        assert_eq!(
-            connection
-                .query_row(
-                    "SELECT upstream_id FROM threads WHERE id='legacy-thread'",
-                    [],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .unwrap()
-                .as_deref(),
-            Some(upstream[0].id.as_str())
-        );
-        assert_eq!(
-            load_thread_defaults(&connection).unwrap().upstream_id,
-            Some(upstream[0].id.clone())
-        );
+        // Nothing binds a Thread to the endpoint: it is the account's, and the
+        // legacy id it was written with is no longer resolved through.
         check_user_foreign_keys(&connection).unwrap();
     }
 
@@ -122,7 +109,7 @@ fn schema_16_materializes_a_consumer_only_configuration() {
 }
 
 #[tokio::test]
-async fn creating_threads_requires_an_existing_upstream() {
+async fn creating_threads_requires_an_account_endpoint() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "upstream-owner").unwrap();
 
@@ -136,19 +123,10 @@ async fn creating_threads_requires_an_existing_upstream() {
     .unwrap_err();
     assert_eq!(unconfigured.status, StatusCode::CONFLICT);
 
-    let unknown = create_thread_for(
-        &state,
-        &user,
-        serde_json::from_value(json!({"upstream_id":"00000000-0000-4000-8000-000000000001"}))
-            .unwrap(),
-        ThreadOrigin::Web,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
-
+    // An endpoint id in the body is nothing to validate any more: the account
+    // has one endpoint, so a stored key is the whole precondition.
     let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    let explicit = create_thread_for(
+    let created = create_thread_for(
         &state,
         &user,
         serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
@@ -156,134 +134,29 @@ async fn creating_threads_requires_an_existing_upstream() {
     )
     .await
     .unwrap();
-    assert_eq!(explicit.upstream_id.as_deref(), Some(upstream.id.as_str()));
-
-    let through_defaults = update_thread_defaults(
-        State(state.clone()),
-        identity(&user),
-        Json(ThreadDefaults {
-            search_source: None,
-            budget_usd_nanos: 0,
-            audio_transcription_model: None,
-            model: "gpt-6-astra".to_owned(),
-            upstream_id: Some(upstream.id.clone()),
-            reasoning_effort: "medium".to_owned(),
-            service_tier_fast: false,
-            context_budget_tokens: 200_000,
-            minimal_mode: false,
-            image_generation_model: String::new(),
-            max_loaded_manuals: 12,
-            initial_manual_ids: Vec::new(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        through_defaults.0.upstream_id.as_deref(),
-        Some(upstream.id.as_str())
-    );
-    let inherited = create_thread_for(
-        &state,
-        &user,
-        serde_json::from_value(json!({})).unwrap(),
-        ThreadOrigin::Web,
-    )
-    .await
-    .unwrap();
-    assert_eq!(inherited.upstream_id.as_deref(), Some(upstream.id.as_str()));
+    assert_eq!(created.model, DEFAULT_MODEL);
 }
 
 #[tokio::test]
-async fn model_catalogs_fetch_every_upstream_and_isolate_failures() {
-    use tokio::io::AsyncReadExt;
-
+async fn model_catalogs_read_the_account_endpoint_and_report_its_failure() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "catalog-owner").unwrap();
+
+    let empty = models(
+        State(state.clone()),
+        identity(&user),
+        Query(ModelsQuery { kind: None }),
+    )
+    .await
+    .unwrap()
+    .0;
     assert!(
-        super::models(
-            State(state.clone()),
-            identity(&user),
-            Query(ModelsQuery { kind: None }),
-        )
-        .await
-        .unwrap()
-        .0
-        .upstreams
-        .is_empty()
+        empty.upstreams.is_empty(),
+        "an account with no endpoint has no catalog to offer"
     );
 
-    let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let good_port = good.local_addr().unwrap().port();
-    let good_task = tokio::spawn(async move {
-        let (mut socket, _) = good.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        let head = loop {
-            let read = socket.read(&mut buffer).await.unwrap();
-            assert_ne!(read, 0);
-            bytes.extend_from_slice(&buffer[..read]);
-            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                break String::from_utf8(bytes[..end].to_vec()).unwrap();
-            }
-        };
-        assert!(head.starts_with("GET /v1/models "));
-        assert!(
-            head.to_lowercase()
-                .contains("authorization: bearer sk-good")
-        );
-        assert!(head.to_lowercase().contains("session-id: "));
-        let body = json!({"object":"list","data":[{"id":"gpt-6-astra"},{"id":"deepseek-flash"}]})
-            .to_string();
-        use tokio::io::AsyncWriteExt;
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-    });
-    let bad = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bad_port = bad.local_addr().unwrap().port();
-    let bad_task = tokio::spawn(async move {
-        let (mut socket, _) = bad.accept().await.unwrap();
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
-        let mut buffer = [0_u8; 4096];
-        let _ = socket.read(&mut buffer).await.unwrap();
-        let body = json!({"error":{"message":"fixture outage"}}).to_string();
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-    });
-
-    let healthy = insert_upstream_with_key(
-        &state,
-        &user,
-        "healthy",
-        &format!("http://127.0.0.1:{good_port}/v1"),
-        "sk-good",
-    )
-    .await;
-    let broken = insert_upstream_with_key(
-        &state,
-        &user,
-        "broken",
-        &format!("http://127.0.0.1:{bad_port}/v1"),
-        "sk-bad",
-    )
-    .await;
-
-    let catalogs = super::models(
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    let catalog = models(
         State(state),
         identity(&user),
         Query(ModelsQuery { kind: None }),
@@ -291,24 +164,12 @@ async fn model_catalogs_fetch_every_upstream_and_isolate_failures() {
     .await
     .unwrap()
     .0;
-    assert_eq!(catalogs.upstreams.len(), 2);
-    let healthy_catalog = catalogs
-        .upstreams
-        .iter()
-        .find(|entry| entry.id == healthy.id)
-        .unwrap();
-    assert_eq!(healthy_catalog.models, ["gpt-6-astra", "deepseek-flash"]);
-    assert!(healthy_catalog.error.is_none());
-    let broken_catalog = catalogs
-        .upstreams
-        .iter()
-        .find(|entry| entry.id == broken.id)
-        .unwrap();
-    assert!(broken_catalog.models.is_empty());
-    let error = broken_catalog.error.as_deref().unwrap();
-    assert!(error.contains("503"), "{error}");
-    good_task.await.unwrap();
-    bad_task.await.unwrap();
+    assert_eq!(catalog.upstreams.len(), 1);
+    assert!(catalog.upstreams[0].models.is_empty());
+    assert!(
+        catalog.upstreams[0].error.is_some(),
+        "an endpoint that cannot answer says why"
+    );
 }
 
 #[tokio::test]

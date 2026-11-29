@@ -67,7 +67,7 @@ function Fixture() {
       <button onClick={() => document.documentElement.classList.toggle("dark")}>Theme</button>
     </header>
     <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-      <span data-testid="selection">{value.upstream_id}:{value.model}</span>
+      <span data-testid="selection">{value.model}</span>
       <span data-testid="effort">{value.reasoning_effort}</span>
       <span data-testid="fast">{String(value.service_tier_fast)}</span>
       <span data-testid="budget">{String(value.context_budget_tokens)}</span>
