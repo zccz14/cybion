@@ -10,10 +10,11 @@ export type ModelCatalog = {
 /// answers with, and nothing else about the Manual.
 export type ManualChoice = { manual_id: string; name: string }
 
-// A model is chosen as an upstream/model pair; the encoded value keeps the two
-// entries apart even when two upstreams report the same model id.
-export function modelSelection(upstreamId: string | null, model: string) {
-  return upstreamId ? `${upstreamId}:${model}` : ""
+// A model is chosen by name. There is one endpoint per account, so nothing has
+// to keep two catalogs from colliding any more: the encoded value is the model,
+// read back through `parseModelSelection` like it always was.
+export function modelSelection(_upstreamId: string | null, model: string) {
+  return model
 }
 
 export function parseModelSelection(value: string) {

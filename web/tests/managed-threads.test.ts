@@ -154,7 +154,7 @@ test("thread settings are one form control the three surfaces render", () => {
   // Web search stays always-on; image generation follows the model chosen at the
   // Thread and account levels, read from the upstream image catalogs.
   assert.match(source, /"\/api\/integrations\/upstreams\/models"/)
-  assert.match(fields, /imageModelOptions\(imageModels\.data\?\.upstreams, value\.upstream_id/)
+  assert.match(fields, /imageModelOptions\(imageModels\.data\?\.upstreams, null,/)
   assert.match(popover, /imageModelOptions/)
   // Every setting the schema names reaches the control from one value: no call
   // site copies a field by hand, so none of them can leave one out.

@@ -10,13 +10,9 @@ struct Fixture {
 async fn fixture() -> Fixture {
     let (root, state) = test_state();
     let user = user_for_subject(&state, "norm-owner").unwrap();
-    // `read` opens the database without creating it, the way a settings page load
-    // does for a user who has never written anything.
-    // `read` opens the database without creating it, the way a settings page load
-    // does for a user who has never written anything.
-    let seeded = &state;
-    let owner = &user;
-    user_db(seeded, owner, true, |connection| {
+    // Create the database the way a settings page load does, so `read` has a
+    // file to open without creating one behind the user's back.
+    user_db(&state, &user, true, |connection| {
         upstreams::load_all(connection)
     })
     .await
@@ -56,9 +52,9 @@ async fn switch(f: &Fixture, api_key: &str) -> Result<norm::NormView, ApiError> 
     .map(|Json(view)| view)
 }
 
-async fn upstreams_of(f: &Fixture) -> Vec<Upstream> {
+async fn endpoint_of(f: &Fixture) -> Option<Upstream> {
     user_db(&f.state, &f.user, false, |connection| {
-        upstreams::load_all(connection)
+        upstreams::account(connection)
     })
     .await
     .unwrap()
@@ -78,6 +74,9 @@ async fn insert_thread(f: &Fixture, id: &str, upstream_id: Option<&str>) {
     .unwrap()
 }
 
+/// The Thread still carries the endpoint id it was created with, and nothing
+/// tests it any more: settings are account-wide, so a switch has no per-Thread
+/// bookkeeping to do.
 async fn thread_upstream(f: &Fixture, id: &str) -> Option<String> {
     let id = id.to_owned();
     user_db(&f.state, &f.user, false, move |connection| {
@@ -92,126 +91,83 @@ async fn thread_upstream(f: &Fixture, id: &str) -> Option<String> {
     .unwrap()
 }
 
-async fn default_upstream(f: &Fixture) -> Option<String> {
-    user_db(&f.state, &f.user, false, |connection| {
-        Ok(connection
-            .query_row(
-                "SELECT upstream_id FROM thread_defaults WHERE id=1",
-                [],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
-    })
-    .await
-    .unwrap()
-}
-
-async fn set_default_upstream(f: &Fixture, id: &str) {
-    let id = id.to_owned();
-    user_db(&f.state, &f.user, true, move |connection| {
-        connection.execute(
-            "INSERT INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode) VALUES(1,?,?,?,0,?,0)
-             ON CONFLICT(id) DO UPDATE SET upstream_id=excluded.upstream_id",
-            params![DEFAULT_MODEL, id, "medium", DEFAULT_CONTEXT_BUDGET_TOKENS],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap()
+#[tokio::test]
+async fn reading_before_any_key_says_the_account_has_no_endpoint() {
+    let f = fixture().await;
+    let view = read(&f).await;
+    assert!(!view.configured);
+    assert_eq!(view.base_url, "https://norm.ntnl.io/v1");
+    assert!(endpoint_of(&f).await.is_none());
 }
 
 #[tokio::test]
-async fn switching_stores_a_norm_row_on_the_gateway_and_points_threads_at_it() {
+async fn switching_stores_the_key_as_the_account_endpoint() {
     let f = fixture().await;
-    let legacy = insert_upstream(&f.state, &f.user, "legacy", "https://legacy.example/v1").await;
-    insert_thread(&f, "thread-on-legacy", Some(&legacy.id)).await;
-    insert_thread(&f, "thread-unbound", None).await;
-    set_default_upstream(&f, &legacy.id).await;
-
     let view = switch(&f, "sk-norm-pasted").await.unwrap();
     assert!(view.configured);
     assert_eq!(view.base_url, "https://norm.ntnl.io/v1");
 
-    let upstreams = upstreams_of(&f).await;
-    assert_eq!(
-        upstreams.len(),
-        1,
-        "the account ends up with the Norm row and nothing else"
-    );
-    let norm_row = upstreams
-        .iter()
-        .find(|upstream| norm::is_norm(upstream))
-        .unwrap();
-    assert_eq!(norm_row.name, "Norm");
-    assert_eq!(norm_row.base_url, "https://norm.ntnl.io/v1");
-    assert_eq!(norm_row.api_key, "sk-norm-pasted");
+    let endpoint = endpoint_of(&f).await.expect("the account has an endpoint");
+    assert_eq!(endpoint.base_url, "https://norm.ntnl.io/v1");
+    assert_eq!(endpoint.api_key, "sk-norm-pasted");
+    assert_eq!(endpoint.name, "norm.ntnl.io");
 
-    // The whole account moves: a Thread on the endpoint the account used to run,
-    // and a Thread with no endpoint at all. This is the switch's point.
-    assert_eq!(
-        thread_upstream(&f, "thread-on-legacy").await.as_deref(),
-        Some(norm_row.id.as_str())
-    );
-    assert_eq!(
-        thread_upstream(&f, "thread-unbound").await.as_deref(),
-        Some(norm_row.id.as_str())
-    );
-    assert_eq!(
-        default_upstream(&f).await.as_deref(),
-        Some(norm_row.id.as_str())
-    );
+    // Reading it back is the same fact, and there is nothing else to list.
+    assert!(read(&f).await.configured);
+    let listed = user_db(&f.state, &f.user, false, |connection| {
+        upstreams::load_all(connection)
+    })
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 1);
 }
 
 #[tokio::test]
-async fn switching_again_rewrites_the_same_row() {
+async fn switching_again_rewrites_the_same_endpoint() {
     let f = fixture().await;
     switch(&f, "sk-norm-first").await.unwrap();
     switch(&f, "sk-norm-second").await.unwrap();
+    let endpoint = endpoint_of(&f).await.expect("the account has an endpoint");
+    assert_eq!(endpoint.api_key, "sk-norm-second");
+    let all = user_db(&f.state, &f.user, false, |connection| {
+        upstreams::load_all(connection)
+    })
+    .await
+    .unwrap();
+    assert_eq!(all.len(), 1, "one endpoint per account, rewritten in place");
+}
 
-    let upstreams = upstreams_of(&f).await;
+#[tokio::test]
+async fn switching_replaces_a_legacy_endpoint_instead_of_adding_one() {
+    let f = fixture().await;
+    insert_upstream(&f.state, &f.user, "legacy", "https://legacy.example/v1").await;
+    insert_thread(&f, "thread-on-legacy", Some("legacy")).await;
+
+    switch(&f, "sk-norm-pasted").await.unwrap();
+    let endpoint = endpoint_of(&f).await.expect("the account has an endpoint");
+    assert_eq!(endpoint.base_url, "https://norm.ntnl.io/v1");
+    assert_eq!(endpoint.api_key, "sk-norm-pasted");
+
+    // The Thread keeps the id it was written with: nothing resolves through it.
     assert_eq!(
-        upstreams.len(),
-        1,
-        "a second paste is not a second endpoint"
+        thread_upstream(&f, "thread-on-legacy").await.as_deref(),
+        Some("legacy")
     );
-    assert_eq!(upstreams[0].api_key, "sk-norm-second");
 }
 
 #[tokio::test]
-async fn clearing_the_key_leaves_the_account_with_no_endpoint() {
-    let f = fixture().await;
-    insert_thread(&f, "thread", None).await;
-    switch(&f, "sk-norm-pasted").await.unwrap();
-
-    let view = switch(&f, "").await.unwrap();
-    assert!(!view.configured);
-
-    // Nothing else can be minted, so the account genuinely has no endpoint: the
-    // Thread is left unbound rather than pointing at a row that is gone.
-    assert!(upstreams_of(&f).await.is_empty());
-    assert_eq!(thread_upstream(&f, "thread").await, None);
-    assert_eq!(default_upstream(&f).await, None);
-}
-
-#[tokio::test]
-async fn clearing_twice_changes_nothing_the_second_time() {
+async fn clearing_the_key_leaves_the_account_without_an_endpoint() {
     let f = fixture().await;
     switch(&f, "sk-norm-pasted").await.unwrap();
-    switch(&f, "").await.unwrap();
-
     let view = switch(&f, "").await.unwrap();
-
     assert!(!view.configured);
-    assert!(upstreams_of(&f).await.is_empty());
-}
-
-#[tokio::test]
-async fn reading_reports_the_gateway_the_account_runs_on() {
-    let f = fixture().await;
+    assert!(endpoint_of(&f).await.is_none());
     assert!(!read(&f).await.configured);
-    switch(&f, "sk-norm-pasted").await.unwrap();
-    let view = read(&f).await;
-    assert!(view.configured);
-    assert_eq!(view.base_url, "https://norm.ntnl.io/v1");
+}
+
+#[tokio::test]
+async fn a_key_with_control_characters_is_refused() {
+    let f = fixture().await;
+    assert!(switch(&f, "sk-bad\nkey").await.is_err());
+    assert!(endpoint_of(&f).await.is_none());
 }

@@ -1,7 +1,12 @@
 use super::*;
 
-/// One configured Responses-compatible endpoint. `api_key` is stored per user
-/// and never leaves the server.
+/// The account's one inference endpoint: the Norm consumer key the user pasted
+/// in Personal settings, and the base URL Cybion calls with it.
+///
+/// There is exactly one endpoint per account, so `id` and `name` are derived
+/// from its host instead of stored — they exist only because the model catalog
+/// and the audit trail have to name what served a call. Nothing selects between
+/// endpoints any more, and there is no table to add one to.
 #[derive(Clone, Debug)]
 pub(super) struct Upstream {
     pub(super) id: String,
@@ -33,71 +38,65 @@ struct ModelEntry {
     id: String,
 }
 
-fn upstream_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Upstream> {
-    Ok(Upstream {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        base_url: row.get(2)?,
-        api_key: row.get(3)?,
-    })
-}
-
-pub(super) fn load_all(connection: &Connection) -> Result<Vec<Upstream>, ApiError> {
-    let mut statement =
-        connection.prepare("SELECT id,name,base_url,api_key FROM upstreams ORDER BY name,id")?;
-    let rows = statement.query_map([], upstream_from_row)?;
-    let mut upstreams = Vec::new();
-    for row in rows {
-        upstreams.push(row?);
-    }
-    Ok(upstreams)
-}
-
-pub(super) fn exists(connection: &Connection, id: &str) -> Result<bool, ApiError> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM upstreams WHERE id=?)",
-        [id],
-        |row| row.get(0),
-    )?)
-}
-
-pub(super) fn for_thread(
-    connection: &Connection,
-    thread: &ThreadView,
-) -> Result<Option<Upstream>, ApiError> {
-    for_thread_id(connection, thread.upstream_id.as_deref())
-}
-
-pub(super) fn for_thread_id(
-    connection: &Connection,
-    id: Option<&str>,
-) -> Result<Option<Upstream>, ApiError> {
-    let Some(id) = id.filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let upstream = connection
+/// Reads the account's endpoint, or nothing when no key has been pasted yet.
+///
+/// Every caller turns "no endpoint" into the same conflict telling the user to
+/// paste a Norm consumer key, so that case is answered once, here.
+pub(super) fn account(connection: &Connection) -> Result<Option<Upstream>, ApiError> {
+    let row: Option<(String, String)> = connection
         .query_row(
-            "SELECT id,name,base_url,api_key FROM upstreams WHERE id=?",
-            [id],
-            upstream_from_row,
+            "SELECT norm_base_url,norm_api_key FROM integration_settings WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(upstream)
+    let Some((base_url, api_key)) = row else {
+        return Ok(None);
+    };
+    let api_key = api_key.trim().to_owned();
+    if api_key.is_empty() {
+        return Ok(None);
+    }
+    let name = host_of(&base_url);
+    Ok(Some(Upstream {
+        id: name.clone(),
+        name,
+        base_url,
+        api_key,
+    }))
 }
 
-pub(super) fn upstream_id(value: &str) -> Result<String, ApiError> {
-    Uuid::parse_str(value)
-        .map(|id| id.to_string())
-        .map_err(|_| ApiError::not_found("upstream not found"))
+/// The endpoint as a one-element list, which is what the model catalog and the
+/// search-source catalog are built from.
+pub(super) fn load_all(connection: &Connection) -> Result<Vec<Upstream>, ApiError> {
+    Ok(account(connection)?.into_iter().collect())
 }
 
-/// Derives the initial upstream name from its URL host, used by the schema-16
-/// migration of the pre-upstream single configuration.
-pub(super) fn name_from_base_url(base_url: &str) -> String {
+/// Whether the account has an endpoint at all.
+pub(super) fn has_account(connection: &Connection) -> Result<bool, ApiError> {
+    Ok(account(connection)?.is_some())
+}
+
+/// Stores the endpoint the account runs on. An empty key is how the account
+/// stops having one.
+pub(super) fn store(
+    connection: &Connection,
+    base_url: &str,
+    api_key: &str,
+) -> Result<(), ApiError> {
+    connection.execute(
+        "INSERT INTO integration_settings(id,norm_base_url,norm_api_key,updated_at) VALUES(1,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET norm_base_url=excluded.norm_base_url,norm_api_key=excluded.norm_api_key,updated_at=excluded.updated_at",
+        params![base_url, api_key, now()],
+    )?;
+    Ok(())
+}
+
+fn host_of(base_url: &str) -> String {
     url::Url::parse(base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "default".to_owned())
+        .unwrap_or_else(|| "norm".to_owned())
 }
 
 pub(super) fn validate_api_key(value: String) -> Result<String, ApiError> {

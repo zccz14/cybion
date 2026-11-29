@@ -415,7 +415,6 @@ async fn a_child_naming_only_a_model_keeps_its_parents_endpoint() {
     .await
     .unwrap();
     assert_eq!(child.model, "gpt-6-astra");
-    assert_eq!(child.upstream_id, Some(upstream.id));
     // Nothing surprising happened, so nothing is reported.
     assert!(created.get("upstream_notice").is_none());
 
@@ -436,14 +435,17 @@ async fn a_child_naming_only_a_model_keeps_its_parents_endpoint() {
     .await
     .unwrap();
     assert_eq!(bare.model, parent.model);
-    assert_eq!(bare.upstream_id, parent.upstream_id);
+    assert!(
+        bare.upstream_id.is_none(),
+        "no id is copied: the account has one endpoint"
+    );
 }
 
 /// An endpoint id this account does not have — deleted, or copied from another
-/// install — is skipped rather than fatal: the child runs where its parent runs,
-/// and the tool says where that is.
+/// install — is ignored rather than fatal: the account has one endpoint, and a
+/// subcontract runs on it.
 #[tokio::test]
-async fn a_stale_upstream_id_falls_back_to_the_parents_endpoint() {
+async fn a_stale_endpoint_id_no_longer_blocks_a_subcontract() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "child-stale-upstream").unwrap();
     let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
@@ -475,27 +477,25 @@ async fn a_stale_upstream_id_falls_back_to_the_parents_endpoint() {
     )
     .await
     .unwrap();
-    assert_eq!(child.upstream_id, Some(upstream.id));
     assert_eq!(child.model, parent.model);
-    let notice = created["upstream_notice"].as_str().unwrap();
-    assert!(notice.contains(&stale), "{notice}");
+    assert!(created.get("upstream_notice").is_none());
 }
 
-/// A Thread a person starts is not a subcontract: an endpoint they name has to
-/// exist, because nothing above them can answer for it.
+/// A Thread a person starts is not a subcontract: with no endpoint stored there
+/// is nothing to run on, and the caller is told to connect Norm.
 #[tokio::test]
-async fn a_root_thread_still_refuses_an_unknown_upstream() {
+async fn a_root_thread_without_an_endpoint_is_refused() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "root-stale-upstream").unwrap();
     let error = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({ "upstream_id": Uuid::now_v7().to_string() })).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
     .unwrap_err();
-    assert_eq!(error.status, StatusCode::NOT_FOUND);
+    assert_eq!(error.status, StatusCode::CONFLICT);
 }
 
 fn wrote(connection: &Connection, thread_id: &str, kind: &str, payload: Value) {
