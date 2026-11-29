@@ -98,7 +98,10 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         (reqwest::Method::GET, "api/integrations/upstreams"),
         (reqwest::Method::POST, "api/integrations/upstreams"),
         (reqwest::Method::PUT, "api/integrations/upstreams/anything"),
-        (reqwest::Method::DELETE, "api/integrations/upstreams/anything"),
+        (
+            reqwest::Method::DELETE,
+            "api/integrations/upstreams/anything",
+        ),
         (reqwest::Method::POST, "api/integrations/normai"),
         (reqwest::Method::POST, "api/integrations/normai/rotate"),
     ] {
