@@ -7394,6 +7394,11 @@ fn ensure_model_switch_barrier(
 ) -> Result<(), ApiError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let thread = load_thread(&transaction, thread_id)?;
+    // The endpoint is the account's, not the Thread's. A Thread carries no id of
+    // its own since schema 67, so asking it for one answered "no endpoint" on
+    // every turn and the comparison below read that as a move to another
+    // endpoint — one `model_switch` barrier per request, saying nothing.
+    let endpoint = upstreams::account(&transaction)?.map(|endpoint| endpoint.id);
     let previous: Option<(String, Option<String>)> = transaction
         .query_row(
             "SELECT model,upstream_id FROM reasoning_audits
@@ -7407,7 +7412,7 @@ fn ensure_model_switch_barrier(
             &model,
             upstream_id.as_deref(),
             &thread.model,
-            thread.upstream_id.as_deref(),
+            endpoint.as_deref(),
         )
     {
         persist_history_record(
@@ -7418,7 +7423,7 @@ fn ensure_model_switch_barrier(
                 payload: &json!({
                     "type": "model_switch",
                     "from": {"model": model, "upstream_id": upstream_id},
-                    "to": {"model": thread.model, "upstream_id": thread.upstream_id},
+                    "to": {"model": thread.model, "upstream_id": endpoint},
                     "role": "system",
                     "content": format!("Model switched: {} to {}", model, thread.model),
                 }),

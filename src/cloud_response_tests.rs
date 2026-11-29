@@ -3941,3 +3941,86 @@ async fn a_repeated_call_in_the_final_snapshot_is_one_history_record() {
         1
     );
 }
+
+/// The endpoint belongs to the account, so a turn that keeps both the model and
+/// the endpoint writes no barrier. Reading the Thread's own `upstream_id` (NULL
+/// on every Thread since schema 67) made each turn look like a move to another
+/// endpoint, and every request recorded a `model_switch` that said nothing.
+#[test]
+fn a_turn_on_the_account_endpoint_is_not_a_model_switch() {
+    fn insert_audit(connection: &Connection, model: &str, upstream_id: Option<&str>) {
+        connection
+            .execute(
+                "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,upstream_id)
+                 VALUES('switch-thread','inference',?,'completed',1,?)",
+                params![model, upstream_id],
+            )
+            .unwrap();
+    }
+    fn barriers(connection: &Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM history_records WHERE thread_id='switch-thread'
+                   AND kind='activity'
+                   AND json_extract(payload,'$.type')='model_switch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("switch.sqlite3");
+    let mut connection = open_user(&path, true).unwrap();
+    upstreams::store(&connection, "http://127.0.0.1:1/v1", "sk-fixture").unwrap();
+    let endpoint = upstreams::account(&connection).unwrap().unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('switch-thread','x','fixture-model','idle',1,1)",
+            [],
+        )
+        .unwrap();
+
+    insert_audit(&connection, "fixture-model", Some(&endpoint.id));
+    ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
+    assert_eq!(barriers(&connection), 0, "same endpoint, same model");
+
+    // An audit written before schema 40 stored no upstream. That half is
+    // unknown, not different, so it keeps a Thread replayable.
+    connection
+        .execute(
+            "DELETE FROM history_records WHERE thread_id='switch-thread'",
+            [],
+        )
+        .unwrap();
+    insert_audit(&connection, "fixture-model", None);
+    ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
+    assert_eq!(
+        barriers(&connection),
+        0,
+        "no recorded endpoint is not a switch"
+    );
+
+    // A real move still records one barrier.
+    connection
+        .execute(
+            "DELETE FROM history_records WHERE thread_id='switch-thread'",
+            [],
+        )
+        .unwrap();
+    insert_audit(&connection, "other-model", Some(&endpoint.id));
+    ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
+    assert_eq!(barriers(&connection), 1, "another model is a switch");
+
+    // And so does the account moving to another endpoint.
+    connection
+        .execute(
+            "DELETE FROM history_records WHERE thread_id='switch-thread'",
+            [],
+        )
+        .unwrap();
+    insert_audit(&connection, "fixture-model", Some("another.host"));
+    ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
+    assert_eq!(barriers(&connection), 1, "another endpoint is a switch");
+}
