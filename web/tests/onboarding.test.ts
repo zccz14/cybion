@@ -51,13 +51,15 @@ test("manuals are never presented as \"references\" in user-facing copy", () => 
   }
 })
 
-test("help is a normal route and model connection errors have explicit, non-blocking recovery", () => {
+test("help is a normal route and a missing endpoint has explicit, non-blocking recovery", () => {
   assert.match(main, /path="\/help" element=\{<Page/)
   assert.match(main, /to: "\/help", label: t\("help"\), icon: CircleHelpIcon/)
   const composer = main.slice(main.indexOf("function NewThreadPage("), main.indexOf("function ThreadConversation("))
-  assert.match(composer, /const connection = useNormaiConnection\(sdk\)/)
-  assert.match(composer, /connection\.error && <Alert>/)
-  assert.match(composer, /connection\.refetch\(\)/)
+  // The composer asks the same question the settings page answers: does this
+  // account have an endpoint at all.
+  assert.match(composer, /const endpoint = useQuery\(\{ queryKey: \["norm"\]/)
+  assert.match(composer, /endpoint\.data && !endpoint\.data\.configured && <Alert>/)
   assert.match(composer, /<Link to="\/configuration">\{help\.modelAction\}/)
-  assert.doesNotMatch(composer, /disabled=\{[^}]*connection\.(isError|error|isPending)/)
+  // The notice never disables the composer: the draft survives a missing key.
+  assert.doesNotMatch(composer, /disabled=\{[^}]*endpoint\.(isError|error|isPending)/)
 })

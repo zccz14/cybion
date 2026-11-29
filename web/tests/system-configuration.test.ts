@@ -9,16 +9,15 @@ const personal = main.slice(main.indexOf("function ConfigurationPage("), main.in
 test("personal configuration contains only personal controls, even for administrators", () => {
   assert.match(personal, /function ConfigurationPage\(\{ sdk \}/)
   assert.doesNotMatch(personal, /isAdmin|ExperimentalFeatures|RequestHeaders|user_agent|originator|saveHeaders|SystemConfiguration/)
-  for (const feature of ["ThreadDefaultsCard", "NormaiUpstreamCard", "LinkitNotifications", "/api/integrations/upstreams", 'to="/api"', 'to="/workers"']) assert.ok(personal.includes(feature))
+  for (const feature of ["ThreadDefaultsCard", "NormUpstreamCard", "LinkitNotifications", "/api/integrations/norm", 'to="/api"', 'to="/workers"']) assert.ok(personal.includes(feature))
   assert.doesNotMatch(personal, /CtxIntegration|integrations\/ctx/)
   assert.match(main, /path="\/configuration" element=\{<ConfigurationPage sdk=\{sdk\} \/>/)
   assert.match(main, /path="\/settings" element=\{<ConfigurationPage sdk=\{sdk\} \/>/)
 })
 
-test("the personal page reaches manual upstreams only through the NormAI card", () => {
-  const page = personal.slice(0, personal.indexOf("const NORMAI_HOST"))
-  assert.match(page, /<NormaiUpstreamCard key=\{session\?\.sessionId\} sdk=\{sdk\} \/>/)
-  assert.doesNotMatch(page, /UpstreamsCard|UpstreamsManager/)
+test("the personal page offers exactly one endpoint card and no endpoint editor", () => {
+  assert.match(personal, /<NormUpstreamCard key=\{session\?\.sessionId\} sdk=\{sdk\} \/>/)
+  assert.doesNotMatch(personal, /NormaiUpstreamCard|UpstreamsCard|UpstreamsManager|AddUpstreamForm/)
 })
 
 test("system configuration has a dedicated route, bilingual title, and admin navigation entry", () => {

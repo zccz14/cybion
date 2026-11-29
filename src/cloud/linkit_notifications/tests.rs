@@ -200,7 +200,18 @@ fn identity(f: &Fixture) -> axum::Extension<Caller> {
 async fn upstream_of(f: &Fixture) -> Upstream {
     let id = f.upstream.id.clone();
     user_db(&f.state, &f.user, false, move |connection| {
-        upstreams::load(connection, &id)
+        Ok(connection.query_row(
+            "SELECT id,name,base_url,api_key FROM upstreams WHERE id=?",
+            [&id],
+            |row| {
+                Ok(Upstream {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    base_url: row.get(2)?,
+                    api_key: row.get(3)?,
+                })
+            },
+        )?)
     })
     .await
     .unwrap()
@@ -608,25 +619,22 @@ async fn linkit_and_upstream_saves_do_not_overwrite_each_other() {
     let mut linkit = saved(&f);
     linkit.linkit_bot_token = "sk-new-linkit".into();
     linkit.linkit_username = "new-name".into();
-    let upstream = upstreams::update(
-        State(f.state.clone()),
-        identity(&f),
-        AxumPath(f.upstream.id.clone()),
-        Json(upstreams::UpdateUpstreamInput {
-            name: "renamed".to_owned(),
-            base_url: format!("{}/v1", f.upstream.base_url.trim_end_matches("/v1")),
-            api_key: Some("sk-new-upstream".to_owned()),
-        }),
-    )
+    let id = f.upstream.id.clone();
+    user_db(&f.state, &f.user, true, move |connection| {
+        connection.execute(
+            "UPDATE upstreams SET name=?,api_key=?,updated_at=? WHERE id=?",
+            params!["renamed", "sk-new-upstream", now(), id],
+        )?;
+        Ok(())
+    })
     .await
-    .unwrap()
-    .0;
+    .unwrap();
     save_settings(&f.state, &f.user, &linkit).await.unwrap();
     let result = saved(&f);
     assert_eq!(result.linkit_bot_token, "sk-new-linkit");
     assert_eq!(result.linkit_username, "new-name");
     let stored = upstream_of(&f).await;
-    assert_eq!(stored.id, upstream.id);
+    assert_eq!(stored.id, f.upstream.id);
     assert_eq!(stored.name, "renamed");
     assert_eq!(stored.api_key, "sk-new-upstream");
 }

@@ -1,17 +1,15 @@
-//! Running an account on Norm instead of the hosted NormAI gateway.
+//! Running an account on Norm.
 //!
-//! The two gateways answer the same consumption surface, so "using Norm" is not a
+//! Norm answers the consumption surface Cybion speaks, so "using Norm" is not a
 //! second code path through inference: it is one upstream row pointed at
 //! `https://norm.ntnl.io/v1` holding a Norm consumer key. Everything that reads an
 //! upstream — Responses streaming, image generation, web search, audio
 //! transcription, request-cost settlement — keeps working unchanged.
 //!
-//! What is genuinely different is who issues the key. NormAI's credential is
-//! minted by the controller with the user's browser session (`normai.rs`); a Norm
-//! key is created on `norm.ntnl.io` by the user and pasted here, because Norm's
-//! management surface authenticates each request with a browser-held Ed25519 key
-//! and the controller holds no such key. So this module stores what the user
-//! pasted and never calls Norm on its own.
+//! The key is created on `norm.ntnl.io` by the user and pasted here, because
+//! Norm's management surface authenticates each request with a browser-held
+//! Ed25519 key and the controller holds no such key. So this module stores what
+//! the user pasted and never calls Norm on its own.
 //!
 //! One row, one meaning: the `Norm` upstream is the record of "this account runs
 //! on Norm". Its presence is the switch, so there is no second flag to keep in
@@ -22,16 +20,16 @@ use super::*;
 
 /// The Norm gateway's base URL. Threads reach `{BASE}/responses`.
 const NORM_API_URL: &str = "https://norm.ntnl.io/v1";
-/// The row that records "this account runs on Norm". NormAI's own row is named
-/// `NormAI`; the two are never confused because they live on different hosts.
+/// The row that records "this account runs on Norm", named after the gateway it
+/// points at.
 const NORM_UPSTREAM_NAME: &str = "Norm";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SwitchInput {
     /// The Norm consumer key created on norm.ntnl.io. An empty string is how the
-    /// settings page hands the account back to NormAI, so the field itself is
-    /// required: a body that forgot it must not read as "switch back".
+    /// settings page stops using Norm, so the field itself is required: a body
+    /// that forgot it must not read as "stop".
     pub(super) api_key: String,
 }
 
@@ -43,14 +41,12 @@ pub(super) struct NormView {
     pub(super) base_url: String,
 }
 
-/// Whether this account runs on Norm. Read by the settings page and by the
-/// automatic NormAI connect, which must not mint a credential it would ignore.
+/// Whether this account runs on Norm.
 ///
 /// A user whose database was never created owns no upstreams, so it cannot be
 /// running on Norm. Opening that file read-only answers an error rather than an
-/// empty list — and it is not this function's error to report: it runs on every
-/// workspace load, since that load calls the automatic NormAI connect.
-pub(super) async fn configured(state: &AppState, user: &User) -> Result<bool, ApiError> {
+/// empty list, so that case is answered before the read.
+async fn configured(state: &AppState, user: &User) -> Result<bool, ApiError> {
     if !user.path.exists() {
         return Ok(false);
     }
@@ -67,8 +63,8 @@ pub(super) async fn read(
     }))
 }
 
-/// Stores the pasted key as the account's Norm upstream and moves the Threads
-/// that were running on NormAI over to it; an empty key hands the account back.
+/// Stores the pasted key as the account's Norm upstream and moves every Thread
+/// over to it; an empty key leaves the account with no endpoint at all.
 pub(super) async fn update(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
@@ -97,63 +93,54 @@ async fn norm_row(state: &AppState, user: &User) -> Result<Option<Upstream>, Api
     .await
 }
 
-/// Writes (or rewrites) the Norm row and moves every Thread that was running on
-/// NormAI over to it.
+/// Writes (or rewrites) the Norm row and moves every Thread over to it.
 ///
-/// Those Threads are the ones running on the account default nobody picked by
-/// hand, and leaving them behind is exactly the split this switch exists to
-/// remove: the user pasted a key so that *the account* stops paying through
-/// NormAI. Threads pointed at some other upstream are untouched — an explicit
-/// choice outranks the account-wide switch.
+/// "The account runs on Norm" is one fact, and leaving Threads behind on an
+/// endpoint nobody maintains any more is exactly the split this row exists to
+/// remove: the user pasted a key so that the whole account pays through Norm.
 async fn save(state: &AppState, user: &User, api_key: String) -> Result<(), ApiError> {
     user_db(state, user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let upstreams = upstreams::load_all(&transaction)?;
-        let previous_normai = upstreams
-            .iter()
-            .find(|upstream| normai::is_normai(upstream))
-            .map(|upstream| upstream.id.clone());
         let id = write_norm_row(&transaction, api_key)?;
         // Threads with no endpoint at all are new users who have not run yet;
         // they follow the same account default.
-        bind_in(&transaction, &id, previous_normai.as_deref())?;
+        bind_in(&transaction, &id)?;
         transaction.execute(
             "INSERT OR IGNORE INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode) VALUES(1,?,?,?,0,?,0)",
             params![DEFAULT_MODEL, id, "medium", DEFAULT_CONTEXT_BUDGET_TOKENS],
         )?;
-        bind_default_in(&transaction, &id, previous_normai.as_deref())?;
+        bind_default_in(&transaction, &id)?;
+        // Nothing can name another endpoint any more, so every other row is a
+        // leftover no surface can refresh. Threads and defaults point at Norm by
+        // now, which is what lets the leftovers go.
+        transaction.execute("DELETE FROM upstreams WHERE id<>?", [&id])?;
         transaction.commit()?;
         Ok(())
     })
     .await
 }
 
-/// Drops the Norm row and hands whatever it served to the NormAI row, when one
-/// is still stored.
+/// Drops the Norm row: the account stops having an endpoint, and every Thread
+/// that used it is left with none rather than pointing at a row that no longer
+/// exists.
 ///
 /// The switch itself stays local: it writes what the user pasted and nothing
-/// else. In particular it does not call NormAI — a settings page action must not
-/// fail because another gateway is unreachable today. Threads that end up with
-/// no endpoint are picked up by the automatic NormAI connect on the next
-/// workspace load, which binds them the same way it binds a new account.
+/// else. A settings page action must not depend on another host being reachable
+/// today. Threads left without an endpoint say so on their next turn, which is
+/// what the account actually is until a key is pasted again.
 async fn clear(state: &AppState, user: &User) -> Result<(), ApiError> {
     user_db(state, user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let upstreams = upstreams::load_all(&transaction)?;
-        let Some(norm) = upstreams.iter().find(|upstream| is_norm(upstream)) else {
+        let Some(norm) = upstreams::load_all(&transaction)?.into_iter().find(is_norm) else {
             return Ok(());
         };
-        let normai = upstreams
-            .iter()
-            .find(|upstream| normai::is_normai(upstream))
-            .map(|upstream| upstream.id.clone());
         transaction.execute(
-            "UPDATE threads SET upstream_id=? WHERE upstream_id=?",
-            params![normai, norm.id],
+            "UPDATE threads SET upstream_id=NULL WHERE upstream_id=?",
+            [&norm.id],
         )?;
         transaction.execute(
-            "UPDATE thread_defaults SET upstream_id=? WHERE upstream_id=?",
-            params![normai, norm.id],
+            "UPDATE thread_defaults SET upstream_id=NULL WHERE upstream_id=?",
+            [&norm.id],
         )?;
         transaction.execute("DELETE FROM upstreams WHERE id=?", [&norm.id])?;
         transaction.commit()?;
@@ -193,38 +180,22 @@ fn write_norm_row(connection: &Connection, api_key: String) -> Result<String, Ap
     Ok(upstream.id)
 }
 
-/// Points every Thread that had no endpoint, or the NormAI one, at Norm.
-fn bind_in(connection: &Connection, norm: &str, normai: Option<&str>) -> Result<(), ApiError> {
+/// Points every Thread at Norm: the ones that never had an endpoint, and the
+/// ones still naming an endpoint this account no longer runs on.
+fn bind_in(connection: &Connection, norm: &str) -> Result<(), ApiError> {
     connection.execute(
-        "UPDATE threads SET upstream_id=? WHERE upstream_id IS NULL",
-        [norm],
+        "UPDATE threads SET upstream_id=? WHERE upstream_id IS NULL OR upstream_id<>?",
+        params![norm, norm],
     )?;
-    if let Some(normai) = normai {
-        connection.execute(
-            "UPDATE threads SET upstream_id=? WHERE upstream_id=?",
-            params![norm, normai],
-        )?;
-    }
     Ok(())
 }
 
-/// The new-Thread default follows the same rule: only a default that was never
-/// chosen, or that still names NormAI, moves.
-fn bind_default_in(
-    connection: &Connection,
-    norm: &str,
-    normai: Option<&str>,
-) -> Result<(), ApiError> {
+/// The new-Thread default follows the same rule.
+fn bind_default_in(connection: &Connection, norm: &str) -> Result<(), ApiError> {
     connection.execute(
-        "UPDATE thread_defaults SET upstream_id=? WHERE id=1 AND upstream_id IS NULL",
-        [norm],
+        "UPDATE thread_defaults SET upstream_id=? WHERE id=1 AND (upstream_id IS NULL OR upstream_id<>?)",
+        params![norm, norm],
     )?;
-    if let Some(normai) = normai {
-        connection.execute(
-            "UPDATE thread_defaults SET upstream_id=? WHERE id=1 AND upstream_id=?",
-            params![norm, normai],
-        )?;
-    }
     Ok(())
 }
 

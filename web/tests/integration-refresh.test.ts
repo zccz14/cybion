@@ -9,18 +9,14 @@ const popover = readPackageSource("components/thread-settings-popover.tsx")
 const fields = readPackageSource("components/thread-settings-fields.tsx")
 const button = readPackageSource("components/thread-settings-button.tsx")
 
-test("personal configuration manages multiple Responses-compatible upstreams without exposing keys", () => {
-  assert.match(source, /apiBaseUrlDescription: "Cybion sends model requests to this URL with \/responses appended\./)
-  assert.match(source, /apiKeyDescription: "Stored per user and never returned to the browser\./)
-  assert.match(source, /apiBaseUrlDescription: "Cybion 会在这个地址后追加 \/responses 发送模型请求。/)
-  assert.match(source, /apiKeyDescription: "按用户保存，永远不会返回到浏览器。/)
-  assert.match(source, /"\/api\/integrations\/upstreams"/)
-  assert.match(source, /<UpstreamsManager sdk=\{sdk\} \/>/)
-  assert.match(source, /api_key: apiKey/)
+test("personal configuration takes one Norm key and never shows it back", () => {
+  assert.match(source, /normKeyDescription: "Created on norm\.ntnl\.io under Downstream tokens\. Stored per user and never returned to the browser\./)
+  assert.match(source, /normKeyDescription: "在 norm\.ntnl\.io 的「下游消费者」页创建。按用户保存，永远不会返回到浏览器。/)
+  assert.match(source, /"\/api\/integrations\/norm"/)
+  assert.match(source, /api_key: apiKey\.trim\(\)/)
   assert.match(source, /type="password" autoComplete="new-password"/)
-  assert.match(source, /function AddUpstreamForm/)
-  assert.match(source, /window\.confirm\(t\("upstreamDeleteConfirm"\)\)/)
-  assert.doesNotMatch(source, /openai_consumer_secret/)
+  assert.match(source, /window\.confirm\(t\("normClearConfirm"\)\)/)
+  assert.doesNotMatch(source, /openai_consumer_secret|api_base_url|api_key_configured/)
 })
 
 test("each upstream owns its model catalog and the model pickers group by upstream", () => {
@@ -28,7 +24,6 @@ test("each upstream owns its model catalog and the model pickers group by upstre
   const schema = readPackageSource("lib/thread-settings.ts")
   // The account's catalogs are read through the provider by the one settings
   // control, so no surface outside the package fetches or groups them any more.
-  assert.match(source, /"\/api\/integrations\/upstreams"/)
   assert.match(readPackageSource("hooks/use-thread-settings-data.ts"), /`\/api\/integrations\/upstreams\/models\$\{kind \? `\?kind=\$\{kind\}` : ""\}`/)
   assert.match(fields, /modelGroups\(models\.data\?\.upstreams, value\.upstream_id, value\.model\)/)
   assert.match(readPackageSource("lib/model-catalog.ts"), /export function modelSelection\(upstreamId: string \| null, model: string\)/)
@@ -41,7 +36,5 @@ test("each upstream owns its model catalog and the model pickers group by upstre
   assert.match(view, /\{ownedThread && <ThreadSettingsButton threadId=\{threadId\} value=\{ownedThread\}/)
   assert.match(button, /threadSettingsPatch\(next, saved\)/)
   assert.match(fields, /<SelectGroup key=\{group\.id\}>/)
-  assert.match(source, /availableModels: "Available models"/)
-  assert.match(source, /availableModels: "可用模型"/)
   assert.doesNotMatch(source, /THREAD_MODELS/)
 })
