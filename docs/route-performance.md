@@ -97,9 +97,9 @@ consequences worth stating:
   recovery, statistics patrol, ultimate machines, eXe relay polling, cost
   reconciliation) run inside the process and call functions, not the HTTP
   interface. They produce no matched request, so they add no row.
-- **Outbound calls are not counted.** Talk to an upstream gateway, Linkit,
-  NormAI or the eXe relay leaves the process; this page never sees it. Outbound
-  bytes are the traffic counters' business, not this audit's.
+- **Outbound calls are not counted.** Talk to the Norm gateway, Linkit or the
+  eXe relay leaves the process; this page never sees it. Outbound bytes are the
+  traffic counters' business, not this audit's.
 - **Device polling is counted.** A paired Worker polls the controller over HTTP
   (`/worker/v1/...`), and `eXe` devices and the browser poll too. That is real
   traffic on a real route, so it is measured like everything else — and it is

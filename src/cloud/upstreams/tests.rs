@@ -1,5 +1,5 @@
 use super::*;
-use crate::cloud::tests::{insert_upstream, test_state};
+use crate::cloud::tests::{insert_upstream, insert_upstream_with_key, test_state};
 
 fn identity(user: &User) -> axum::Extension<Caller> {
     axum::Extension(Caller {
@@ -8,10 +8,6 @@ fn identity(user: &User) -> axum::Extension<Caller> {
             bearer: String::new(),
         },
     })
-}
-
-fn create(upstream: CreateUpstreamInput) -> Json<CreateUpstreamInput> {
-    Json(upstream)
 }
 
 #[test]
@@ -198,192 +194,6 @@ async fn creating_threads_requires_an_existing_upstream() {
 }
 
 #[tokio::test]
-async fn upstream_crud_enforces_unique_names_and_allows_deleting_in_use() {
-    let (_root, state) = test_state();
-    let user = user_for_subject(&state, "crud-owner").unwrap();
-
-    let created = create(upstreams_input(
-        "alpha",
-        "http://127.0.0.1:9/v1",
-        Some("sk-alpha"),
-    ));
-    let alpha = super::create(State(state.clone()), identity(&user), created)
-        .await
-        .unwrap()
-        .0;
-    assert!(alpha.api_key_configured);
-    let beta = super::create(
-        State(state.clone()),
-        identity(&user),
-        create(upstreams_input("beta", "http://127.0.0.1:10/v1", None)),
-    )
-    .await
-    .unwrap()
-    .0;
-
-    let duplicate = super::create(
-        State(state.clone()),
-        identity(&user),
-        create(upstreams_input("alpha", "http://127.0.0.1:11/v1", None)),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(duplicate.status, StatusCode::CONFLICT);
-
-    let renamed = super::update(
-        State(state.clone()),
-        identity(&user),
-        AxumPath(beta.id.clone()),
-        Json(UpdateUpstreamInput {
-            name: "beta".to_owned(),
-            base_url: "http://127.0.0.1:10/v1".to_owned(),
-            api_key: Some("sk-beta".to_owned()),
-        }),
-    )
-    .await
-    .unwrap()
-    .0;
-    assert!(renamed.api_key_configured);
-    let conflict = super::update(
-        State(state.clone()),
-        identity(&user),
-        AxumPath(beta.id.clone()),
-        Json(UpdateUpstreamInput {
-            name: "alpha".to_owned(),
-            base_url: "http://127.0.0.1:10/v1".to_owned(),
-            api_key: None,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(conflict.status, StatusCode::CONFLICT);
-
-    // Deleting an upstream that a Thread still runs on is allowed; the Thread
-    // fails at its next use until it is pointed at another upstream.
-    let thread = create_thread_for(
-        &state,
-        &user,
-        serde_json::from_value(json!({"upstream_id": alpha.id})).unwrap(),
-        ThreadOrigin::Web,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        super::delete(
-            State(state.clone()),
-            identity(&user),
-            AxumPath(alpha.id.clone())
-        )
-        .await
-        .unwrap(),
-        StatusCode::NO_CONTENT
-    );
-    let unbound = ensure_thread_upstream(&state, &user, &thread.id)
-        .await
-        .unwrap_err();
-    assert_eq!(unbound.status, StatusCode::CONFLICT);
-    assert_eq!(unbound.message, "configure an upstream for this thread");
-
-    // The default upstream is deletable as well; new Threads fail until the
-    // default is adjusted.
-    let defaults_use = update_thread_defaults(
-        State(state.clone()),
-        identity(&user),
-        Json(ThreadDefaults {
-            search_source: None,
-            budget_usd_nanos: 0,
-            audio_transcription_model: None,
-            model: "gpt-6-astra".to_owned(),
-            upstream_id: Some(beta.id.clone()),
-            reasoning_effort: "medium".to_owned(),
-            service_tier_fast: false,
-            context_budget_tokens: 200_000,
-            minimal_mode: false,
-            image_generation_model: String::new(),
-            max_loaded_manuals: 12,
-            initial_manual_ids: Vec::new(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        defaults_use.0.upstream_id.as_deref(),
-        Some(beta.id.as_str())
-    );
-    assert_eq!(
-        super::delete(
-            State(state.clone()),
-            identity(&user),
-            AxumPath(beta.id.clone())
-        )
-        .await
-        .unwrap(),
-        StatusCode::NO_CONTENT
-    );
-    let unresolved = create_thread_for(
-        &state,
-        &user,
-        serde_json::from_value(json!({})).unwrap(),
-        ThreadOrigin::Web,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(unresolved.status, StatusCode::NOT_FOUND);
-    assert_eq!(unresolved.message, "upstream not found");
-
-    // Pointing Thread and defaults at a fresh upstream restores both.
-    let gamma = super::create(
-        State(state.clone()),
-        identity(&user),
-        create(upstreams_input("gamma", "http://127.0.0.1:12/v1", None)),
-    )
-    .await
-    .unwrap()
-    .0;
-    bind_thread_to(&state, &user, &thread.id, &gamma.id).await;
-    ensure_thread_upstream(&state, &user, &thread.id)
-        .await
-        .unwrap();
-    let restored_defaults = update_thread_defaults(
-        State(state.clone()),
-        identity(&user),
-        Json(ThreadDefaults {
-            search_source: None,
-            budget_usd_nanos: 0,
-            audio_transcription_model: None,
-            model: "gpt-6-astra".to_owned(),
-            upstream_id: Some(gamma.id.clone()),
-            reasoning_effort: "medium".to_owned(),
-            service_tier_fast: false,
-            context_budget_tokens: 200_000,
-            minimal_mode: false,
-            image_generation_model: String::new(),
-            max_loaded_manuals: 12,
-            initial_manual_ids: Vec::new(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        restored_defaults.0.upstream_id.as_deref(),
-        Some(gamma.id.as_str())
-    );
-    let recovered = create_thread_for(
-        &state,
-        &user,
-        serde_json::from_value(json!({})).unwrap(),
-        ThreadOrigin::Web,
-    )
-    .await
-    .unwrap();
-    assert_eq!(recovered.upstream_id.as_deref(), Some(gamma.id.as_str()));
-
-    let listed = super::list(State(state), identity(&user)).await.unwrap().0;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, gamma.id);
-}
-
-#[tokio::test]
 async fn model_catalogs_fetch_every_upstream_and_isolate_failures() {
     use tokio::io::AsyncReadExt;
 
@@ -456,30 +266,22 @@ async fn model_catalogs_fetch_every_upstream_and_isolate_failures() {
             .unwrap();
     });
 
-    let healthy = super::create(
-        State(state.clone()),
-        identity(&user),
-        create(upstreams_input(
-            "healthy",
-            &format!("http://127.0.0.1:{good_port}/v1"),
-            Some("sk-good"),
-        )),
+    let healthy = insert_upstream_with_key(
+        &state,
+        &user,
+        "healthy",
+        &format!("http://127.0.0.1:{good_port}/v1"),
+        "sk-good",
     )
-    .await
-    .unwrap()
-    .0;
-    let broken = super::create(
-        State(state.clone()),
-        identity(&user),
-        create(upstreams_input(
-            "broken",
-            &format!("http://127.0.0.1:{bad_port}/v1"),
-            Some("sk-bad"),
-        )),
+    .await;
+    let broken = insert_upstream_with_key(
+        &state,
+        &user,
+        "broken",
+        &format!("http://127.0.0.1:{bad_port}/v1"),
+        "sk-bad",
     )
-    .await
-    .unwrap()
-    .0;
+    .await;
 
     let catalogs = super::models(
         State(state),
@@ -547,18 +349,14 @@ async fn image_model_catalogs_fetch_kind_image_and_reject_unknown_kinds() {
             .unwrap();
     });
 
-    let images = super::create(
-        State(state.clone()),
-        identity(&user),
-        create(upstreams_input(
-            "images",
-            &format!("http://127.0.0.1:{port}/v1"),
-            Some("sk-image"),
-        )),
+    let images = insert_upstream_with_key(
+        &state,
+        &user,
+        "images",
+        &format!("http://127.0.0.1:{port}/v1"),
+        "sk-image",
     )
-    .await
-    .unwrap()
-    .0;
+    .await;
 
     let catalogs = super::models(
         State(state.clone()),
@@ -587,26 +385,4 @@ async fn image_model_catalogs_fetch_kind_image_and_reject_unknown_kinds() {
     .await
     .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
-}
-
-fn upstreams_input(name: &str, base_url: &str, api_key: Option<&str>) -> CreateUpstreamInput {
-    CreateUpstreamInput {
-        name: name.to_owned(),
-        base_url: base_url.to_owned(),
-        api_key: api_key.map(str::to_owned),
-    }
-}
-
-async fn bind_thread_to(state: &AppState, user: &User, thread_id: &str, upstream_id: &str) {
-    let thread_id = thread_id.to_owned();
-    let upstream_id = upstream_id.to_owned();
-    user_db(state, user, false, move |connection| {
-        connection.execute(
-            "UPDATE threads SET upstream_id=? WHERE id=?",
-            params![upstream_id, thread_id],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
 }

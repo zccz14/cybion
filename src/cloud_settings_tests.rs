@@ -70,38 +70,53 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     assert!(admin_user_sync(&state.admin_db_path, "http-settings-owner", true).unwrap());
+    // The account's endpoint is now a row only the settings page writes; seed it
+    // the way the Norm switch would so the rest of the round trip stays the same.
+    let owner = user_for_subject(&state, "http-settings-owner").unwrap();
+    let seeded = crate::cloud::tests::insert_upstream_with_key(
+        &state,
+        &owner,
+        "http fixture",
+        "http://127.0.0.1:9/v1",
+        "sk-http-fixture",
+    )
+    .await;
+    let upstream_id = seeded.id.clone();
+    let other_owner = user_for_subject(&state, "http-settings-other").unwrap();
+    let other_upstream = crate::cloud::tests::insert_upstream(
+        &state,
+        &other_owner,
+        "other",
+        "http://127.0.0.1:9/v1",
+    )
+    .await;
     let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
     let client = reqwest::Client::new();
-    let upstreams_url = format!("{base}/api/integrations/upstreams");
-    let created_upstream: Value = client
-        .post(&upstreams_url)
-        .bearer_auth(&token)
-        .json(&json!({"name":"http fixture","base_url":"http://127.0.0.1:9/v1","api_key":"sk-http-fixture"}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let upstream_id = created_upstream["id"].as_str().unwrap().to_owned();
-    assert_eq!(created_upstream["name"], "http fixture");
-    assert_eq!(created_upstream["base_url"], "http://127.0.0.1:9/v1");
-    assert_eq!(created_upstream["api_key_configured"], true);
-    let listed_upstreams: Value = client
-        .get(&upstreams_url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(listed_upstreams[0]["id"], created_upstream["id"]);
-    assert!(listed_upstreams[0].get("api_key").is_none());
+    // The endpoint editor and the managed NormAI credential are gone: nothing
+    // may re-create an upstream or mint a credential over HTTP.
+    for (method, path) in [
+        (reqwest::Method::GET, "api/integrations/upstreams"),
+        (reqwest::Method::POST, "api/integrations/upstreams"),
+        (reqwest::Method::PUT, "api/integrations/upstreams/anything"),
+        (
+            reqwest::Method::DELETE,
+            "api/integrations/upstreams/anything",
+        ),
+        (reqwest::Method::POST, "api/integrations/normai"),
+        (reqwest::Method::POST, "api/integrations/normai/rotate"),
+    ] {
+        assert_eq!(
+            client
+                .request(method, format!("{base}/{path}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{path} must stay deleted"
+        );
+    }
     let settings_url = format!("{base}/api/thread-defaults");
     let defaults = json!({"model":"gpt-6-astra","upstream_id":upstream_id,"reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000,"minimal_mode":false,"image_generation_model":"gpt-image-2","audio_transcription_model":null,"search_source":null,"max_loaded_manuals":12,"initial_manual_ids":[],"budget_usd_nanos":0});
     for method in [reqwest::Method::GET, reqwest::Method::PUT] {
@@ -314,20 +329,7 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         unchanged_features,
         json!({"thread_id_header":true,"session_id_header":false})
     );
-    let other_upstream: Value = client
-        .post(&upstreams_url)
-        .bearer_auth(&other_token)
-        .json(&json!({"name":"other","base_url":"http://127.0.0.1:9/v1"}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(other_upstream["api_key_configured"], false);
-    let other_defaults = json!({"model":"gpt-6-astra","upstream_id":other_upstream["id"],"reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000});
+    let other_defaults = json!({"model":"gpt-6-astra","upstream_id":other_upstream.id,"reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000});
     assert_eq!(
         client
             .put(&settings_url)
@@ -397,24 +399,17 @@ async fn authenticated_http_models_route_serves_the_endpoint_catalog() {
     let (catalog_port, catalog) = serve_model_catalog_once().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let owner = user_for_subject(&state, "http-models-owner").unwrap();
+    let created = crate::cloud::tests::insert_upstream_with_key(
+        &state,
+        &owner,
+        "catalog",
+        &format!("http://127.0.0.1:{catalog_port}/v1"),
+        "sk-http-models",
+    )
+    .await;
     let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
     let client = reqwest::Client::new();
-    let created: Value = client
-        .post(format!("{base}/api/integrations/upstreams"))
-        .bearer_auth(&token)
-        .json(&json!({
-            "name": "catalog",
-            "base_url": format!("http://127.0.0.1:{catalog_port}/v1"),
-            "api_key": "sk-http-models",
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
     let models: Value = client
         .get(format!("{base}/api/integrations/upstreams/models"))
         .bearer_auth(&token)
@@ -428,7 +423,7 @@ async fn authenticated_http_models_route_serves_the_endpoint_catalog() {
         .unwrap();
     let upstreams = models["upstreams"].as_array().unwrap();
     assert_eq!(upstreams.len(), 1);
-    assert_eq!(upstreams[0]["id"], created["id"]);
+    assert_eq!(upstreams[0]["id"], created.id);
     assert_eq!(upstreams[0]["name"], "catalog");
     assert_eq!(
         upstreams[0]["models"],
@@ -464,18 +459,14 @@ async fn available_models_come_from_each_configured_endpoint_catalog() {
     assert!(empty.upstreams.is_empty());
 
     let (catalog_port, catalog) = serve_model_catalog_once().await;
-    let created = upstreams::create(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(upstreams::CreateUpstreamInput {
-            name: "custom".to_owned(),
-            base_url: format!("http://127.0.0.1:{catalog_port}/v1"),
-            api_key: Some("sk-custom".to_owned()),
-        }),
+    let created = crate::cloud::tests::insert_upstream_with_key(
+        &state,
+        &user,
+        "custom",
+        &format!("http://127.0.0.1:{catalog_port}/v1"),
+        "sk-custom",
     )
-    .await
-    .unwrap()
-    .0;
+    .await;
     let models = upstreams::models(
         State(state.clone()),
         browser_identity_for(&user),
@@ -531,18 +522,14 @@ async fn the_audio_picker_reads_the_upstream_speech_to_text_catalog() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "audio-models-owner").unwrap();
     let (catalog_port, catalog) = serve_model_catalog_once().await;
-    let created = upstreams::create(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(upstreams::CreateUpstreamInput {
-            name: "normai".to_owned(),
-            base_url: format!("http://127.0.0.1:{catalog_port}/v1"),
-            api_key: Some("sk-audio".to_owned()),
-        }),
+    let created = crate::cloud::tests::insert_upstream_with_key(
+        &state,
+        &user,
+        "norm",
+        &format!("http://127.0.0.1:{catalog_port}/v1"),
+        "sk-audio",
     )
-    .await
-    .unwrap()
-    .0;
+    .await;
     let catalogs = upstreams::models(
         State(state.clone()),
         browser_identity_for(&user),
@@ -578,101 +565,6 @@ async fn the_audio_picker_reads_the_upstream_speech_to_text_catalog() {
         Ok(_) => panic!("an unknown kind must not be forwarded"),
         Err(error) => assert_eq!(error.status, StatusCode::BAD_REQUEST),
     }
-}
-
-#[tokio::test]
-async fn user_upstream_configuration_round_trips_without_exposing_the_key() {
-    let (_root, state) = test_state();
-    let user = user_for_subject(&state, "api-config-owner").unwrap();
-    let initial = upstreams::list(State(state.clone()), browser_identity_for(&user))
-        .await
-        .unwrap()
-        .0;
-    assert!(initial.is_empty());
-
-    let saved = upstreams::create(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(upstreams::CreateUpstreamInput {
-            name: "user upstream".to_owned(),
-            base_url: "http://127.0.0.1:4242/v1/".to_owned(),
-            api_key: Some("sk-user-configured".to_owned()),
-        }),
-    )
-    .await
-    .unwrap()
-    .0;
-    assert_eq!(saved.name, "user upstream");
-    assert_eq!(saved.base_url, "http://127.0.0.1:4242/v1");
-    assert!(saved.api_key_configured);
-
-    let id = saved.id.clone();
-    let stored = user_db(&state, &user, false, move |connection| {
-        upstreams::load(connection, &id)
-    })
-    .await
-    .unwrap();
-    assert_eq!(stored.api_key, "sk-user-configured");
-    assert_eq!(stored.name, "user upstream");
-
-    // An update without a new key keeps the stored key.
-    let renamed = upstreams::update(
-        State(state.clone()),
-        browser_identity_for(&user),
-        AxumPath(saved.id.clone()),
-        Json(upstreams::UpdateUpstreamInput {
-            name: "renamed".to_owned(),
-            base_url: "http://127.0.0.1:4243/v1".to_owned(),
-            api_key: None,
-        }),
-    )
-    .await
-    .unwrap()
-    .0;
-    assert_eq!(renamed.name, "renamed");
-    assert_eq!(renamed.base_url, "http://127.0.0.1:4243/v1");
-    assert!(renamed.api_key_configured);
-
-    let duplicate = upstreams::create(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(upstreams::CreateUpstreamInput {
-            name: "renamed".to_owned(),
-            base_url: "http://127.0.0.1:4244/v1".to_owned(),
-            api_key: None,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(duplicate.status, StatusCode::CONFLICT);
-
-    let invalid = upstreams::update(
-        State(state.clone()),
-        browser_identity_for(&user),
-        AxumPath(saved.id.clone()),
-        Json(upstreams::UpdateUpstreamInput {
-            name: "renamed".to_owned(),
-            base_url: "ftp://provider.example/v1".to_owned(),
-            api_key: None,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
-
-    let unknown = upstreams::update(
-        State(state),
-        browser_identity_for(&user),
-        AxumPath("00000000-0000-4000-8000-000000000001".to_owned()),
-        Json(upstreams::UpdateUpstreamInput {
-            name: "missing".to_owned(),
-            base_url: "http://127.0.0.1:4245/v1".to_owned(),
-            api_key: None,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -94,18 +94,18 @@ for (const [language, theme] of [["zh", "light"], ["en", "dark"]] as const) {
   })
 }
 
-test("model initialization failure exposes repair without blocking a configured fallback or static help", async ({ page }) => {
-  const fixture = await stubWorkspace(page, { connectionFails: true, fallbackReady: true })
+test("a workspace with no endpoint says where to paste a key and still opens help", async ({ page }) => {
+  const fixture = await stubWorkspace(page, { normConfigured: false })
   await page.goto("/#/threads/new")
-  await expect(page.getByText("默认模型连接未能准备完成。", { exact: true })).toBeVisible()
-  await expect(page.getByRole("link", { name: "检查模型设置", exact: true })).toHaveAttribute("href", "#/configuration")
-  await page.locator("#new-thread-input").fill("Use my configured model")
+  await expect(page.getByText("还没有模型端点", { exact: true })).toBeVisible()
+  await expect(page.getByRole("link", { name: "打开个人配置", exact: true })).toHaveAttribute("href", "#/configuration")
+  // The notice points at the fix; it does not take the composer away.
+  await page.locator("#new-thread-input").fill("Draft before pasting a key")
   await expect(page.getByRole("button", { name: "开始对话", exact: true })).toBeEnabled()
-  fixture.state.connectionFails = false
-  await page.getByRole("button", { name: "重试连接", exact: true }).click()
-  await expect(page.getByText("默认模型连接未能准备完成。", { exact: true })).toHaveCount(0)
-  expect(fixture.writes.filter((entry) => entry.path === "/api/threads/start")).toHaveLength(0)
-  fixture.state.connectionFails = true
+  await page.goto("/#/configuration")
+  await expect(page.getByText("尚未配置端点", { exact: true })).toBeVisible()
+  await page.locator("#norm-consumer-key").fill("sk-norm-fixture")
+  await expect(page.getByRole("button", { name: "改用 Norm", exact: true })).toBeEnabled()
   await page.goto("/#/help")
   await expect(page.getByRole("heading", { name: "使用帮助", exact: true })).toBeVisible()
   await expect(page.getByText("发送失败怎么办？", { exact: true })).toBeVisible()
@@ -134,24 +134,8 @@ test("a rejected first message keeps its draft and exposes model-setting recover
   await page.getByRole("button", { name: "开始对话", exact: true }).click()
   await expect(page.getByRole("alert")).toContainText("未能开始这段对话")
   await expect(page.getByRole("alert")).toContainText("Fixture: model access denied")
-  await expect(page.getByRole("alert").getByRole("link", { name: "检查模型设置" })).toHaveAttribute("href", "#/configuration")
+  await expect(page.getByRole("alert").getByRole("link", { name: "打开个人配置" })).toHaveAttribute("href", "#/configuration")
   await expect(page.locator("#new-thread-input")).toHaveValue("Keep this unsent request")
   expect(fixture.writes.filter((entry) => entry.path === "/api/threads/start")).toHaveLength(1)
-  expect(fixture.unexpected).toEqual([])
-})
-
-
-test("repairing NormAI from settings clears the shared initialization warning", async ({ page }) => {
-  const fixture = await stubWorkspace(page, { connectionFails: true })
-  await page.goto("/#/threads/new")
-  await expect(page.getByText("默认模型连接未能准备完成。", { exact: true })).toBeVisible()
-  await page.getByRole("link", { name: "检查模型设置", exact: true }).click()
-  await expect(page.getByRole("button", { name: "连接 NormAI", exact: true })).toBeVisible()
-  fixture.state.connectionFails = false
-  await page.getByRole("button", { name: "连接 NormAI", exact: true }).click()
-  await expect(page.getByRole("button", { name: "重新签发密钥", exact: true })).toBeVisible()
-  await page.locator('.ux-sidebar a[href="#/threads"]').click()
-  await expect(page.locator("#new-thread-input")).toBeVisible()
-  await expect(page.getByText("默认模型连接未能准备完成。", { exact: true })).toHaveCount(0)
   expect(fixture.unexpected).toEqual([])
 })

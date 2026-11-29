@@ -46,7 +46,6 @@ mod linkit_notifications;
 mod machines;
 mod manual_loads;
 mod norm;
-mod normai;
 mod notes;
 mod objects;
 mod recovery;
@@ -89,7 +88,6 @@ const AUTH_AUDIENCES: [&str; 5] = [
 // endpoint; schema 16 materializes it into an upstream row.
 const OPENAI_BASE_URL: &str = "https://openai.ntnl.io/v1";
 const LINKIT_API_URL: &str = "https://linkit.ntnl.io";
-const NORMAI_API_URL: &str = "https://normai.ntnl.io";
 const WORKER_RELEASE_BASE_URL: &str = "https://github.com/zccz14/cybion-worker/releases/download";
 const WORKER_ANDROID_RELEASE_BASE_URL: &str =
     "https://github.com/zccz14/cybion-worker-for-android/releases/download";
@@ -209,7 +207,6 @@ struct AppState {
     admin_db_path: Arc<PathBuf>,
     client: reqwest::Client,
     linkit_api_url: String,
-    normai_api_url: String,
     /// The eXe relay this Controller signs and seals calls for. Devices carry
     /// their own endpoint list; the Controller only needs one entry.
     exe_api_url: String,
@@ -493,7 +490,6 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
             .timeout(Duration::from_secs(600))
             .build()?,
         linkit_api_url: LINKIT_API_URL.to_owned(),
-        normai_api_url: NORMAI_API_URL.to_owned(),
         exe_api_url: exe::API_URL.to_owned(),
         worker_release_base: WORKER_RELEASE_BASE_URL.to_owned(),
         worker_android_release_base: WORKER_ANDROID_RELEASE_BASE_URL.to_owned(),
@@ -869,7 +865,9 @@ async fn prepare_input_audio(
                 upstreams::for_thread_id(connection, upstream_id.as_deref())
             })
             .await?
-            .ok_or_else(|| ApiError::conflict("configure an upstream for this thread"))?
+            .ok_or_else(|| {
+                ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
+            })?
         }
     };
     for (object, media_type, bytes) in stored {
@@ -1057,7 +1055,11 @@ async fn audio_transcription_tool_output(
     }
     let upstream = match load_thread_upstream(state, user, thread).await {
         Ok(upstream) => upstream,
-        Err(_) => return Ok(json!({"error":"configure an upstream for this thread"})),
+        Err(_) => {
+            return Ok(
+                json!({"error":"connect Norm first: paste a consumer key in Personal settings"}),
+            );
+        }
     };
     let (text, request_id) = match transcribe_audio(
         state,
@@ -1168,21 +1170,11 @@ fn app(state: AppState) -> Router {
             "/api/experimental-features",
             get(experimental_features).put(update_experimental_features),
         )
-        .route(
-            "/api/integrations/upstreams",
-            get(upstreams::list).post(upstreams::create),
-        )
-        .route(
-            "/api/integrations/upstreams/{id}",
-            put(upstreams::update).delete(upstreams::delete),
-        )
         .route("/api/integrations/upstreams/models", get(upstreams::models))
         .route(
             "/api/integrations/upstreams/search-sources",
             get(upstreams::search_sources),
         )
-        .route("/api/integrations/normai", post(normai::connect))
-        .route("/api/integrations/normai/rotate", post(normai::rotate))
         .route("/api/integrations/norm", get(norm::read).put(norm::update))
         .route(
             "/api/integrations/linkit",
@@ -4078,9 +4070,9 @@ fn resolve_thread_upstream(
     requested: Option<String>,
     fallback: Option<String>,
 ) -> Result<String, ApiError> {
-    let id = requested
-        .or(fallback)
-        .ok_or_else(|| ApiError::conflict("configure a Responses-compatible upstream first"))?;
+    let id = requested.or(fallback).ok_or_else(|| {
+        ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
+    })?;
     require_upstream(connection, &id)?;
     Ok(id)
 }
@@ -4105,7 +4097,7 @@ fn resolve_child_upstream(
         }
     }
     Err(ApiError::conflict(
-        "configure a Responses-compatible upstream first",
+        "connect Norm first: paste a consumer key in Personal settings",
     ))
 }
 
@@ -4120,7 +4112,9 @@ async fn load_thread_upstream(
         upstreams::for_thread_id(connection, id.as_deref())
     })
     .await?
-    .ok_or_else(|| ApiError::conflict("configure an upstream for this thread"))
+    .ok_or_else(|| {
+        ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
+    })
 }
 
 /// Fails unless the thread references an existing upstream, mirroring the
@@ -4141,7 +4135,9 @@ async fn ensure_thread_upstream(
     })
     .await?;
     if !bound {
-        return Err(ApiError::conflict("configure an upstream for this thread"));
+        return Err(ApiError::conflict(
+            "connect Norm first: paste a consumer key in Personal settings",
+        ));
     }
     Ok(())
 }
@@ -4157,7 +4153,7 @@ async fn require_user_upstream(state: &AppState, user: &User) -> Result<(), ApiE
     .await?;
     if count == 0 {
         return Err(ApiError::conflict(
-            "configure a Responses-compatible upstream first",
+            "connect Norm first: paste a consumer key in Personal settings",
         ));
     }
     Ok(())
@@ -6999,7 +6995,9 @@ async fn process_request(
         }
         Ok((thread, None)) => Err((
             thread,
-            Box::new(ApiError::conflict("configure an upstream for this thread")),
+            Box::new(ApiError::conflict(
+                "connect Norm first: paste a consumer key in Personal settings",
+            )),
         )),
         Err(error) => Err((
             ThreadView {
@@ -12251,10 +12249,6 @@ mod schema_tests;
 mod norm_tests;
 
 #[cfg(test)]
-#[path = "cloud_normai_tests.rs"]
-mod normai_tests;
-
-#[cfg(test)]
 #[path = "cloud_traffic_tests.rs"]
 mod traffic_tests;
 
@@ -12386,7 +12380,6 @@ mod tests {
                     .build()
                     .unwrap(),
                 linkit_api_url: LINKIT_API_URL.to_owned(),
-                normai_api_url: NORMAI_API_URL.to_owned(),
                 exe_api_url: exe::API_URL.to_owned(),
                 worker_release_base: WORKER_RELEASE_BASE_URL.to_owned(),
                 worker_android_release_base: WORKER_ANDROID_RELEASE_BASE_URL.to_owned(),
@@ -12493,11 +12486,21 @@ mod tests {
         name: &str,
         base_url: &str,
     ) -> Upstream {
+        insert_upstream_with_key(state, user, name, base_url, "sk-fixture").await
+    }
+
+    pub(super) async fn insert_upstream_with_key(
+        state: &AppState,
+        user: &User,
+        name: &str,
+        base_url: &str,
+        api_key: &str,
+    ) -> Upstream {
         let upstream = Upstream {
             id: Uuid::now_v7().to_string(),
             name: name.to_owned(),
             base_url: base_url.to_owned(),
-            api_key: "sk-fixture".to_owned(),
+            api_key: api_key.to_owned(),
         };
         let saved = upstream.clone();
         user_db(state, user, true, move |connection| {

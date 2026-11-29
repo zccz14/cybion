@@ -126,10 +126,9 @@ checkpoints instead of overflowing.
 **Cloud-hosted inference.** Inference runs in the hosted controller, not on
 your devices. It holds the upstream connection, retries transient model
 failures within a persisted budget, and resumes running Threads after
-restarts. Your machines never carry a model credential, and a fresh workspace
-gets a [NormAI](https://normai.ntnl.io) upstream automatically — no provider
-setup before the first message. Fallback upstreams remain available for
-OpenAI-Responses-compatible providers.
+restarts. Your machines never carry a model credential. Inference runs on
+[Norm](https://norm.ntnl.io): paste one consumer key in Personal settings and
+every Thread moves onto it.
 
 **One lightweight Worker per device.** A device joins Cybion with a single
 small binary (`./cybion-worker run --background`, a 2–3 MB download) that
@@ -289,7 +288,7 @@ concepts; [First-use guidance](docs/onboarding.md) has the details.
 | Notes | Short items that clear to zero: written by a Thread and visible only there, injected into every request it runs, crossed out by that Thread and torn off only by you. | [Sticky notes](docs/notes.md) |
 | Workers | Bash, Browser Control, and Computer Use on macOS, Linux, and Windows, with Android and iOS apps in early development; pairing, remote upgrades, and worker sharing. | [Onboarding](docs/worker-onboarding.md) · [Sharing](docs/worker-sharing.md) |
 | Ultimate Machines | Scheduled self-checks with automatic repair Threads; Linkit notifications when a device is offline. | [Ultimate machines](docs/machines.md) |
-| Models & tools | NormAI upstream out of the box; fallback upstreams with per-upstream model catalogs; web search, image generation, and audio transcription tools; per-thread model, reasoning effort, context budget, and speech-to-text model. | [Service overview](docs/introduction.md) · [Audio input](docs/audio-input.md) |
+| Models & tools | One Norm endpoint per account, pasted in as a consumer key, with its own model catalog; web search, image generation, and audio transcription tools; per-thread model, reasoning effort, context budget, and speech-to-text model. | [Service overview](docs/introduction.md) · [Audio input](docs/audio-input.md) |
 | Integration API | Per-user API keys that drive the whole console API (everything but managing keys), with `external_ref` mapping for integrations and short-lived Thread identity tokens the Thread presents to the service that created it. | [Integration API](#integration-api) · [Thread identity](docs/thread-identity.md) |
 | Isolation & audit | One SQLite database per user with owner-only permissions; append-only history; usage statistics; system resource monitor for the root user. | [History](docs/history.md) · [Usage](docs/usage-statistics.md) · [Boundary](docs/product-boundary.md) |
 
@@ -298,7 +297,7 @@ concepts; [First-use guidance](docs/onboarding.md) has the details.
 ```mermaid
 flowchart LR
   B["Browser and API keys"] <--> C["Hosted controller<br/>threads · inference · history · per-user SQLite"]
-  C <--> U["Model upstreams<br/>NormAI, or fallback upstreams"]
+  C <--> U["Model upstream<br/>Norm (norm.ntnl.io)"]
   C <--> W["Workers on your devices<br/>bash · browser control · computer use"]
 ```
 
@@ -321,10 +320,9 @@ every route the web console authenticates, so an integration can drive Threads,
 Manuals, Notes, Workers, Ultimate Machines and sharing through `/api/...` exactly
 as the browser does. The one surface it cannot reach is managing keys — listing,
 minting and revoking a key needs a live browser session — so a leaked key can
-never outlive its own revocation. Two integration routes also stay session-only
-because they hand your Auth Mini identity to another service: NormAI credential
-issuance (`/api/integrations/normai`, `/api/integrations/normai/rotate`) and
-Linkit bot setup. Treat a key like a password for the whole account.
+never outlive its own revocation. One integration route also stays session-only
+because it hands your Auth Mini identity to another service: Linkit bot setup.
+Treat a key like a password for the whole account.
 
 ```sh
 export CYBION_API_KEY='cyb_<user-id>_<secret>'

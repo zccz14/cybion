@@ -41,12 +41,13 @@ an explicit save. “Use in a conversation” uses the saved reference ID/name a
 the existing empty-only draft seeding mechanism. An existing draft is never
 overwritten. None of these actions automatically sends a message or runs a tool.
 
-Model initialization uses the existing session-scoped NormAI query. Its error is
-visible with manual retry and a settings link, without treating catalog discovery,
-Worker pairing or an optional integration as a prerequisite for a configured model.
-A rejected first-message submission retains the draft and exposes recovery actions.
-Connection status is not a claim that a provider has sufficient quota or that an
-inference request has already succeeded.
+Model initialization reads the account's endpoint: the Norm card's own status
+query. An account that has not pasted a key sees a notice naming that fix and
+linking to Personal settings, while the composer stays usable — catalog
+discovery, Worker pairing and optional integrations are never a prerequisite for
+a configured model. A rejected first-message submission retains the draft and
+exposes recovery actions. Having an endpoint is not a claim that the gateway has
+sufficient quota or that an inference request has already succeeded.
 
 ## Verification
 

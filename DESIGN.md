@@ -118,11 +118,10 @@ conversation controls do. Machine identity is always visible near the action.
   reports every running Thread by the party that owes its next step — kernel,
   inference or device — see [administrator users](docs/admin-users.md).
 - **Configuration** contains **Personal settings** (`#/configuration`), API keys,
-  and Tools. Personal settings contains new-thread defaults, the NormAI card
-  (whose fallback dialog holds the manual Responses-compatible upstreams,
-  only needed while NormAI is unavailable), notification integrations, and
-  their API/Worker shortcuts. This scope is the same for administrators and
-  ordinary users.
+  and Tools. Personal settings contains new-thread defaults, the Norm card
+  (the account's only endpoint: one pasted consumer key, and stopping is the
+  whole undo), notification integrations, and their API/Worker shortcuts. This
+  scope is the same for administrators and ordinary users.
 
 System configuration owns the global experimental request switches (`thread-id`,
 `session-id`). The page explains that these affect all users' upstream requests.

@@ -11,14 +11,6 @@ pub(super) struct Upstream {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct UpstreamView {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) base_url: String,
-    pub(super) api_key_configured: bool,
-}
-
-#[derive(Debug, Serialize)]
 pub(super) struct UpstreamModelsView {
     pub(super) upstreams: Vec<UpstreamCatalogView>,
 }
@@ -29,24 +21,6 @@ pub(super) struct UpstreamCatalogView {
     pub(super) name: String,
     pub(super) models: Vec<String>,
     pub(super) error: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CreateUpstreamInput {
-    pub(super) name: String,
-    pub(super) base_url: String,
-    #[serde(default)]
-    pub(super) api_key: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct UpdateUpstreamInput {
-    pub(super) name: String,
-    pub(super) base_url: String,
-    #[serde(default)]
-    pub(super) api_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,15 +42,6 @@ fn upstream_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Upstream> {
     })
 }
 
-pub(super) fn view(upstream: &Upstream) -> UpstreamView {
-    UpstreamView {
-        id: upstream.id.clone(),
-        name: upstream.name.clone(),
-        base_url: upstream.base_url.clone(),
-        api_key_configured: !upstream.api_key.is_empty(),
-    }
-}
-
 pub(super) fn load_all(connection: &Connection) -> Result<Vec<Upstream>, ApiError> {
     let mut statement =
         connection.prepare("SELECT id,name,base_url,api_key FROM upstreams ORDER BY name,id")?;
@@ -86,17 +51,6 @@ pub(super) fn load_all(connection: &Connection) -> Result<Vec<Upstream>, ApiErro
         upstreams.push(row?);
     }
     Ok(upstreams)
-}
-
-pub(super) fn load(connection: &Connection, id: &str) -> Result<Upstream, ApiError> {
-    connection
-        .query_row(
-            "SELECT id,name,base_url,api_key FROM upstreams WHERE id=?",
-            [id],
-            upstream_from_row,
-        )
-        .optional()?
-        .ok_or_else(|| ApiError::not_found("upstream not found"))
 }
 
 pub(super) fn exists(connection: &Connection, id: &str) -> Result<bool, ApiError> {
@@ -146,27 +100,6 @@ pub(super) fn name_from_base_url(base_url: &str) -> String {
         .unwrap_or_else(|| "default".to_owned())
 }
 
-fn validate_name(value: &str) -> Result<String, ApiError> {
-    label(value, "name", 80)
-}
-
-fn validate_base_url(value: String) -> Result<String, ApiError> {
-    let value = value.trim().trim_end_matches('/').to_owned();
-    let parsed = url::Url::parse(&value)
-        .map_err(|_| ApiError::bad_request("base_url must be a valid HTTP or HTTPS URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(ApiError::bad_request(
-            "base_url must be a valid HTTP or HTTPS URL",
-        ));
-    }
-    if value.len() > 2048 || value.chars().any(char::is_control) {
-        return Err(ApiError::bad_request(
-            "base_url must contain at most 2048 visible characters",
-        ));
-    }
-    Ok(value)
-}
-
 pub(super) fn validate_api_key(value: String) -> Result<String, ApiError> {
     let value = value.trim().to_owned();
     if value.len() > 4096 || value.chars().any(char::is_control) {
@@ -175,124 +108,6 @@ pub(super) fn validate_api_key(value: String) -> Result<String, ApiError> {
         ));
     }
     Ok(value)
-}
-
-fn require_unique_name(connection: &Connection, name: &str, exclude: &str) -> Result<(), ApiError> {
-    let taken: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM upstreams WHERE name=? AND id<>?)",
-        params![name, exclude],
-        |row| row.get(0),
-    )?;
-    if taken {
-        return Err(ApiError::conflict(
-            "an upstream with this name already exists",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) async fn list(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-) -> Result<Json<Vec<UpstreamView>>, ApiError> {
-    let views: Vec<UpstreamView> = user_db(&state, &identity.user, true, move |connection| {
-        Ok(load_all(connection)?.iter().map(view).collect())
-    })
-    .await?;
-    Ok(Json(views))
-}
-
-pub(super) async fn create(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-    Json(input): Json<CreateUpstreamInput>,
-) -> Result<Json<UpstreamView>, ApiError> {
-    let name = validate_name(&input.name)?;
-    let base_url = validate_base_url(input.base_url)?;
-    let api_key = validate_api_key(input.api_key.unwrap_or_default())?;
-    let view = user_db(&state, &identity.user, true, move |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_unique_name(&transaction, &name, "")?;
-        let upstream = Upstream {
-            id: Uuid::now_v7().to_string(),
-            name,
-            base_url,
-            api_key,
-        };
-        transaction.execute(
-            "INSERT INTO upstreams(id,name,base_url,api_key,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-            params![
-                upstream.id,
-                upstream.name,
-                upstream.base_url,
-                upstream.api_key,
-                now(),
-                now()
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(view(&upstream))
-    })
-    .await?;
-    Ok(Json(view))
-}
-
-pub(super) async fn update(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-    AxumPath(id): AxumPath<String>,
-    Json(input): Json<UpdateUpstreamInput>,
-) -> Result<Json<UpstreamView>, ApiError> {
-    let id = upstream_id(&id)?;
-    let name = validate_name(&input.name)?;
-    let base_url = validate_base_url(input.base_url)?;
-    let api_key = input.api_key.map(validate_api_key).transpose()?;
-    let view = user_db(&state, &identity.user, true, move |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut upstream = load(&transaction, &id)?;
-        require_unique_name(&transaction, &name, &id)?;
-        upstream.name = name;
-        upstream.base_url = base_url;
-        if let Some(api_key) = api_key {
-            upstream.api_key = api_key;
-        }
-        transaction.execute(
-            "UPDATE upstreams SET name=?,base_url=?,api_key=?,updated_at=? WHERE id=?",
-            params![
-                upstream.name,
-                upstream.base_url,
-                upstream.api_key,
-                now(),
-                upstream.id
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(view(&upstream))
-    })
-    .await?;
-    Ok(Json(view))
-}
-
-pub(super) async fn delete(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
-    let id = upstream_id(&id)?;
-    user_db(&state, &identity.user, true, move |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !exists(&transaction, &id)? {
-            return Err(ApiError::not_found("upstream not found"));
-        }
-        // Deleting under live references is intentional: the Threads and
-        // defaults left behind fail at their next use until the owner points
-        // them at another upstream.
-        transaction.execute("DELETE FROM upstreams WHERE id=?", [&id])?;
-        transaction.commit()?;
-        Ok(())
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

@@ -28,7 +28,7 @@ the first authenticated browser session initializes that key atomically.
   `normai.ntnl.io`; each service checks its own audience. The Auth Mini
   provider deletes a session whose token does not cover every audience and
   re-logs in — a login mints audiences once and refresh keeps them — so the
-  flow re-mints a complete session before the automatic NormAI connect runs.
+  flow re-mints a complete session before the settings page reads anything.
 - Controller restarts automatically resume `running` Threads from committed
   history and original Worker calls. Transient model failures retry within a
   persisted five-attempt budget; stopped/completed Threads stay stopped. A
@@ -164,28 +164,23 @@ the first authenticated browser session initializes that key atomically.
   long threads never reach the upstream window before compacting. The
   conversation header shows the latest inference context size against that
   budget.
-- Every user gets a **NormAI** upstream (normai.ntnl.io) automatically. On
-  the first workspace load the controller issues — or rotates, when the user
-  already owns a `Cybion` consumer — a consumer credential through NormAI's
-  user API with the browser session, stores the key as the user's `NormAI`
-  upstream, and binds it as the default upstream while no other default was
-  chosen. Upstream providers and billing live on NormAI; the Configuration
-  page links there and can reissue the credential (normai.ntnl.io/#/providers).
-- The NormAI card keeps the manual fallback surface: **Fallback upstreams**
-  opens a dialog — only needed while NormAI is unavailable — where each user
-  manages several named Responses-compatible upstreams, each with its own
-  `base_url` and `api_key`. Keys are stored in that user's SQLite database and
-  are never returned to the browser. Cybion sends model requests to
-  `{base_url}/responses` of the upstream a Thread selected, preserving the
-  existing streaming, tool-call, context replay, and audit behavior. Each
-  upstream owns its model catalog: Cybion reads `GET {base_url}/models` per
-  upstream, and the model pickers group the catalogs by upstream name. A
-  Thread keeps its own upstream and model selectable even after a catalog
-  stops reporting it, and an upstream can be deleted even while Threads or
-  defaults still reference it — those Threads fail at their next use until
-  the owner points them at another upstream. Schema 16 converts the single
-  legacy configuration (an explicit key, or an OpenAI-LB consumer credential)
-  into one upstream and binds existing Threads to it.
+- Every account runs on one endpoint: **Norm** (`norm.ntnl.io/v1`), reached
+  with a consumer key the user creates on Norm and pastes into Personal
+  settings. The key is stored as the account's single upstream row in that
+  user's SQLite database and is never returned to the browser. Cybion sends
+  model requests to `{base_url}/responses` and reads the model catalog from
+  `{base_url}/models`, preserving the existing streaming, tool-call, context
+  replay, and audit behavior. The controller never mints or rotates a
+  credential of its own: Norm's management surface authenticates with a
+  browser-held Ed25519 key the controller does not have.
+- One row, one meaning: storing the key moves every Thread and the account
+  default onto Norm and deletes whatever endpoint rows the account still
+  carried, so no Thread can be left on an endpoint nothing can refresh.
+  Stopping is deleting that row — a local action that never calls Norm — and
+  leaves the account with no endpoint: Threads answer `connect Norm first`
+  until a key is pasted again. Schema 16 still converts the single legacy
+  configuration (an explicit key, or an OpenAI-LB consumer credential) into
+  an upstream row, and the Norm switch adopts such a row the same way.
 - Linkit task notifications ride on an automatically maintained Linkit
   connection — the owner's username, an owned `Cybion` Bot, and a valid Bot
   token — and stay independent of model inference, external API requests, and

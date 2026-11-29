@@ -275,12 +275,6 @@ type ReasoningAuditPage = {
   page: number
   page_size: number
 }
-type Upstream = {
-  id: string
-  name: string
-  base_url: string
-  api_key_configured: boolean
-}
 type UpstreamCatalog = {
   id: string
   name: string
@@ -575,56 +569,22 @@ const copy = {
     savingDefaults: "Saving…",
     defaultsSaved: "Defaults saved",
     saveDefaultsError: "Could not save thread defaults",
-    normaiTitle: "NormAI upstream",
-    normaiDescription: "Model inference runs through NormAI. Configure upstream providers and billing on NormAI; Cybion automatically issues and stores a dedicated consumer credential.",
-    normaiConnected: "Connected",
-    normaiNotConnected: "Not connected",
-    normaiConnect: "Connect NormAI",
-    normaiReissue: "Reissue key",
-    normaiReissueConfirm: "Reissue the NormAI key? The current credential stops working immediately.",
-    normaiOpenProviders: "Configure providers on NormAI",
-    normaiRequestError: "NormAI request failed",
-    normaiFallbackUpstreams: "Fallback upstreams",
-    normaiFallbackDescription: "Only needed when NormAI is unavailable. Add a Responses-compatible upstream and point threads at it to keep running.",
     normTitle: "Norm upstream",
-    normDescription: "Point the whole account at Norm instead of the hosted NormAI gateway. Paste a consumer key created on norm.ntnl.io; every Thread moves over and NormAI is no longer used.",
+    normDescription: "Cybion runs on Norm. Paste a consumer key created on norm.ntnl.io; every Thread moves over to it, and nothing runs until one is stored.",
     normInUse: "Running on Norm",
-    normNotInUse: "Running on NormAI",
+    normNotInUse: "No endpoint yet",
     normKeyLabel: "Norm consumer key",
     normKeyPlaceholder: "sk-norm-…",
     normKeyDescription: "Created on norm.ntnl.io under Downstream tokens. Stored per user and never returned to the browser.",
     normSave: "Use Norm",
     normSaving: "Switching…",
     normSaved: "Switched to Norm",
-    normClear: "Switch back to NormAI",
+    normClear: "Stop using Norm",
     normClearing: "Switching back…",
-    normClearConfirm: "Switch back to NormAI? Threads running on Norm move to NormAI, and the stored Norm key is deleted.",
+    normClearConfirm: "Stop using Norm? The stored key is deleted and Threads stop running until you paste a key again.",
     normOpenTokens: "Create a key on Norm",
     normRequestError: "Norm request failed",
-    normaiInactiveOnNorm: "This account runs on Norm, so this credential is not used.",
     integration: "Integrations",
-    apiBaseUrl: "Base URL",
-    apiBaseUrlDescription: "Cybion sends model requests to this URL with /responses appended.",
-    apiKey: "API key",
-    apiKeyDescription: "Stored per user and never returned to the browser.",
-    apiKeyConfigured: "API key configured",
-    addUpstream: "Add upstream",
-    upstreamName: "Name",
-    upstreamNamePlaceholder: "e.g. DeepSeek",
-    saveUpstream: "Save",
-    savingUpstream: "Saving…",
-    upstreamSaved: "Upstream saved",
-    upstreamSaveError: "Could not save the upstream",
-    upstreamDelete: "Delete",
-    upstreamDeleteError: "Could not delete the upstream",
-    upstreamDeleteConfirm: "Delete this upstream? Threads and defaults that still reference it fail until you point them at another upstream.",
-    upstreamsEmpty: "No fallback upstreams yet.",
-    upstreamKeyPlaceholder: "Enter a new API key to replace the stored key",
-    upstreamNewKeyPlaceholder: "Optional API key",
-    availableModels: "Available models",
-    availableModelsDescription: "Model identifiers reported by GET /models on each upstream.",
-    refreshModels: "Refresh models",
-    noModels: "The endpoint reported no models.",
     linkit: "Linkit",
     configured: "Configured",
     notConfigured: "Not configured",
@@ -913,56 +873,22 @@ const copy = {
     savingDefaults: "保存中…",
     defaultsSaved: "默认设置已保存",
     saveDefaultsError: "无法保存线程默认设置",
-    normaiTitle: "NormAI 上游",
-    normaiDescription: "模型推理经由 NormAI 完成；上游提供商与计费都在 NormAI 配置，Cybion 会自动签发并保存专用消费者密钥。",
-    normaiConnected: "已连接",
-    normaiNotConnected: "未连接",
-    normaiConnect: "连接 NormAI",
-    normaiReissue: "重新签发密钥",
-    normaiReissueConfirm: "重新签发 NormAI 密钥？当前密钥将立即失效。",
-    normaiOpenProviders: "在 NormAI 配置上游提供商",
-    normaiRequestError: "NormAI 请求失败",
-    normaiFallbackUpstreams: "备用上游",
-    normaiFallbackDescription: "仅在 NormAI 不可用时需要。添加 Responses-compatible 上游，把线程指向它即可继续运行。",
     normTitle: "Norm 上游",
-    normDescription: "把整个账户指向 Norm，而不是托管的 NormAI 网关。填入在 norm.ntnl.io 建的下游消费者密钥，所有线程都会切换过去，之后不再使用 NormAI。",
+    normDescription: "Cybion 跑在 Norm 上。填入在 norm.ntnl.io 建的下游消费者密钥，所有线程都会改指过去；没有密钥时不会运行。",
     normInUse: "当前使用 Norm",
-    normNotInUse: "当前使用 NormAI",
+    normNotInUse: "尚未配置端点",
     normKeyLabel: "Norm 消费者密钥",
     normKeyPlaceholder: "sk-norm-…",
     normKeyDescription: "在 norm.ntnl.io 的「下游消费者」页创建。按用户保存，永远不会返回到浏览器。",
     normSave: "改用 Norm",
     normSaving: "切换中…",
     normSaved: "已切换到 Norm",
-    normClear: "切回 NormAI",
+    normClear: "停止使用 Norm",
     normClearing: "切回中…",
-    normClearConfirm: "切回 NormAI？跑在 Norm 上的线程会移回 NormAI，已保存的 Norm 密钥会被删除。",
+    normClearConfirm: "停止使用 Norm？已保存的 Norm 密钥会被删除，线程在重新填入密钥前不会运行。",
     normOpenTokens: "在 Norm 创建密钥",
     normRequestError: "Norm 请求失败",
-    normaiInactiveOnNorm: "当前账户使用 Norm，这张凭据不会被使用。",
     integration: "集成",
-    apiBaseUrl: "基础地址",
-    apiBaseUrlDescription: "Cybion 会在这个地址后追加 /responses 发送模型请求。",
-    apiKey: "API Key",
-    apiKeyDescription: "按用户保存，永远不会返回到浏览器。",
-    apiKeyConfigured: "API Key 已配置",
-    addUpstream: "添加上游",
-    upstreamName: "名称",
-    upstreamNamePlaceholder: "例如 DeepSeek",
-    saveUpstream: "保存",
-    savingUpstream: "保存中…",
-    upstreamSaved: "上游已保存",
-    upstreamSaveError: "无法保存上游",
-    upstreamDelete: "删除",
-    upstreamDeleteError: "无法删除上游",
-    upstreamDeleteConfirm: "删除该上游？仍在引用它的线程与默认设置会运行失败，重新选择上游后即可恢复。",
-    upstreamsEmpty: "还没有备用上游。",
-    upstreamKeyPlaceholder: "输入新的 API Key 以替换已保存的值",
-    upstreamNewKeyPlaceholder: "可选 API Key",
-    availableModels: "可用模型",
-    availableModelsDescription: "每个上游通过 GET /models 返回的模型标识。",
-    refreshModels: "刷新模型",
-    noModels: "端点没有返回任何模型。",
     linkit: "Linkit",
     configured: "已配置",
     notConfigured: "未配置",
@@ -1255,7 +1181,6 @@ function Workspace({ sdk }: { sdk: AuthMiniApi }) {
   }), [language])
   return <LinkitProvider linkitBaseUrl="https://linkit.ntnl.io" lang={language === "zh" ? "zh-CN" : "en-US"}>
     <LinkitLanguageSync setLanguage={setLanguage} />
-    <NormaiAutoConnect sdk={sdk} />
     <LinkitAutoEnsure sdk={sdk} />
     <UiContext.Provider value={ui}>
       <ErrorBoundary fallback={({ error, reset }) => <ErrorBoundaryFallback
@@ -1486,7 +1411,9 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
   const { t, language } = useUi()
   const help = onboardingCopy[language]
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const connection = useNormaiConnection(sdk)
+  // Where the account's endpoint comes from: the same question the settings
+  // page answers, so a workspace that has not pasted a key says so here.
+  const endpoint = useQuery({ queryKey: ["norm"], queryFn: ({ signal }) => api<NormView>(sdk, "/api/integrations/norm", { signal }) })
   const navigate = useNavigate()
   const desktop = useIsDesktopLayout()
   const client = useQueryClient()
@@ -1566,8 +1493,7 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
           {settings.error && <RequestError error={settings.error} onRetry={settings.retry} />}
           {settings.loading && <div className="flex flex-col gap-3"><Skeleton className="h-24" /><Skeleton className="h-20" /></div>}
           <ConversationWelcome language={language} />
-          {connection.isPending && !value?.upstream_id && <p role="status" className="text-sm text-muted-foreground">{help.preparing}</p>}
-          {connection.error && <Alert><CircleAlertIcon /><AlertTitle>{help.connectionFailed}</AlertTitle><AlertDescription className="space-y-3"><p>{help.connectionRecovery}</p><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" disabled={connection.isFetching} onClick={() => void connection.refetch()}>{help.retryConnection}</Button><Button asChild size="sm" variant="outline"><Link to="/configuration">{help.modelAction}</Link></Button></div></AlertDescription></Alert>}
+          {endpoint.data && !endpoint.data.configured && <Alert><CircleAlertIcon /><AlertTitle>{help.noEndpointTitle}</AlertTitle><AlertDescription className="space-y-3"><p>{help.noEndpoint}</p><Button asChild size="sm" variant="outline"><Link to="/configuration">{help.modelAction}</Link></Button></AlertDescription></Alert>}
           {start.error && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{help.startFailed}</AlertTitle><AlertDescription className="space-y-3"><p className="break-words">{errorMessage(start.error)}</p><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" disabled={start.isPending} onClick={() => submit()}>{help.retrySend}</Button><Button asChild size="sm" variant="outline"><Link to="/configuration">{help.modelAction}</Link></Button></div></AlertDescription></Alert>}
         </div>
       </div>
@@ -2734,7 +2660,6 @@ function ConfigurationPage({ sdk }: { sdk: AuthMiniApi }) {
   return <Page title={t("configuration")} description={t("configurationDescription")}>
     <ThreadDefaultsCard key={session?.sessionId} sdk={sdk} />
     <NormUpstreamCard key={session?.sessionId} sdk={sdk} />
-    <NormaiUpstreamCard key={session?.sessionId} sdk={sdk} />
     <LinkitNotifications language={language} sessionId={session?.sessionId} request={(path, init) => api(sdk, path, init)} />
     <Card><CardHeader><CardTitle>{t("api")}</CardTitle><CardDescription>{t("apiDescription")}</CardDescription></CardHeader><CardContent><Button asChild variant="outline"><Link to="/api">{t("api")}</Link></Button></CardContent></Card>
     <Card><CardHeader><CardTitle>{t("workers")}</CardTitle><CardDescription>{t("workersDescription")}</CardDescription></CardHeader><CardContent><Button asChild variant="outline"><Link to="/workers">{t("workers")}</Link></Button></CardContent></Card>
@@ -2746,12 +2671,11 @@ type NormView = { configured: boolean; base_url: string }
 const NORM_TOKENS_URL = "https://norm.ntnl.io/#/consumers"
 
 /**
- * The account-wide switch between Norm and the hosted NormAI gateway.
+ * Where the account gets its endpoint: one pasted Norm consumer key and one
+ * upstream row.
  *
- * Norm answers the same consumption surface as NormAI, so switching is one
- * pasted key and one upstream row — no second settings object. The card only
- * reports which gateway the account runs on and takes the key; the row itself is
- * the record, which is why clearing it is the whole undo.
+ * The row is the record, which is why clearing it is the whole undo — the
+ * account is then left with no endpoint and Threads say so on their next turn.
  */
 function NormUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
   const { t } = useUi()
@@ -2763,7 +2687,6 @@ function NormUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
     // upstreams exist. An upstream list that lags behind the switch would show
     // the Norm row under Fallback upstreams as just another endpoint.
     void client.invalidateQueries({ queryKey: ["norm"] })
-    void client.invalidateQueries({ queryKey: ["upstreams"] })
     void client.invalidateQueries({ queryKey: ["upstream-models"] })
     void client.invalidateQueries({ queryKey: ["thread-defaults"] })
   }
@@ -2807,98 +2730,6 @@ function NormUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
   </Card>
 }
 
-const NORMAI_HOST = "normai.ntnl.io"
-const NORM_HOST = "norm.ntnl.io"
-
-function isNormaiUpstream(upstream: Upstream) {
-  try {
-    return new URL(upstream.base_url).hostname === NORMAI_HOST
-  } catch {
-    return false
-  }
-}
-
-// The Norm row is the switch, not a hand-editable endpoint: it is written only by
-// the Norm card, so it stays out of the fallback list where editing it would let
-// the two disagree.
-function isNormUpstream(upstream: Upstream) {
-  try {
-    return new URL(upstream.base_url).hostname === NORM_HOST
-  } catch {
-    return false
-  }
-}
-
-function NormaiUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
-  const { t } = useUi()
-  const client = useQueryClient()
-  const upstreams = useQuery({ queryKey: ["upstreams"], queryFn: ({ signal }) => api<Upstream[]>(sdk, "/api/integrations/upstreams", { signal }) })
-  const norm = useQuery({ queryKey: ["norm"], queryFn: ({ signal }) => api<NormView>(sdk, "/api/integrations/norm", { signal }) })
-  const onNorm = norm.data?.configured === true
-  const connected = upstreams.data?.some((upstream) => isNormaiUpstream(upstream) && upstream.api_key_configured) === true
-  const refresh = (upstream: Upstream) => {
-    client.setQueryData(["normai-connect", sdk.session.getState().sessionId], upstream)
-    void client.invalidateQueries({ queryKey: ["upstreams"] })
-    void client.invalidateQueries({ queryKey: ["upstream-models"] })
-    void client.invalidateQueries({ queryKey: ["thread-defaults"] })
-  }
-  const connect = useMutation({ mutationFn: () => api<Upstream>(sdk, "/api/integrations/normai", { method: "POST" }), onSuccess: refresh })
-  const reissue = useMutation({ mutationFn: () => api<Upstream>(sdk, "/api/integrations/normai/rotate", { method: "POST" }), onSuccess: refresh })
-  const failed = connect.error ?? reissue.error
-  return <Card>
-    <CardHeader><CardTitle>{t("normaiTitle")}</CardTitle><CardDescription>{t("normaiDescription")}</CardDescription></CardHeader>
-    <CardContent className="flex flex-col gap-4">
-      {upstreams.error && <RequestError error={upstreams.error} onRetry={() => void upstreams.refetch()} />}
-      {upstreams.isLoading && <Skeleton className="h-10" />}
-      {onNorm && <Alert><InfoIcon /><AlertTitle>{t("normInUse")}</AlertTitle><AlertDescription>{t("normaiInactiveOnNorm")}</AlertDescription></Alert>}
-      {upstreams.data && <div className="flex flex-wrap items-center gap-3">
-        <Badge variant={connected ? "secondary" : "outline"}>{connected ? t("normaiConnected") : t("normaiNotConnected")}</Badge>
-        <span className="font-mono text-xs text-muted-foreground">{NORMAI_HOST}</span>
-        {connected
-          ? <Button size="sm" variant="outline" disabled={onNorm || reissue.isPending} onClick={() => { if (window.confirm(t("normaiReissueConfirm"))) reissue.mutate() }}>{reissue.isPending ? <Spinner /> : <RefreshCwIcon data-icon="inline-start" />}{t("normaiReissue")}</Button>
-          : <Button size="sm" disabled={onNorm || connect.isPending} onClick={() => connect.mutate()}>{connect.isPending ? <Spinner /> : <FileKey2Icon data-icon="inline-start" />}{t("normaiConnect")}</Button>}
-        <Button asChild size="sm" variant="outline"><a href="https://normai.ntnl.io/#/providers" target="_blank" rel="noreferrer"><ExternalLinkIcon data-icon="inline-start" />{t("normaiOpenProviders")}</a></Button>
-      </div>}
-      {failed && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("normaiRequestError")}</AlertTitle><AlertDescription>{errorMessage(failed)}</AlertDescription></Alert>}
-      <div className="border-t pt-4">
-        <Dialog>
-          <DialogTrigger asChild>
-            <Button size="sm" variant="outline"><Settings2Icon data-icon="inline-start" />{t("normaiFallbackUpstreams")}</Button>
-          </DialogTrigger>
-          <DialogContent className="sm:max-w-xl">
-            <DialogHeader><DialogTitle>{t("normaiFallbackUpstreams")}</DialogTitle><DialogDescription>{t("normaiFallbackDescription")}</DialogDescription></DialogHeader>
-            <UpstreamsManager sdk={sdk} />
-          </DialogContent>
-        </Dialog>
-      </div>
-    </CardContent>
-  </Card>
-}
-
-// The controller keeps one NormAI upstream per user; this silent call adds it
-// on first load and reissues the credential only while none is stored.
-function NormaiAutoConnect({ sdk }: { sdk: AuthMiniApi }) {
-  const client = useQueryClient()
-  const connect = useNormaiConnection(sdk)
-  useEffect(() => {
-    if (!connect.isSuccess) return
-    void client.invalidateQueries({ queryKey: ["upstreams"] })
-    void client.invalidateQueries({ queryKey: ["upstream-models"] })
-    void client.invalidateQueries({ queryKey: ["thread-defaults"] })
-  }, [client, connect.isSuccess])
-  return null
-}
-
-function useNormaiConnection(sdk: AuthMiniApi) {
-  return useQuery({
-    queryKey: ["normai-connect", sdk.session.getState().sessionId],
-    queryFn: () => api<Upstream>(sdk, "/api/integrations/normai", { method: "POST" }),
-    retry: false,
-    retryOnMount: false,
-    staleTime: Infinity,
-  })
-}
-
 // The controller keeps one Linkit Bot per user; this silent call provisions or
 // repairs the connection on every workspace load, so notifications never need a
 // setup step and the switch stays the only notification control.
@@ -2915,126 +2746,6 @@ function LinkitAutoEnsure({ sdk }: { sdk: AuthMiniApi }) {
     void client.invalidateQueries({ queryKey: ["linkit-notifications"] })
   }, [client, ensure.isSuccess])
   return null
-}
-
-function UpstreamsManager({ sdk }: { sdk: AuthMiniApi }) {
-  const { t } = useUi()
-  const client = useQueryClient()
-  const upstreams = useQuery({ queryKey: ["upstreams"], queryFn: ({ signal }) => api<Upstream[]>(sdk, "/api/integrations/upstreams", { signal }) })
-  const models = useUpstreamModels(sdk)
-  const others = upstreams.data?.filter((upstream) => !isNormaiUpstream(upstream) && !isNormUpstream(upstream)) ?? []
-  const refresh = () => {
-    void client.invalidateQueries({ queryKey: ["upstreams"] })
-    void client.invalidateQueries({ queryKey: ["upstream-models"] })
-  }
-  return <div className="flex flex-col gap-5">
-    {upstreams.error && <RequestError error={upstreams.error} onRetry={() => void upstreams.refetch()} />}
-    {upstreams.isLoading && <div className="flex flex-col gap-3"><Skeleton className="h-36" /><Skeleton className="h-36" /></div>}
-    {upstreams.data && others.length === 0 && <p className="text-sm text-muted-foreground">{t("upstreamsEmpty")}</p>}
-    {others.length > 0 && <div className="flex max-w-xl flex-wrap items-center gap-3">
-      <p className="mr-auto text-sm font-medium">{t("availableModels")}</p>
-      <Button type="button" size="sm" variant="outline" disabled={models.isFetching} onClick={() => void models.refetch()}>{models.isFetching ? <Spinner /> : <RefreshCwIcon data-icon="inline-start" />}{t("refreshModels")}</Button>
-    </div>}
-    {others.map((upstream) => <UpstreamRow key={upstream.id} sdk={sdk} upstream={upstream} catalog={models.data?.upstreams.find((entry) => entry.id === upstream.id)} catalogLoading={models.isLoading} catalogDescription={t("availableModelsDescription")} onChanged={refresh} />)}
-    {upstreams.data && <AddUpstreamForm sdk={sdk} onAdded={refresh} />}
-  </div>
-}
-
-function UpstreamRow({ sdk, upstream, catalog, catalogLoading, catalogDescription, onChanged }: { sdk: AuthMiniApi; upstream: Upstream; catalog: UpstreamCatalog | undefined; catalogLoading: boolean; catalogDescription: string; onChanged: () => void }) {
-  const { t } = useUi()
-  const [name, setName] = useState(upstream.name)
-  const [baseUrl, setBaseUrl] = useState(upstream.base_url)
-  const [apiKey, setApiKey] = useState("")
-  useEffect(() => {
-    setName(upstream.name)
-    setBaseUrl(upstream.base_url)
-    setApiKey("")
-  }, [upstream.id, upstream.name, upstream.base_url])
-  const save = useMutation({
-    mutationFn: () => api<Upstream>(sdk, `/api/integrations/upstreams/${encodeURIComponent(upstream.id)}`, {
-      method: "PUT",
-      body: JSON.stringify({ name: name.trim(), base_url: baseUrl.trim(), ...(apiKey.trim() ? { api_key: apiKey } : {}) }),
-    }),
-    onSuccess: () => { setApiKey(""); onChanged() },
-  })
-  const remove = useMutation({
-    mutationFn: () => api<unknown>(sdk, `/api/integrations/upstreams/${encodeURIComponent(upstream.id)}`, { method: "DELETE" }),
-    onSuccess: onChanged,
-  })
-  const changed = name.trim() !== upstream.name || baseUrl.trim() !== upstream.base_url || Boolean(apiKey.trim())
-  return <div className="flex max-w-xl flex-col gap-5 rounded-lg border p-4">
-    <FieldGroup>
-      <Field data-disabled={save.isPending}>
-        <FieldLabel htmlFor={`upstream-name-${upstream.id}`}>{t("upstreamName")}</FieldLabel>
-        <Input id={`upstream-name-${upstream.id}`} value={name} placeholder={t("upstreamNamePlaceholder")} disabled={save.isPending} onChange={(event) => setName(event.target.value)} />
-      </Field>
-      <Field data-disabled={save.isPending}>
-        <FieldLabel htmlFor={`upstream-base-${upstream.id}`}>{t("apiBaseUrl")}</FieldLabel>
-        <FieldDescription>{t("apiBaseUrlDescription")}</FieldDescription>
-        <Input id={`upstream-base-${upstream.id}`} type="url" value={baseUrl} disabled={save.isPending} onChange={(event) => setBaseUrl(event.target.value)} />
-      </Field>
-      <Field data-disabled={save.isPending}>
-        <FieldLabel htmlFor={`upstream-key-${upstream.id}`}>{t("apiKey")}</FieldLabel>
-        <FieldDescription>{t("apiKeyDescription")}</FieldDescription>
-        <Input id={`upstream-key-${upstream.id}`} type="password" autoComplete="new-password" value={apiKey} placeholder={upstream.api_key_configured ? t("apiKeyConfigured") : t("upstreamNewKeyPlaceholder")} disabled={save.isPending} onChange={(event) => setApiKey(event.target.value)} />
-      </Field>
-    </FieldGroup>
-    {save.error && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("upstreamSaveError")}</AlertTitle><AlertDescription>{errorMessage(save.error)}</AlertDescription></Alert>}
-    {remove.error && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("upstreamDeleteError")}</AlertTitle><AlertDescription>{errorMessage(remove.error)}</AlertDescription></Alert>}
-    <div className="flex flex-wrap items-center gap-3">
-      <Button size="sm" disabled={!changed || save.isPending} onClick={() => save.mutate()}>{save.isPending ? <Spinner /> : <CheckIcon data-icon="inline-start" />}{save.isPending ? t("savingUpstream") : t("saveUpstream")}</Button>
-      <Button size="sm" variant="outline" disabled={remove.isPending} onClick={() => { if (window.confirm(t("upstreamDeleteConfirm"))) remove.mutate() }}>{remove.isPending ? <Spinner /> : <Trash2Icon data-icon="inline-start" />}{t("upstreamDelete")}</Button>
-      <p role="status" className="text-sm text-muted-foreground">{save.isSuccess && t("upstreamSaved")}</p>
-    </div>
-    <div className="flex flex-col gap-2">
-      <p className="text-sm font-medium">{t("availableModels")}</p>
-      <p className="text-xs text-muted-foreground">{catalogDescription}</p>
-      {catalog?.error && <p className="text-sm text-destructive">{catalog.error}</p>}
-      {catalog && !catalog.error && (catalog.models.length > 0
-        ? <div className="flex flex-wrap gap-1.5">{catalog.models.map((model) => <Badge key={model} variant="outline">{model}</Badge>)}</div>
-        : <p className="text-sm text-muted-foreground">{t("noModels")}</p>)}
-      {!catalog && catalogLoading && <Skeleton className="h-6 w-40" />}
-    </div>
-  </div>
-}
-
-function AddUpstreamForm({ sdk, onAdded }: { sdk: AuthMiniApi; onAdded: () => void }) {
-  const { t } = useUi()
-  const [name, setName] = useState("")
-  const [baseUrl, setBaseUrl] = useState("")
-  const [apiKey, setApiKey] = useState("")
-  const add = useMutation({
-    mutationFn: () => api<Upstream>(sdk, "/api/integrations/upstreams", {
-      method: "POST",
-      body: JSON.stringify({ name: name.trim(), base_url: baseUrl.trim(), ...(apiKey.trim() ? { api_key: apiKey } : {}) }),
-    }),
-    onSuccess: () => { setName(""); setBaseUrl(""); setApiKey(""); onAdded() },
-  })
-  const ready = Boolean(name.trim() && baseUrl.trim())
-  return <form className="flex max-w-xl flex-col gap-5 rounded-lg border border-dashed p-4" onSubmit={(event) => { event.preventDefault(); if (ready && !add.isPending) add.mutate() }}>
-    <p className="text-sm font-medium">{t("addUpstream")}</p>
-    <FieldGroup>
-      <Field data-disabled={add.isPending}>
-        <FieldLabel htmlFor="new-upstream-name">{t("upstreamName")}</FieldLabel>
-        <Input id="new-upstream-name" value={name} placeholder={t("upstreamNamePlaceholder")} disabled={add.isPending} onChange={(event) => setName(event.target.value)} />
-      </Field>
-      <Field data-disabled={add.isPending}>
-        <FieldLabel htmlFor="new-upstream-base-url">{t("apiBaseUrl")}</FieldLabel>
-        <FieldDescription>{t("apiBaseUrlDescription")}</FieldDescription>
-        <Input id="new-upstream-base-url" type="url" value={baseUrl} disabled={add.isPending} onChange={(event) => setBaseUrl(event.target.value)} />
-      </Field>
-      <Field data-disabled={add.isPending}>
-        <FieldLabel htmlFor="new-upstream-api-key">{t("apiKey")}</FieldLabel>
-        <FieldDescription>{t("apiKeyDescription")}</FieldDescription>
-        <Input id="new-upstream-api-key" type="password" autoComplete="new-password" value={apiKey} placeholder={t("upstreamNewKeyPlaceholder")} disabled={add.isPending} onChange={(event) => setApiKey(event.target.value)} />
-      </Field>
-    </FieldGroup>
-    {add.error && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("upstreamSaveError")}</AlertTitle><AlertDescription>{errorMessage(add.error)}</AlertDescription></Alert>}
-    <div className="flex items-center gap-3">
-      <Button size="sm" disabled={!ready || add.isPending}>{add.isPending ? <Spinner /> : <PlusIcon data-icon="inline-start" />}{t("addUpstream")}</Button>
-      <p role="status" className="text-sm text-muted-foreground">{add.isSuccess && t("upstreamSaved")}</p>
-    </div>
-  </form>
 }
 
 function ApiKeysPage({ sdk }: { sdk: AuthMiniApi }) {

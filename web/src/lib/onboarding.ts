@@ -31,9 +31,9 @@ const en = {
   libraryQuestion: "Where is the library?", libraryAnswer: "Cybion does not host a separate original-material library. Your material stays on devices or network sources. Manuals is where you describe your material sources.",
   budgetQuestion: "Is the context budget the same as Manuals?", budgetAnswer: "No. Manuals record where your material lives and how to read it. The context budget controls how much conversation information the model replays before automatic compaction; it is not a storage quota for your manuals.",
   modelQuestion: "What if a message fails?", modelAnswer: "Read the error first. For model connection, authorization or quota errors, check Personal settings and the selected provider. Installing a Worker does not fix model-service errors. For device tasks, check the specific device's connection and permissions.",
-  modelAction: "Check model settings", preparing: "Preparing the default model connection…", connectionFailed: "The default model connection could not be prepared.",
-  connectionRecovery: "Retry the connection or check model settings. Existing configured upstreams can still be used; this notice does not block them.",
-  retryConnection: "Retry connection", startFailed: "Could not start this conversation", retrySend: "Retry sending",
+  modelAction: "Open personal settings", noEndpointTitle: "No model endpoint yet",
+  noEndpoint: "Paste a Norm consumer key in Personal settings. Until then a message has nothing to run on.",
+  startFailed: "Could not start this conversation", retrySend: "Retry sending",
 }
 const zh: Record<keyof typeof en, string> = {
   helpTitle: "使用帮助", helpDescription: "先开始对话；任务需要资料或设备时，再添加手册或连接设备。",
@@ -59,9 +59,9 @@ const zh: Record<keyof typeof en, string> = {
   libraryQuestion: "资料库在哪里？", libraryAnswer: "Cybion 不托管独立的原始资料库。资料保存在设备或网络来源中；「手册」用于记录资料在哪里。",
   budgetQuestion: "上下文窗口限制和这里的手册是一回事吗？", budgetAnswer: "不是。这里的手册记录资料在哪里、怎样获取；上下文窗口限制约束模型重放的对话信息量，超过后可自动压缩，并不是手册的存储空间配额。",
   modelQuestion: "发送失败怎么办？", modelAnswer: "先查看错误信息。模型连接、授权或额度有问题时，检查「个人配置」和所选模型提供方；安装 Worker 不能解决模型服务错误。设备任务失败时，检查对应设备的连接和权限。",
-  modelAction: "检查模型设置", preparing: "正在准备默认模型连接…", connectionFailed: "默认模型连接未能准备完成。",
-  connectionRecovery: "可以重试连接，或检查模型设置。已配置的其他上游仍可使用，此提示不会阻止它们。",
-  retryConnection: "重试连接", startFailed: "未能开始这段对话", retrySend: "重试发送",
+  modelAction: "打开个人配置", noEndpointTitle: "还没有模型端点",
+  noEndpoint: "在「个人配置」填入 Norm 消费者密钥。在此之前，消息没有可跑的端点。",
+  startFailed: "未能开始这段对话", retrySend: "重试发送",
 }
 export const onboardingCopy = { en, zh }
 export type OnboardingLanguage = keyof typeof onboardingCopy

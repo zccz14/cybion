@@ -49,8 +49,9 @@ re-derive with better hints.
 ```
 
 - The Controller posts multipart to `{upstream}/audio/transcriptions` with the
-  Thread's upstream key, so billing lands on the account's NormAI consumer.
-  `x-normai-request-id` is returned for audit reconciliation.
+  Thread's upstream key, so billing lands on the account's own Norm consumer.
+  `x-norm-request-id` (or `x-normai-request-id`) is returned for audit
+  reconciliation.
 - `keywords` fold into `prompt` for models without a native keyword field
   (`gpt-4o-transcribe` takes free-form `prompt`; `gpt-4o-transcribe-diarize`
   takes none). `prompt_used` echoes what was sent.
