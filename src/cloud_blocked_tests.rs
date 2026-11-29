@@ -300,7 +300,6 @@ async fn a_thread_at_its_budget_blocks_before_asking_the_upstream() {
     // An unreachable base URL: reaching the upstream at all fails the turn, so
     // an Ok answer proves the gate stopped before any paid request.
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: "http://127.0.0.1:1".to_owned(),
         api_key: "fixture".to_owned(),
@@ -366,7 +365,6 @@ async fn a_thread_under_its_budget_and_one_without_a_budget_both_run() {
                 .await;
         });
         let upstream = Upstream {
-            id: "fixture-upstream".to_owned(),
             name: "fixture".to_owned(),
             base_url: format!("http://{address}"),
             api_key: "fixture".to_owned(),

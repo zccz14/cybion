@@ -14,7 +14,6 @@ export type Thread = {
   created_by: "web" | "api"
   external_ref: string | null
   model: string
-  upstream_id: string | null
   reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max"
   service_tier_fast: boolean
   context_budget_tokens: number | null
@@ -38,7 +37,6 @@ export type Thread = {
 
 export type ThreadDefaults = {
   model: string
-  upstream_id: string | null
   reasoning_effort: Thread["reasoning_effort"]
   service_tier_fast: boolean
   context_budget_tokens: number
@@ -53,13 +51,13 @@ export type ThreadDefaults = {
   initial_manual_ids: string[]
 }
 
-export type UpstreamCatalog = { id: string; name: string; models: string[]; error: string | null }
+export type UpstreamCatalog = { name: string; models: string[]; error: string | null }
 export type UpstreamModels = { upstreams: UpstreamCatalog[] }
-export type UpstreamSourceCatalog = { id: string; name: string; sources: string[]; error: string | null }
+export type UpstreamSourceCatalog = { name: string; sources: string[]; error: string | null }
 export type UpstreamSearchSources = { upstreams: UpstreamSourceCatalog[] }
 
 export type ThreadPatch = Partial<Pick<Thread,
-  "title" | "model" | "upstream_id" | "reasoning_effort" | "service_tier_fast" |
+  "title" | "model" | "reasoning_effort" | "service_tier_fast" |
   "context_budget_tokens" | "minimal_mode" | "image_generation_model" |
   "audio_transcription_model" | "search_source" | "max_loaded_manuals" |
   "initial_manual_ids" | "budget_usd_nanos">> & { archived?: boolean }

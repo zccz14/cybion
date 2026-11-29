@@ -22,7 +22,6 @@ test("the schema names every field the server returns", () => {
   assert.ok(typeBody, "ThreadDefaults type must stay parseable")
   assert.deepEqual(fields, [
     "model",
-    "upstream_id",
     "reasoning_effort",
     "service_tier_fast",
     "context_budget_tokens",
@@ -37,7 +36,6 @@ test("the schema names every field the server returns", () => {
   // The package's ThreadSettings type lists exactly those names.
   assert.deepEqual(schemaFields, [
     "model",
-    "upstream_id",
     "reasoning_effort",
     "service_tier_fast",
     "context_budget_tokens",
@@ -54,9 +52,9 @@ test("the schema names every field the server returns", () => {
 test("every setting a Thread may override is in the one list the writers walk", () => {
   const nullable = ["context_budget_tokens", "minimal_mode", "image_generation_model", "audio_transcription_model", "search_source", "max_loaded_manuals", "initial_manual_ids", "budget_usd_nanos"]
   for (const name of nullable) assert.ok(overridden.includes(`"${name}"`), `${name} must be an override`)
-  // The four settings a Thread always holds are not overrides: they are written
-  // as their own pair of fields (model with its upstream) or directly.
-  for (const name of ["model", "upstream_id", "reasoning_effort", "service_tier_fast"]) assert.ok(!overridden.includes(`"${name}"`))
+  // The three settings a Thread always holds are not overrides: the model and
+  // the reasoning effort are written directly.
+  for (const name of ["model", "reasoning_effort", "service_tier_fast"]) assert.ok(!overridden.includes(`"${name}"`))
 })
 
 test("the schema carries one converter per source and one writer per target", () => {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::cloud::tests::{
-    bind_thread_upstream, create_test_thread, insert_record, insert_upstream, list_all_threads,
-    read_json_request, test_state,
+    create_test_thread, insert_record, insert_upstream, list_all_threads, read_json_request,
+    test_state,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -21,7 +21,6 @@ async fn record(state: &AppState, user: &User, thread: &ThreadView, input: Reque
 
 fn model_upstream(address: SocketAddr) -> Upstream {
     Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -30,9 +29,8 @@ fn model_upstream(address: SocketAddr) -> Upstream {
 
 /// Registers a fresh upstream row pointing at the mock listener and binds the
 /// thread to it, so the request path resolves the mock through the database.
-async fn bind_model(state: &AppState, user: &User, thread: &ThreadView, address: SocketAddr) {
-    let upstream = insert_upstream(state, user, "fixture", &format!("http://{address}")).await;
-    bind_thread_upstream(state, user, &thread.id, &upstream.id).await;
+async fn bind_model(state: &AppState, user: &User, _thread: &ThreadView, address: SocketAddr) {
+    insert_upstream(state, user, "fixture", &format!("http://{address}")).await;
 }
 
 async fn reply(socket: &mut tokio::net::TcpStream, text: &str) {

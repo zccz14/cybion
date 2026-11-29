@@ -82,22 +82,15 @@ fn ledger(entries: &[(&str, Option<i64>)]) -> Ledger {
     ))
 }
 
-async fn seed_audit(
-    state: &AppState,
-    user: &User,
-    thread: &str,
-    upstream_id: &str,
-    request_id: &str,
-) {
+async fn seed_audit(state: &AppState, user: &User, thread: &str, request_id: &str) {
     let thread = thread.to_owned();
-    let upstream_id = upstream_id.to_owned();
     let request_id = request_id.to_owned();
     user_db(state, user, false, move |connection| {
         connection
             .execute(
-                "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,upstream_id,request_id)
-                 VALUES(?,'inference','fixture','completed',?,?,?,?)",
-                params![thread, now(), now(), upstream_id, request_id],
+                "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,request_id)
+                 VALUES(?,'inference','fixture','completed',?,?,?)",
+                params![thread, now(), now(), request_id],
             )
             .map_err(ApiError::internal)?;
         Ok(())
@@ -128,9 +121,9 @@ async fn a_pass_books_the_answered_amount_and_stops_asking() {
     let thread = create_test_thread(&state, &user).await;
     let (base_url, gateway) =
         spawn_gateway(ledger(&[("req-1", Some(4321)), ("req-2", Some(7))])).await;
-    let upstream = insert_upstream(&state, &user, "gateway", &base_url).await;
-    seed_audit(&state, &user, &thread.id, &upstream.id, "req-1").await;
-    seed_audit(&state, &user, &thread.id, &upstream.id, "req-2").await;
+    insert_upstream(&state, &user, "gateway", &base_url).await;
+    seed_audit(&state, &user, &thread.id, "req-1").await;
+    seed_audit(&state, &user, &thread.id, "req-2").await;
 
     run_pass(&state).await.unwrap();
 
@@ -166,9 +159,9 @@ async fn an_unpriced_or_unrecorded_id_stays_unknown_until_the_budget_runs_out() 
     let user = user_for_subject(&state, "cost-pending").unwrap();
     let thread = create_test_thread(&state, &user).await;
     let (base_url, gateway) = spawn_gateway(ledger(&[("req-pending", None)])).await;
-    let upstream = insert_upstream(&state, &user, "gateway", &base_url).await;
-    seed_audit(&state, &user, &thread.id, &upstream.id, "req-pending").await;
-    seed_audit(&state, &user, &thread.id, &upstream.id, "req-unknown").await;
+    insert_upstream(&state, &user, "gateway", &base_url).await;
+    seed_audit(&state, &user, &thread.id, "req-pending").await;
+    seed_audit(&state, &user, &thread.id, "req-unknown").await;
 
     run_pass(&state).await.unwrap();
     assert_eq!(read_cost(&state, &user, "req-pending").await, (None, 1));
@@ -201,8 +194,8 @@ async fn an_upstream_without_the_contract_never_records_a_cost() {
     let user = user_for_subject(&state, "cost-silent").unwrap();
     let thread = create_test_thread(&state, &user).await;
     let base_url = spawn_silent_host().await;
-    let upstream = insert_upstream(&state, &user, "own-endpoint", &base_url).await;
-    seed_audit(&state, &user, &thread.id, &upstream.id, "req-1").await;
+    insert_upstream(&state, &user, "own-endpoint", &base_url).await;
+    seed_audit(&state, &user, &thread.id, "req-1").await;
 
     run_pass(&state).await.unwrap();
 
@@ -223,7 +216,7 @@ async fn a_deleted_upstream_spends_an_attempt_without_asking() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "cost-orphan").unwrap();
     let thread = create_test_thread(&state, &user).await;
-    seed_audit(&state, &user, &thread.id, "upstream-deleted", "req-1").await;
+    seed_audit(&state, &user, &thread.id, "req-1").await;
 
     run_pass(&state).await.unwrap();
 

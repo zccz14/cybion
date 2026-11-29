@@ -40,9 +40,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// answers from `reasoning_audits_cost_pending`: without the index the id-ordered
 /// LIMIT cannot terminate early, so every five-second pass read the account's
 /// entire audit history on the connection its requests queue behind.
-pub(super) const PENDING_SQL: &str = "SELECT id,request_id,upstream_id FROM reasoning_audits
+pub(super) const PENDING_SQL: &str = "SELECT id,request_id FROM reasoning_audits
       WHERE cost_usd_nanos IS NULL AND request_id IS NOT NULL
-        AND upstream_id IS NOT NULL AND status <> 'in_flight'
+        AND status <> 'in_flight'
         AND finished_at IS NOT NULL AND finished_at > ? AND cost_attempts < ?
       ORDER BY id DESC LIMIT ?";
 
@@ -95,18 +95,12 @@ async fn settle_user(state: &AppState, user: &User) -> Result<(), ApiError> {
         let rows = statement
             .query_map(
                 params![now() - LOOKBACK_SECONDS, MAX_ATTEMPTS, SCAN_LIMIT],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows
             .into_iter()
-            .map(|(audit_id, request_id, _upstream_id)| PendingCall {
+            .map(|(audit_id, request_id)| PendingCall {
                 audit_id,
                 request_id,
                 upstream: upstream.clone(),
@@ -124,7 +118,7 @@ async fn settle_user(state: &AppState, user: &User) -> Result<(), ApiError> {
     for call in pending {
         match &call.upstream {
             Some(upstream) => groups
-                .entry(upstream.id.clone())
+                .entry(upstream.base_url.clone())
                 .or_insert_with(|| (upstream.clone(), Vec::new()))
                 .1
                 .push(call),

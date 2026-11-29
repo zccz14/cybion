@@ -657,7 +657,7 @@ async fn a_thread_named_list_wins_over_the_user_default() {
     })
     .await
     .unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let thread = create_thread_for(
         &state,
         &user,
@@ -668,7 +668,6 @@ async fn a_thread_named_list_wins_over_the_user_default() {
             title: Some("Named".to_owned()),
             external_ref: None,
             model: Some("test-model".to_owned()),
-            upstream_id: Some(upstream.id),
             reasoning_effort: None,
             service_tier_fast: None,
             initial_manual_ids: Some(vec![named.to_owned()]),
@@ -705,7 +704,6 @@ async fn an_initial_list_longer_than_the_loaded_manual_cap_is_refused() {
             search_source: None,
             budget_usd_nanos: 0,
             model: "gpt-6-astra".to_owned(),
-            upstream_id: None,
             reasoning_effort: "medium".to_owned(),
             service_tier_fast: false,
             context_budget_tokens: 200_000,
@@ -774,7 +772,6 @@ async fn editing_the_initial_list_binds_what_it_gained_and_releases_what_it_lost
             budget_usd_nanos: None,
             title: None,
             model: None,
-            upstream_id: None,
             reasoning_effort: None,
             service_tier_fast: None,
             context_budget_tokens: None,
@@ -821,7 +818,7 @@ async fn clearing_the_override_binds_the_default_list_instead() {
     })
     .await
     .unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let thread = create_thread_for(
         &state,
         &user,
@@ -832,7 +829,6 @@ async fn clearing_the_override_binds_the_default_list_instead() {
             title: Some("Cleared".to_owned()),
             external_ref: None,
             model: Some("test-model".to_owned()),
-            upstream_id: Some(upstream.id),
             reasoning_effort: None,
             service_tier_fast: None,
             initial_manual_ids: Some(vec![named.to_owned()]),
@@ -862,7 +858,6 @@ async fn clearing_the_override_binds_the_default_list_instead() {
             budget_usd_nanos: None,
             title: None,
             model: None,
-            upstream_id: None,
             reasoning_effort: None,
             service_tier_fast: None,
             context_budget_tokens: None,

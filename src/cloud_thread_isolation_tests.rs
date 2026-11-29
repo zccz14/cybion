@@ -19,7 +19,7 @@ async fn thread_input(state: &AppState, user: &User, thread_id: &str, text: &str
 }
 
 async fn new_thread(state: &AppState, user: &User, title: &str) -> ThreadView {
-    let upstream = insert_upstream(state, user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(state, user, "fixture", "http://127.0.0.1:1").await;
     create_thread_for(
         state,
         user,
@@ -30,7 +30,6 @@ async fn new_thread(state: &AppState, user: &User, title: &str) -> ThreadView {
             title: Some(title.to_owned()),
             external_ref: None,
             model: Some("test-model".to_owned()),
-            upstream_id: Some(upstream.id),
             reasoning_effort: None,
             service_tier_fast: None,
             initial_manual_ids: None,

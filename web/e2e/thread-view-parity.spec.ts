@@ -5,7 +5,7 @@ import { emptyThreadUsage } from "@zccz14/cybion-components/logic"
 const thread = (id = "created-thread") => ({
   id, title: id === "created-thread" ? "Fixture conversation" : "Other conversation",
   status: "idle", display_status: "ready", running_summary: null,
-  model: "deepseek-flash", upstream_id: "normai-upstream", reasoning_effort: "medium", service_tier_fast: false,
+  model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: null, minimal_mode: null, max_loaded_manuals: null,
   image_generation_model: null, audio_transcription_model: null,
   usage: emptyThreadUsage, context_tokens: 0, archived_at: null,

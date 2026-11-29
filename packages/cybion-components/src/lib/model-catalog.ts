@@ -1,6 +1,7 @@
-/// One upstream's catalog as `GET /api/integrations/upstreams/models` answers it.
+/// One catalog as `GET /api/integrations/upstreams/models` answers it. There is
+/// one endpoint per account, so a catalog carries no id: the name says which
+/// host answered and nothing downstream has to tell two of them apart.
 export type ModelCatalog = {
-  id: string
   name: string
   models: string[]
   error: string | null
@@ -10,36 +11,31 @@ export type ModelCatalog = {
 /// answers with, and nothing else about the Manual.
 export type ManualChoice = { manual_id: string; name: string }
 
-// A model is chosen by name. There is one endpoint per account, so nothing has
-// to keep two catalogs from colliding any more: the encoded value is the model,
-// read back through `parseModelSelection` like it always was.
-export function modelSelection(_upstreamId: string | null, model: string) {
+// A model is chosen by name, and that name is the whole selection: nothing else
+// qualifies it, so the option value and the saved setting are the same string.
+export function modelSelection(model: string) {
   return model
 }
 
 export function parseModelSelection(value: string) {
-  const index = value.indexOf(":")
-  return { upstreamId: value.slice(0, index), model: value.slice(index + 1) }
+  return { model: value }
 }
 
-// Each upstream owns its catalog, but a thread saved earlier must stay
-// selectable even after its upstream stops reporting the model.
-export function modelGroups(catalogs: ModelCatalog[] | undefined, upstreamId: string | null, model: string) {
+// The account's endpoint owns its catalog, but a thread saved earlier must stay
+// selectable even after the endpoint stops reporting the model.
+export function modelGroups(catalogs: ModelCatalog[] | undefined, model: string) {
   const groups = catalogs ?? []
-  if (!upstreamId) return groups
-  if (groups.some((group) => group.id === upstreamId)) {
-    return groups.map((group) => group.id === upstreamId && !group.models.includes(model) ? { ...group, models: [model, ...group.models] } : group)
-  }
-  return [...groups, { id: upstreamId, name: "", models: [model], error: null }]
+  if (!model || groups.some((group) => group.models.includes(model))) return groups
+  if (groups.length === 0) return [{ name: "", models: [model], error: null }]
+  return groups.map((group, index) => index === 0 ? { ...group, models: [model, ...group.models] } : group)
 }
 
-// Image generation runs over the Thread's own upstream, so its options are
-// that upstream's image catalog; saved values stay selectable even when the
-// upstream stops reporting them.
-export function imageModelOptions(catalogs: ModelCatalog[] | undefined, upstreamId: string | null, values: (string | null)[]) {
-  const groups = (catalogs ?? []).filter((group) => upstreamId === null || group.id === upstreamId)
+// Image generation and speech-to-text run over the account's endpoint, so their
+// options are its catalogs; saved values stay selectable even when the endpoint
+// stops reporting them.
+export function imageModelOptions(catalogs: ModelCatalog[] | undefined, values: (string | null)[]) {
   const models = new Set<string>()
-  for (const group of groups) for (const model of group.models) models.add(model)
+  for (const group of catalogs ?? []) for (const model of group.models) models.add(model)
   for (const value of values) if (value) models.add(value)
   return [...models]
 }

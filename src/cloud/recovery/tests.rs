@@ -1,7 +1,5 @@
 use super::*;
-use crate::cloud::tests::{
-    bind_thread_upstream, create_test_thread, insert_record, insert_upstream, test_state,
-};
+use crate::cloud::tests::{create_test_thread, insert_record, insert_upstream, test_state};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
@@ -46,9 +44,8 @@ async fn model(statuses: Vec<StatusCode>) -> (String, Requests, tokio::task::Joi
 }
 
 /// Points the thread at a fresh upstream row serving the mock base URL.
-async fn bind_mock(state: &AppState, user: &User, thread: &ThreadView, base: &str) {
-    let upstream = insert_upstream(state, user, "mock", base).await;
-    bind_thread_upstream(state, user, &thread.id, &upstream.id).await;
+async fn bind_mock(state: &AppState, user: &User, _thread: &ThreadView, base: &str) {
+    insert_upstream(state, user, "mock", base).await;
 }
 async fn wait_finished(state: &AppState, user: &User, thread: &ThreadView) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -407,8 +404,7 @@ async fn write_restart_fixture() {
     let base = std::env::var("CYBION_SMOKE_MODEL_URL").unwrap();
     let (_root, state, user, thread, _) = fixture().await;
     let worker = seed_worker(&state, &user).await;
-    let upstream = insert_upstream(&state, &user, "fixture", &base).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", &base).await;
     Connection::open(&user.path)
         .unwrap()
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")

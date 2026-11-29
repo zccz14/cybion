@@ -23,7 +23,7 @@ const FOLLOW_DEFAULT = "\u0000default"
 /// What the panel assumes before `/api/thread-defaults` answers: the account's
 /// own settings, or these literals while it loads, so no field is ever empty.
 const beforeDefaults: ThreadSettings = {
-  model: "", upstream_id: null, reasoning_effort: "medium", service_tier_fast: false,
+  model: "", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: FALLBACK_CONTEXT_BUDGET, minimal_mode: false,
   image_generation_model: "", audio_transcription_model: null, search_source: null,
   max_loaded_manuals: FALLBACK_LOADED_MANUALS, initial_manual_ids: [], budget_usd_nanos: 0,
@@ -85,12 +85,12 @@ export function ThreadSettingsFields({
   return <>
     <div className="flex shrink-0 flex-col gap-2">
       <Label htmlFor={`${idPrefix}-model`}>{copyFor(language, "model")}</Label>
-      <Select value={modelSelection(null, value.model)} onValueChange={(selection) => onChange({ ...value, model: parseModelSelection(selection).model })} disabled={disabled}>
+      <Select value={modelSelection(value.model)} onValueChange={(selection) => onChange({ ...value, model: parseModelSelection(selection).model })} disabled={disabled}>
         <SelectTrigger id={`${idPrefix}-model`} className="w-full" aria-label={copyFor(language, "model")}><SelectValue placeholder={value.model} /></SelectTrigger>
-        <SelectContent>{modelGroups(models.data?.upstreams, null, value.model).map((group) => (
-          <SelectGroup key={group.id}>
+        <SelectContent>{modelGroups(models.data?.upstreams, value.model).map((group, index) => (
+          <SelectGroup key={index}>
             {group.name && <SelectLabel>{group.name}</SelectLabel>}
-            {group.models.map((item) => <SelectItem key={`${group.id}:${item}`} value={`${group.id}:${item}`}>{item}</SelectItem>)}
+            {group.models.map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
             {group.error && <SelectLabel className="text-destructive">{group.error}</SelectLabel>}
           </SelectGroup>
         ))}</SelectContent>
@@ -194,7 +194,7 @@ export function ThreadSettingsFields({
         <SelectTrigger className="w-full" aria-label={copyFor(language, "searchSource")}><SelectValue /></SelectTrigger>
         <SelectContent><SelectGroup>
           {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "searchSourceDefault")} (${fallback.search_source ?? ""})`}</SelectItem>}
-          {searchSourceOptions(searchSources.data?.upstreams, null, [value.search_source, fallback.search_source]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+          {searchSourceOptions(searchSources.data?.upstreams, [value.search_source, fallback.search_source]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
         </SelectGroup></SelectContent>
       </Select>
       <p className="text-xs text-muted-foreground">{copyFor(language, "searchSourceHint")}</p>
@@ -209,7 +209,7 @@ export function ThreadSettingsFields({
         <SelectContent><SelectGroup>
           {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "audioTranscriptionDefault")} (${fallback.audio_transcription_model || copyFor(language, "audioTranscriptionDisabled")})`}</SelectItem>}
           <SelectItem value="off">{copyFor(language, "audioTranscriptionDisabled")}</SelectItem>
-          {imageModelOptions(audioModels.data?.upstreams, null, [value.audio_transcription_model, fallback.audio_transcription_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+          {imageModelOptions(audioModels.data?.upstreams, [value.audio_transcription_model, fallback.audio_transcription_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
         </SelectGroup></SelectContent>
       </Select>
       <p className="text-xs text-muted-foreground">{copyFor(language, "audioTranscriptionHint")}</p>
@@ -221,7 +221,7 @@ export function ThreadSettingsFields({
         <SelectContent><SelectGroup>
           {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "imageGenerationDefault")} (${fallback.image_generation_model === "" ? copyFor(language, "imageGenerationDisabled") : fallback.image_generation_model})`}</SelectItem>}
           <SelectItem value="off">{copyFor(language, "imageGenerationDisabled")}</SelectItem>
-          {imageModelOptions(imageModels.data?.upstreams, null, [value.image_generation_model, fallback.image_generation_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+          {imageModelOptions(imageModels.data?.upstreams, [value.image_generation_model, fallback.image_generation_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
         </SelectGroup></SelectContent>
       </Select>
       <p className="text-xs text-muted-foreground">{copyFor(language, "imageGenerationHint")}</p>
@@ -236,12 +236,9 @@ export type { ReasoningEffort }
 /// values already name so a saved choice stays selectable before the catalog lands.
 function searchSourceOptions(
   upstreams: UpstreamSourceCatalog[] | undefined,
-  upstreamId: string | null,
   selected: (string | null)[],
 ) {
-  const served = (upstreams ?? [])
-    .filter((upstream) => upstream.id === upstreamId)
-    .flatMap((upstream) => upstream.sources)
+  const served = (upstreams ?? []).flatMap((upstream) => upstream.sources)
   const named = selected.filter((source): source is string => Boolean(source))
   return Array.from(new Set([...served, ...named])).sort()
 }
