@@ -9,7 +9,6 @@ use super::*;
 /// endpoints any more, and there is no table to add one to.
 #[derive(Clone, Debug)]
 pub(super) struct Upstream {
-    pub(super) id: String,
     pub(super) name: String,
     pub(super) base_url: String,
     pub(super) api_key: String,
@@ -22,7 +21,6 @@ pub(super) struct UpstreamModelsView {
 
 #[derive(Debug, Serialize)]
 pub(super) struct UpstreamCatalogView {
-    pub(super) id: String,
     pub(super) name: String,
     pub(super) models: Vec<String>,
     pub(super) error: Option<String>,
@@ -59,7 +57,6 @@ pub(super) fn account(connection: &Connection) -> Result<Option<Upstream>, ApiEr
     }
     let name = host_of(&base_url);
     Ok(Some(Upstream {
-        id: name.clone(),
         name,
         base_url,
         api_key,
@@ -84,9 +81,18 @@ pub(super) fn store(
     base_url: &str,
     api_key: &str,
 ) -> Result<(), ApiError> {
+    // `norm_base_url_changed_at` moves only when the address really changes: the
+    // replay barrier reads it to tell a call served by the old host from one
+    // served by the new one. Rotating the key leaves it alone.
     connection.execute(
         "INSERT INTO integration_settings(id,norm_base_url,norm_api_key,updated_at) VALUES(1,?,?,?)
-         ON CONFLICT(id) DO UPDATE SET norm_base_url=excluded.norm_base_url,norm_api_key=excluded.norm_api_key,updated_at=excluded.updated_at",
+         ON CONFLICT(id) DO UPDATE SET
+           norm_base_url_changed_at = CASE WHEN excluded.norm_base_url <> integration_settings.norm_base_url
+                                           THEN excluded.updated_at
+                                           ELSE integration_settings.norm_base_url_changed_at END,
+           norm_base_url = excluded.norm_base_url,
+           norm_api_key = excluded.norm_api_key,
+           updated_at = excluded.updated_at",
         params![base_url, api_key, now()],
     )?;
     Ok(())
@@ -146,13 +152,11 @@ pub(super) async fn models(
             // header, so one request path serves every upstream.
             match fetch_models(&state, upstream, kind).await {
                 Ok(models) => UpstreamCatalogView {
-                    id: upstream.id.clone(),
                     name: upstream.name.clone(),
                     models,
                     error: None,
                 },
                 Err(error) => UpstreamCatalogView {
-                    id: upstream.id.clone(),
                     name: upstream.name.clone(),
                     models: Vec::new(),
                     error: Some(error.message),
@@ -173,7 +177,6 @@ pub(super) struct UpstreamSearchSourcesView {
 
 #[derive(Debug, Serialize)]
 pub(super) struct UpstreamSourceCatalogView {
-    pub(super) id: String,
     pub(super) name: String,
     pub(super) sources: Vec<String>,
     pub(super) error: Option<String>,
@@ -197,13 +200,11 @@ pub(super) async fn search_sources(
         async move {
             match fetch_search_sources(&state, upstream).await {
                 Ok(sources) => UpstreamSourceCatalogView {
-                    id: upstream.id.clone(),
                     name: upstream.name.clone(),
                     sources,
                     error: None,
                 },
                 Err(error) => UpstreamSourceCatalogView {
-                    id: upstream.id.clone(),
                     name: upstream.name.clone(),
                     sources: Vec::new(),
                     error: Some(error.message),

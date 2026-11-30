@@ -123,13 +123,12 @@ async fn creating_threads_requires_an_account_endpoint() {
     .unwrap_err();
     assert_eq!(unconfigured.status, StatusCode::CONFLICT);
 
-    // An endpoint id in the body is nothing to validate any more: the account
-    // has one endpoint, so a stored key is the whole precondition.
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    // A stored key is the whole precondition: the account has one endpoint.
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
     let created = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
@@ -230,7 +229,7 @@ async fn image_model_catalogs_fetch_kind_image_and_reject_unknown_kinds() {
     .unwrap()
     .0;
     assert_eq!(catalogs.upstreams.len(), 1);
-    assert_eq!(catalogs.upstreams[0].id, images.id);
+    assert_eq!(catalogs.upstreams[0].name, images.name);
     assert_eq!(catalogs.upstreams[0].models, ["gpt-image-2"]);
     assert!(catalogs.upstreams[0].error.is_none());
     task.await.unwrap();

@@ -183,12 +183,11 @@ fn a_thread_steers_only_the_threads_below_it() {
 async fn a_subcontracted_thread_records_its_parent_and_the_slice_it_was_given() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "subcontract-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let parent = create_thread_for(
         &state,
         &user,
         serde_json::from_value(json!({
-            "upstream_id": upstream.id,
             "budget_usd_nanos": 2_000_000_000i64,
         }))
         .unwrap(),
@@ -233,12 +232,11 @@ async fn a_subcontracted_thread_records_its_parent_and_the_slice_it_was_given() 
 async fn the_tools_grant_read_and_steer_within_the_branch() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "subthread-tools").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let parent = create_thread_for(
         &state,
         &user,
         serde_json::from_value(json!({
-            "upstream_id": upstream.id,
             "budget_usd_nanos": 2_000_000_000i64,
         }))
         .unwrap(),
@@ -306,13 +304,12 @@ async fn the_tools_grant_read_and_steer_within_the_branch() {
 async fn the_thread_list_shows_only_root_threads() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "thread-list-roots").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let parent = create_thread_for(
         &state,
         &user,
         serde_json::from_value(json!({
             "title": "Parent",
-            "upstream_id": upstream.id,
             "budget_usd_nanos": 1_000_000_000i64,
         }))
         .unwrap(),
@@ -379,19 +376,17 @@ async fn the_thread_list_shows_only_root_threads() {
     assert_eq!(page.total, 0);
 }
 
-/// A model is a choice; the endpoint is plumbing. Naming a model alone keeps the
-/// endpoint the parent already runs on, so a caller never has to hand
-/// `create_thread` an `upstream_id`.
+/// A model is a choice; the endpoint is the account's. Naming a model alone
+/// changes only the model, because there is no other half to name.
 #[tokio::test]
-async fn a_child_naming_only_a_model_keeps_its_parents_endpoint() {
+async fn a_child_naming_only_a_model_changes_only_the_model() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "child-model-only").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let parent = create_thread_for(
         &state,
         &user,
         serde_json::from_value(json!({
-            "upstream_id": upstream.id,
             "budget_usd_nanos": 1_000_000_000i64,
         }))
         .unwrap(),
@@ -415,10 +410,8 @@ async fn a_child_naming_only_a_model_keeps_its_parents_endpoint() {
     .await
     .unwrap();
     assert_eq!(child.model, "gpt-6-astra");
-    // Nothing surprising happened, so nothing is reported.
-    assert!(created.get("upstream_notice").is_none());
 
-    // Naming nothing inherits both halves of the pair the parent runs on.
+    // Naming nothing inherits the model the parent runs on.
     let bare = subthreads::create_tool_output(
         &state,
         &user,
@@ -435,50 +428,6 @@ async fn a_child_naming_only_a_model_keeps_its_parents_endpoint() {
     .await
     .unwrap();
     assert_eq!(bare.model, parent.model);
-    assert!(
-        bare.upstream_id.is_none(),
-        "no id is copied: the account has one endpoint"
-    );
-}
-
-/// An endpoint id this account does not have — deleted, or copied from another
-/// install — is ignored rather than fatal: the account has one endpoint, and a
-/// subcontract runs on it.
-#[tokio::test]
-async fn a_stale_endpoint_id_no_longer_blocks_a_subcontract() {
-    let (_root, state) = test_state();
-    let user = user_for_subject(&state, "child-stale-upstream").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
-    let parent = create_thread_for(
-        &state,
-        &user,
-        serde_json::from_value(json!({
-            "upstream_id": upstream.id,
-            "budget_usd_nanos": 1_000_000_000i64,
-        }))
-        .unwrap(),
-        ThreadOrigin::Web,
-    )
-    .await
-    .unwrap();
-    let stale = Uuid::now_v7().to_string();
-    let created = subthreads::create_tool_output(
-        &state,
-        &user,
-        &parent.id,
-        &json!({"task": "research", "settings": {"upstream_id": stale}}).to_string(),
-    )
-    .await
-    .unwrap();
-    let child = read_thread_for(
-        &state,
-        &user,
-        created["thread_id"].as_str().unwrap().to_owned(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(child.model, parent.model);
-    assert!(created.get("upstream_notice").is_none());
 }
 
 /// A Thread a person starts is not a subcontract: with no endpoint stored there
@@ -743,13 +692,12 @@ fn a_branch_row_reports_the_status_and_usage_the_list_would() {
 async fn a_child_reports_the_title_of_the_thread_above_it() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "child-parent-title").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
     let parent = create_thread_for(
         &state,
         &user,
         serde_json::from_value(json!({
             "title": "Parent task",
-            "upstream_id": upstream.id,
         }))
         .unwrap(),
         ThreadOrigin::Web,

@@ -60,37 +60,6 @@ async fn endpoint_of(f: &Fixture) -> Option<Upstream> {
     .unwrap()
 }
 
-async fn insert_thread(f: &Fixture, id: &str, upstream_id: Option<&str>) {
-    let id = id.to_owned();
-    let upstream_id = upstream_id.map(str::to_owned);
-    user_db(&f.state, &f.user, true, move |connection| {
-        connection.execute(
-            "INSERT INTO threads(id,title,model,upstream_id,status,created_at,updated_at) VALUES(?,?,?,?, 'idle',?,?)",
-            params![id, "fixture thread", DEFAULT_MODEL, upstream_id, now(), now()],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap()
-}
-
-/// The Thread still carries the endpoint id it was created with, and nothing
-/// tests it any more: settings are account-wide, so a switch has no per-Thread
-/// bookkeeping to do.
-async fn thread_upstream(f: &Fixture, id: &str) -> Option<String> {
-    let id = id.to_owned();
-    user_db(&f.state, &f.user, false, move |connection| {
-        Ok(connection
-            .query_row("SELECT upstream_id FROM threads WHERE id=?", [&id], |row| {
-                row.get::<_, Option<String>>(0)
-            })
-            .optional()?
-            .flatten())
-    })
-    .await
-    .unwrap()
-}
-
 #[tokio::test]
 async fn reading_before_any_key_says_the_account_has_no_endpoint() {
     let f = fixture().await;
@@ -141,18 +110,21 @@ async fn switching_again_rewrites_the_same_endpoint() {
 async fn switching_replaces_a_legacy_endpoint_instead_of_adding_one() {
     let f = fixture().await;
     insert_upstream(&f.state, &f.user, "legacy", "https://legacy.example/v1").await;
-    insert_thread(&f, "thread-on-legacy", Some("legacy")).await;
 
     switch(&f, "sk-norm-pasted").await.unwrap();
     let endpoint = endpoint_of(&f).await.expect("the account has an endpoint");
     assert_eq!(endpoint.base_url, "https://norm.ntnl.io/v1");
     assert_eq!(endpoint.api_key, "sk-norm-pasted");
 
-    // The Thread keeps the id it was written with: nothing resolves through it.
-    assert_eq!(
-        thread_upstream(&f, "thread-on-legacy").await.as_deref(),
-        Some("legacy")
-    );
+    // One endpoint per account, rewritten in place: the legacy row is gone
+    // rather than kept beside the new one.
+    let all = user_db(&f.state, &f.user, false, |connection| {
+        upstreams::load_all(connection)
+    })
+    .await
+    .unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].base_url, "https://norm.ntnl.io/v1");
 }
 
 #[tokio::test]

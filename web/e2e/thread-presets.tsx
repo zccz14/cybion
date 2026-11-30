@@ -18,7 +18,7 @@ const manualChoices = [
 ]
 
 const defaults = {
-  model: "deepseek-flash", upstream_id: "up-deepseek", reasoning_effort: "medium", service_tier_fast: false,
+  model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "",
   audio_transcription_model: null, max_loaded_manuals: 12, budget_usd_nanos: 0,
   initial_manual_ids: [manualChoices[0].manual_id],

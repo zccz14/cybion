@@ -25,8 +25,8 @@ test("each upstream owns its model catalog and the model pickers group by upstre
   // The account's catalogs are read through the provider by the one settings
   // control, so no surface outside the package fetches or groups them any more.
   assert.match(readPackageSource("hooks/use-thread-settings-data.ts"), /`\/api\/integrations\/upstreams\/models\$\{kind \? `\?kind=\$\{kind\}` : ""\}`/)
-  assert.match(fields, /modelGroups\(models\.data\?\.upstreams, null, value\.model\)/)
-  assert.match(readPackageSource("lib/model-catalog.ts"), /export function modelSelection\(_upstreamId: string \| null, model: string\)/)
+  assert.match(fields, /modelGroups\(models\.data\?\.upstreams, value\.model\)/)
+  assert.match(readPackageSource("lib/model-catalog.ts"), /export function modelSelection\(model: string\)/)
   assert.doesNotMatch(source, /catalogs=\{/)
   // The conversation's panel is the drop-in button: it fetches its own catalogs
   // through the provider, so the thread view passes none of them.
@@ -35,6 +35,6 @@ test("each upstream owns its model catalog and the model pickers group by upstre
   // does not have: only an owned row offers settings at all.
   assert.match(view, /\{ownedThread && <ThreadSettingsButton threadId=\{threadId\} value=\{ownedThread\}/)
   assert.match(button, /threadSettingsPatch\(next, saved\)/)
-  assert.match(fields, /<SelectGroup key=\{group\.id\}>/)
+  assert.match(fields, /<SelectGroup key=\{index\}>/)
   assert.doesNotMatch(source, /THREAD_MODELS/)
 })

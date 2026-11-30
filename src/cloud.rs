@@ -182,7 +182,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 67;
+const USER_SCHEMA_VERSION: i64 = 68;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -841,7 +841,6 @@ async fn prepare_input_audio(
     state: &AppState,
     user: &User,
     thread: Option<&ThreadView>,
-    _upstream_id: Option<&str>,
     item: &mut Value,
 ) -> Result<(), ApiError> {
     let defaults = user_db(state, user, false, |connection| {
@@ -1748,7 +1747,6 @@ CREATE TABLE IF NOT EXISTS threads (
   external_ref TEXT,
   title TEXT NOT NULL,
   model TEXT NOT NULL,
-  upstream_id TEXT,
   reasoning_effort TEXT NOT NULL DEFAULT 'medium' CHECK(reasoning_effort IN ('none','low','medium','high','xhigh','max')),
   service_tier_fast INTEGER NOT NULL DEFAULT 0 CHECK(service_tier_fast IN (0,1)),
   context_budget_tokens INTEGER,
@@ -1798,7 +1796,6 @@ CREATE TABLE IF NOT EXISTS thread_presets (
 CREATE TABLE IF NOT EXISTS thread_defaults (
   id INTEGER PRIMARY KEY CHECK(id=1),
   model TEXT NOT NULL,
-  upstream_id TEXT,
   reasoning_effort TEXT NOT NULL CHECK(reasoning_effort IN ('none','low','medium','high','xhigh','max')),
   service_tier_fast INTEGER NOT NULL CHECK(service_tier_fast IN (0,1)),
   context_budget_tokens INTEGER NOT NULL DEFAULT 200000,
@@ -1823,7 +1820,6 @@ CREATE TABLE IF NOT EXISTS reasoning_audits (
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   request_kind TEXT NOT NULL DEFAULT 'inference',
   model TEXT NOT NULL,
-  upstream_id TEXT,
   reasoning_effort TEXT,
   status TEXT NOT NULL CHECK(status IN ('in_flight','completed','failed','cancelled')),
   started_at INTEGER NOT NULL,
@@ -1867,6 +1863,10 @@ CREATE TABLE IF NOT EXISTS integration_settings (
   -- base URL Cybion calls with it. An empty key means the account has none.
   norm_base_url TEXT NOT NULL DEFAULT 'https://norm.ntnl.io/v1',
   norm_api_key TEXT NOT NULL DEFAULT '',
+  -- When the endpoint address last changed, in the same seconds as
+  -- `reasoning_audits.started_at`: a call that started earlier was served by the
+  -- address before this one, which is the whole of what the replay barrier needs.
+  norm_base_url_changed_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS workers (
@@ -2019,10 +2019,39 @@ UPDATE integration_settings
 DROP TABLE upstreams;
 "#;
 
+/// Retires the last of the endpoint id, schema 68.
+///
+/// Before the column goes, every Thread whose history was served by another
+/// address gets the barrier that move deserves: the old address is recorded in
+/// `reasoning_audits.upstream_id` and nowhere else, so this is the last moment
+/// it can be read. Threads that already ran since the move have one.
+const RETIRE_UPSTREAM_ID: &str = r#"
+INSERT INTO history_records(thread_id,kind,payload,created_at)
+SELECT t.id,'activity',
+       json_object('type','model_switch',
+                   'from',json_object('model',a.model),
+                   'to',json_object('model',t.model),
+                   'endpoint_changed',json('true'),
+                   'role','system',
+                   'content','Model switched: '||a.model||' to '||t.model),
+       CAST(strftime('%s','now') AS INTEGER)
+  FROM threads t
+  JOIN reasoning_audits a ON a.id=(SELECT r.id FROM reasoning_audits r
+                                    WHERE r.thread_id=t.id ORDER BY r.id DESC LIMIT 1)
+ WHERE a.upstream_id IS NOT NULL
+   AND EXISTS (SELECT 1 FROM integration_settings s
+                WHERE s.id=1 AND s.norm_api_key<>''
+                  AND a.upstream_id <> lower(substr(s.norm_base_url, instr(s.norm_base_url,'://')+3)));
+DROP INDEX IF EXISTS reasoning_audits_cost_pending;
+ALTER TABLE reasoning_audits DROP COLUMN upstream_id;
+ALTER TABLE threads DROP COLUMN upstream_id;
+ALTER TABLE thread_defaults DROP COLUMN upstream_id;
+"#;
+
 const USER_COST_PENDING_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS reasoning_audits_cost_pending
   ON reasoning_audits(id DESC)
-  WHERE cost_usd_nanos IS NULL AND request_id IS NOT NULL AND upstream_id IS NOT NULL;
+  WHERE cost_usd_nanos IS NULL AND request_id IS NOT NULL AND finished_at IS NOT NULL;
 "#;
 
 // The administrator snapshot asks, per running Thread, whether a shared
@@ -2323,6 +2352,7 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
             "TEXT NOT NULL DEFAULT 'https://norm.ntnl.io/v1'",
         ),
         ("norm_api_key", "TEXT NOT NULL DEFAULT ''"),
+        ("norm_base_url_changed_at", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let table: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='integration_settings')",
@@ -2389,7 +2419,6 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     // database below 53, so an index added there never reaches one already at a
     // later version. This one has to land on every hosted database, so it sits
     // beside the version bump where each upgrade passes.
-    transaction.execute_batch(USER_COST_PENDING_INDEXES)?;
     // Schema 67 replaced the `upstreams` table with the account's one endpoint.
     // Probed, not version-gated: a fresh database never creates the table and
     // the `USER_SCHEMA` batch above no longer does either, so only the probe
@@ -2404,6 +2433,23 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
             .execute_batch(RETIRE_UPSTREAMS)
             .map_err(ApiError::internal)?;
     }
+    // Schema 68 retired the endpoint id itself. Probed on the column, because a
+    // fresh database never has it and a database at 67 still does. Runs after
+    // `RETIRE_UPSTREAMS`, which reads `thread_defaults.upstream_id` to pick the
+    // endpoint row the account was running on, and before the cost index is
+    // rebuilt: the index it replaces still names the column.
+    let carried: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reasoning_audits') WHERE name='upstream_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if carried {
+        transaction
+            .execute_batch(RETIRE_UPSTREAM_ID)
+            .map_err(ApiError::internal)?;
+    }
+
+    transaction.execute_batch(USER_COST_PENDING_INDEXES)?;
     // Schema 58 briefly carried a materialized per-Thread spend table. The spend
     // line only needed an aggregate, and a stored copy bought one saved SUM at
     // the price of DDL — which is exactly what broke the service. A derived table
@@ -2872,9 +2918,6 @@ fn migrate_user_schema_through_53(
         ("threads", "api_key_id", "TEXT"),
         ("threads", "external_ref", "TEXT"),
         ("reasoning_audits", "reasoning_effort", "TEXT"),
-        ("reasoning_audits", "upstream_id", "TEXT"),
-        ("threads", "upstream_id", "TEXT"),
-        ("thread_defaults", "upstream_id", "TEXT"),
         ("threads", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
         ("threads", "next_retry_at", "INTEGER"),
         ("threads", "context_budget_tokens", "INTEGER"),
@@ -3157,9 +3200,6 @@ struct ThreadView {
     external_ref: Option<String>,
     title: String,
     model: String,
-    /// Upstream used for inference. `None` marks a thread created before
-    /// upstreams existed whose owner had no legacy configuration to migrate.
-    upstream_id: Option<String>,
     reasoning_effort: String,
     service_tier_fast: bool,
     /// Per-thread proactive compaction budget in tokens; `None` follows the
@@ -3486,8 +3526,6 @@ struct CreateThreadInput {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
-    upstream_id: Option<String>,
-    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     service_tier_fast: Option<bool>,
@@ -3524,8 +3562,6 @@ struct CreateThreadInput {
 #[serde(deny_unknown_fields)]
 struct StartThreadInput {
     model: String,
-    #[serde(default)]
-    upstream_id: Option<String>,
     reasoning_effort: String,
     service_tier_fast: bool,
     /// The same six settings the Thread panel edits: the first message creates
@@ -3561,8 +3597,6 @@ struct StartThreadInput {
 #[serde(deny_unknown_fields)]
 struct ThreadDefaults {
     model: String,
-    #[serde(default)]
-    upstream_id: Option<String>,
     reasoning_effort: String,
     service_tier_fast: bool,
     #[serde(default = "default_context_budget_tokens")]
@@ -3609,7 +3643,6 @@ impl Default for ThreadDefaults {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_owned(),
-            upstream_id: None,
             reasoning_effort: "medium".to_owned(),
             service_tier_fast: false,
             context_budget_tokens: DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -3631,8 +3664,6 @@ struct UpdateThreadInput {
     title: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    upstream_id: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
@@ -3947,47 +3978,46 @@ fn gateway_request_id(headers: &HeaderMap) -> Option<String> {
 }
 
 fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
-    let input_tokens: i64 = row.get(10)?;
-    let output_tokens: i64 = row.get(11)?;
-    let cached_tokens: i64 = row.get(12)?;
-    let missing_cache_requests: i64 = row.get(13)?;
-    let max_loaded_manuals: Option<i64> = row.get(22)?;
-    let audio_transcription_model: Option<String> = row.get(23)?;
-    let initial_manual_ids: Option<String> = row.get(24)?;
-    let cost_usd_nanos: i64 = row.get(25)?;
-    let cost_settled_requests: i64 = row.get(26)?;
-    let budget_usd_nanos: Option<i64> = row.get(28)?;
-    let parent_thread_id: Option<String> = row.get(29)?;
+    let input_tokens: i64 = row.get(9)?;
+    let output_tokens: i64 = row.get(10)?;
+    let cached_tokens: i64 = row.get(11)?;
+    let missing_cache_requests: i64 = row.get(12)?;
+    let max_loaded_manuals: Option<i64> = row.get(21)?;
+    let audio_transcription_model: Option<String> = row.get(22)?;
+    let initial_manual_ids: Option<String> = row.get(23)?;
+    let cost_usd_nanos: i64 = row.get(24)?;
+    let cost_settled_requests: i64 = row.get(25)?;
+    let budget_usd_nanos: Option<i64> = row.get(27)?;
+    let parent_thread_id: Option<String> = row.get(28)?;
     Ok(ThreadView {
         id: row.get(0)?,
-        purpose: row.get(17)?,
-        created_by: row.get(19)?,
-        external_ref: row.get(20)?,
+        purpose: row.get(16)?,
+        created_by: row.get(18)?,
+        external_ref: row.get(19)?,
         title: row.get(1)?,
         model: row.get(2)?,
-        upstream_id: row.get(3)?,
-        reasoning_effort: row.get(4)?,
-        service_tier_fast: row.get::<_, i64>(5)? != 0,
-        status: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
-        display_status: row.get(9)?,
-        running_summary: row.get(27)?,
-        context_budget_tokens: row.get(14)?,
-        context_tokens: row.get(15)?,
-        minimal_mode: row.get(16)?,
-        image_generation_model: row.get(21)?,
+        reasoning_effort: row.get(3)?,
+        service_tier_fast: row.get::<_, i64>(4)? != 0,
+        status: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        display_status: row.get(8)?,
+        running_summary: row.get(26)?,
+        context_budget_tokens: row.get(13)?,
+        context_tokens: row.get(14)?,
+        minimal_mode: row.get(15)?,
+        image_generation_model: row.get(20)?,
         max_loaded_manuals,
         budget_usd_nanos,
         parent_thread_id,
-        branches: row.get(30)?,
-        parent_title: row.get(31)?,
-        search_source: row.get(32)?,
+        branches: row.get(29)?,
+        parent_title: row.get(30)?,
+        search_source: row.get(31)?,
         initial_manual_ids: initial_manual_ids
             .as_deref()
             .map(|raw| manual_loads::parse_initial_ids(Some(raw))),
         audio_transcription_model,
-        archived_at: row.get(18)?,
+        archived_at: row.get(17)?,
         usage: ThreadUsage {
             input_tokens,
             output_tokens,
@@ -4261,25 +4291,24 @@ fn budget_usd_nanos(value: i64) -> Result<i64, ApiError> {
 fn load_thread_defaults(connection: &Connection) -> Result<ThreadDefaults, ApiError> {
     Ok(connection
         .query_row(
-            "SELECT model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,initial_manual_ids,budget_usd_nanos,search_source
+            "SELECT model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,initial_manual_ids,budget_usd_nanos,search_source
              FROM thread_defaults WHERE id=1",
             [],
             |row| {
                 Ok(ThreadDefaults {
                     model: row.get(0)?,
-                    upstream_id: row.get(1)?,
-                    reasoning_effort: row.get(2)?,
-                    service_tier_fast: row.get::<_, i64>(3)? != 0,
-                    context_budget_tokens: row.get(4)?,
-                    minimal_mode: row.get::<_, i64>(5)? != 0,
-                    image_generation_model: row.get(6)?,
-                    max_loaded_manuals: row.get(7)?,
-                    audio_transcription_model: row.get(8)?,
+                    reasoning_effort: row.get(1)?,
+                    service_tier_fast: row.get::<_, i64>(2)? != 0,
+                    context_budget_tokens: row.get(3)?,
+                    minimal_mode: row.get::<_, i64>(4)? != 0,
+                    image_generation_model: row.get(5)?,
+                    max_loaded_manuals: row.get(6)?,
+                    audio_transcription_model: row.get(7)?,
                     initial_manual_ids: manual_loads::parse_initial_ids(
-                        row.get::<_, Option<String>>(9)?.as_deref(),
+                        row.get::<_, Option<String>>(8)?.as_deref(),
                     ),
-                    budget_usd_nanos: row.get(10)?,
-                    search_source: row.get(11)?,
+                    budget_usd_nanos: row.get(9)?,
+                    search_source: row.get(10)?,
                 })
             },
         )
@@ -4305,7 +4334,6 @@ fn validate_thread_defaults(input: ThreadDefaults) -> Result<ThreadDefaults, Api
     let defaults = ThreadDefaults {
         search_source: None,
         model: model_id(input.model)?,
-        upstream_id: input.upstream_id,
         reasoning_effort: reasoning_effort(input.reasoning_effort)?,
         service_tier_fast: input.service_tier_fast,
         context_budget_tokens: context_budget_tokens(input.context_budget_tokens)?,
@@ -4591,11 +4619,10 @@ async fn update_thread_defaults(
     let defaults = validate_thread_defaults(input)?;
     user_db(&state, &identity.user, true, move |connection| {
         connection.execute(
-            "INSERT INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_source,initial_manual_ids,budget_usd_nanos) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(id) DO UPDATE SET model=excluded.model,upstream_id=excluded.upstream_id,reasoning_effort=excluded.reasoning_effort,service_tier_fast=excluded.service_tier_fast,context_budget_tokens=excluded.context_budget_tokens,minimal_mode=excluded.minimal_mode,image_generation_model=excluded.image_generation_model,max_loaded_manuals=excluded.max_loaded_manuals,audio_transcription_model=excluded.audio_transcription_model,search_source=excluded.search_source,initial_manual_ids=excluded.initial_manual_ids,budget_usd_nanos=excluded.budget_usd_nanos",
+            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_source,initial_manual_ids,budget_usd_nanos) VALUES(1,?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET model=excluded.model,reasoning_effort=excluded.reasoning_effort,service_tier_fast=excluded.service_tier_fast,context_budget_tokens=excluded.context_budget_tokens,minimal_mode=excluded.minimal_mode,image_generation_model=excluded.image_generation_model,max_loaded_manuals=excluded.max_loaded_manuals,audio_transcription_model=excluded.audio_transcription_model,search_source=excluded.search_source,initial_manual_ids=excluded.initial_manual_ids,budget_usd_nanos=excluded.budget_usd_nanos",
             params![
                 defaults.model,
-                defaults.upstream_id,
                 defaults.reasoning_effort,
                 defaults.service_tier_fast,
                 defaults.context_budget_tokens,
@@ -4725,7 +4752,7 @@ fn externalize_input_images(data_dir: &Path, input: &mut Value) -> Result<(), Ap
 // reasoning record without a non-blank text part is skipped rather than shown, so
 // it cannot shadow an older reasoning summary that still carries text.
 const THREAD_VIEW_SELECT: &str = r#"
-SELECT t.id,t.title,t.model,t.upstream_id,t.reasoning_effort,t.service_tier_fast,t.status,t.created_at,t.updated_at,
+SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.created_at,t.updated_at,
        CASE
          WHEN t.status='failed' THEN 'failed'
          WHEN t.status='running' THEN
@@ -4897,7 +4924,6 @@ async fn create_thread_for(
 ) -> Result<ThreadView, ApiError> {
     let title = optional_title(input.title)?;
     let model = input.model.map(model_id).transpose()?;
-    let upstream_id = input.upstream_id;
     let reasoning_effort = input.reasoning_effort.map(reasoning_effort).transpose()?;
     let service_tier_fast = input.service_tier_fast;
     let external_ref = input
@@ -4941,7 +4967,6 @@ async fn create_thread_for(
         // already promised or spent. Both are read in this same write
         // transaction, so two children created at once cannot overcommit.
         let mut model = model;
-        let mut upstream_id = upstream_id;
         let mut reasoning_effort = reasoning_effort;
         let mut service_tier_fast = service_tier_fast;
         let mut context_budget_tokens = context_budget_tokens;
@@ -4959,7 +4984,6 @@ async fn create_thread_for(
         // the Thread will actually run with.
         if preset.is_some() {
             model = Some(model.unwrap_or_else(|| defaults.model.clone()));
-            upstream_id = upstream_id.or_else(|| defaults.upstream_id.clone());
             reasoning_effort =
                 Some(reasoning_effort.unwrap_or_else(|| defaults.reasoning_effort.clone()));
             service_tier_fast = Some(service_tier_fast.unwrap_or(defaults.service_tier_fast));
@@ -4995,7 +5019,6 @@ async fn create_thread_for(
             external_ref,
             title,
             model: model.unwrap_or(defaults.model),
-            upstream_id,
             reasoning_effort: reasoning_effort.unwrap_or(defaults.reasoning_effort),
             service_tier_fast: service_tier_fast.unwrap_or(defaults.service_tier_fast),
             context_budget_tokens,
@@ -5021,12 +5044,11 @@ async fn create_thread_for(
             updated_at: now(),
         };
         transaction.execute(
-            "INSERT INTO threads(id,title,model,upstream_id,reasoning_effort,service_tier_fast,status,created_by,api_key_id,external_ref,initial_manual_ids,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_source,budget_usd_nanos,parent_thread_id,created_at,updated_at,preset_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO threads(id,title,model,reasoning_effort,service_tier_fast,status,created_by,api_key_id,external_ref,initial_manual_ids,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_source,budget_usd_nanos,parent_thread_id,created_at,updated_at,preset_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 thread.id,
                 thread.title,
                 thread.model,
-                thread.upstream_id,
                 thread.reasoning_effort,
                 thread.service_tier_fast as i64,
                 thread.status,
@@ -5603,16 +5625,8 @@ async fn start_thread(
     axum::Extension(identity): axum::Extension<Caller>,
     Json(input): Json<StartThreadInput>,
 ) -> Result<Json<RequestView>, ApiError> {
-    let upstream_id = input.upstream_id.clone();
     let mut message = input_message(input.input, input.images, input.audios)?;
-    prepare_input_audio(
-        &state,
-        &identity.user,
-        None,
-        upstream_id.as_deref(),
-        &mut message,
-    )
-    .await?;
+    prepare_input_audio(&state, &identity.user, None, &mut message).await?;
     let model = model_id(input.model)?;
     let reasoning_effort = reasoning_effort(input.reasoning_effort)?;
     let thread = create_thread_for(
@@ -5623,7 +5637,6 @@ async fn start_thread(
             title: None,
             external_ref: None,
             model: Some(model),
-            upstream_id: input.upstream_id,
             reasoning_effort: Some(reasoning_effort),
             service_tier_fast: Some(input.service_tier_fast),
             initial_manual_ids: input.initial_manual_ids,
@@ -5689,7 +5702,6 @@ async fn update_thread(
         .map(|value| label(&value, "title", 160))
         .transpose()?;
     let model = input.model.map(model_id).transpose()?;
-    let upstream_id = input.upstream_id;
     let reasoning_effort = input.reasoning_effort.map(reasoning_effort).transpose()?;
     let context_budget = input
         .context_budget_tokens
@@ -5723,7 +5735,6 @@ async fn update_thread(
         .transpose()?;
     if title.is_none()
         && model.is_none()
-        && upstream_id.is_none()
         && reasoning_effort.is_none()
         && input.service_tier_fast.is_none()
         && input.context_budget_tokens.is_none()
@@ -5761,12 +5772,11 @@ async fn update_thread(
             None => None,
         };
         let changed = transaction.execute(
-            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),upstream_id=COALESCE(?,upstream_id),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=CASE WHEN ? THEN ? ELSE context_budget_tokens END,minimal_mode=CASE WHEN ? THEN ? ELSE minimal_mode END,image_generation_model=CASE WHEN ? THEN ? ELSE image_generation_model END,max_loaded_manuals=CASE WHEN ? THEN ? ELSE max_loaded_manuals END,initial_manual_ids=CASE WHEN ? THEN ? ELSE initial_manual_ids END,audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_source=CASE WHEN ? THEN ? ELSE search_source END,budget_usd_nanos=CASE WHEN ? THEN ? ELSE budget_usd_nanos END,archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
+            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=CASE WHEN ? THEN ? ELSE context_budget_tokens END,minimal_mode=CASE WHEN ? THEN ? ELSE minimal_mode END,image_generation_model=CASE WHEN ? THEN ? ELSE image_generation_model END,max_loaded_manuals=CASE WHEN ? THEN ? ELSE max_loaded_manuals END,initial_manual_ids=CASE WHEN ? THEN ? ELSE initial_manual_ids END,audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_source=CASE WHEN ? THEN ? ELSE search_source END,budget_usd_nanos=CASE WHEN ? THEN ? ELSE budget_usd_nanos END,archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
             params![
                 title,
                 model,
-                upstream_id,
-                reasoning_effort,
+                    reasoning_effort,
                 input.service_tier_fast.map(|value| value as i64),
                 context_budget.is_some(),
                 context_budget.flatten(),
@@ -6249,7 +6259,7 @@ async fn thread_input(
         move |connection| load_thread(connection, &id)
     })
     .await?;
-    prepare_input_audio(&state, &identity.user, Some(&thread), None, &mut input).await?;
+    prepare_input_audio(&state, &identity.user, Some(&thread), &mut input).await?;
     Ok(Json(
         enqueue_request(state, identity.user, id, input).await?,
     ))
@@ -7032,7 +7042,6 @@ async fn process_request(
                 external_ref: None,
                 title: "Untitled thread".to_owned(),
                 model: DEFAULT_MODEL.to_owned(),
-                upstream_id: None,
                 reasoning_effort: "medium".to_owned(),
                 service_tier_fast: false,
                 context_budget_tokens: None,
@@ -7374,13 +7383,13 @@ fn validate_protocol_record(
 /// stored no upstream, so that half is unknown rather than different: assuming
 /// it still matches keeps a Thread's envelopes replayable, and only the one
 /// request carrying a stale envelope can fail.
-fn replay_target_changed(
-    model: &str,
-    upstream_id: Option<&str>,
-    to_model: &str,
-    to_upstream_id: Option<&str>,
-) -> bool {
-    model != to_model || upstream_id.is_some_and(|id| Some(id) != to_upstream_id)
+/// A replay target is `(model, endpoint address)`. The address belongs to the
+/// account, so it moves on one occasion only: when the user points the account
+/// at another host. `norm_base_url_changed_at` is when that happened, and a call
+/// that started before it was served by the address before that one — which is
+/// all the barrier has ever needed to know.
+fn replay_target_changed(model: &str, started_at: i64, to_model: &str, changed_at: i64) -> bool {
+    model != to_model || started_at < changed_at
 }
 
 /// Upstreams encrypt reasoning, function arguments, and content parts so only
@@ -7394,26 +7403,24 @@ fn ensure_model_switch_barrier(
 ) -> Result<(), ApiError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let thread = load_thread(&transaction, thread_id)?;
-    // The endpoint is the account's, not the Thread's. A Thread carries no id of
-    // its own since schema 67, so asking it for one answered "no endpoint" on
-    // every turn and the comparison below read that as a move to another
-    // endpoint — one `model_switch` barrier per request, saying nothing.
-    let endpoint = upstreams::account(&transaction)?.map(|endpoint| endpoint.id);
-    let previous: Option<(String, Option<String>)> = transaction
+    let changed_at: i64 = transaction
         .query_row(
-            "SELECT model,upstream_id FROM reasoning_audits
+            "SELECT norm_base_url_changed_at FROM integration_settings WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let previous: Option<(String, i64)> = transaction
+        .query_row(
+            "SELECT model,started_at FROM reasoning_audits
              WHERE thread_id=? ORDER BY id DESC LIMIT 1",
             [thread_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((model, upstream_id)) = previous
-        && replay_target_changed(
-            &model,
-            upstream_id.as_deref(),
-            &thread.model,
-            endpoint.as_deref(),
-        )
+    if let Some((model, started_at)) = previous
+        && replay_target_changed(&model, started_at, &thread.model, changed_at)
     {
         persist_history_record(
             &transaction,
@@ -7422,8 +7429,9 @@ fn ensure_model_switch_barrier(
                 kind: "activity",
                 payload: &json!({
                     "type": "model_switch",
-                    "from": {"model": model, "upstream_id": upstream_id},
-                    "to": {"model": thread.model, "upstream_id": endpoint},
+                    "from": {"model": model},
+                    "to": {"model": thread.model},
+                    "endpoint_changed": started_at < changed_at,
                     "role": "system",
                     "content": format!("Model switched: {} to {}", model, thread.model),
                 }),
@@ -8116,12 +8124,17 @@ fn moves_replay_target(item: &Value) -> bool {
     let (Some(from_model), Some(to_model)) = (half("from", "model"), half("to", "model")) else {
         return false;
     };
-    replay_target_changed(
-        &from_model,
-        half("from", "upstream_id").as_deref(),
-        &to_model,
-        half("to", "upstream_id").as_deref(),
-    )
+    let endpoint_changed = match item.get("endpoint_changed").and_then(Value::as_bool) {
+        Some(changed) => changed,
+        // Builds before schema 68 recorded the two addresses instead. Two named
+        // addresses that differ mean a real move; a NULL on either side is the
+        // 0.7.7 record for a move that never happened, and bounds nothing.
+        None => matches!(
+            (half("from", "upstream_id"), half("to", "upstream_id")),
+            (Some(from), Some(to)) if from != to
+        ),
+    };
+    from_model != to_model || endpoint_changed
 }
 
 /// Everything before the newest barrier was produced by another
@@ -9511,7 +9524,6 @@ struct AuditSpec {
     thread_id: String,
     request_kind: String,
     model: String,
-    upstream_id: Option<String>,
     reasoning_effort: Option<String>,
     idx_head: i64,
     idx_tail: i64,
@@ -9585,7 +9597,6 @@ async fn responses_request_with_options(
         thread_id: thread_id.to_owned(),
         request_kind: request_kind.to_owned(),
         model: model.to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: reasoning_effort.map(str::to_owned),
         idx_head,
         idx_tail,
@@ -10170,7 +10181,6 @@ async fn begin_reasoning_audit(state: &AppState, spec: &AuditSpec) -> Result<i64
     let thread_id = spec.thread_id.clone();
     let request_kind = spec.request_kind.clone();
     let model = spec.model.clone();
-    let upstream_id = spec.upstream_id.clone();
     let reasoning_effort = spec.reasoning_effort.clone();
     let idx_head = spec.idx_head;
     let idx_tail = spec.idx_tail;
@@ -10180,14 +10190,13 @@ async fn begin_reasoning_audit(state: &AppState, spec: &AuditSpec) -> Result<i64
         true,
         move |connection| {
             connection.execute(
-                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,upstream_id,reasoning_effort,status,started_at,idx_head,idx_tail)
-                 VALUES(?,?,?,?,?,?, 'in_flight', ?, ?, ?)",
+                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,reasoning_effort,status,started_at,idx_head,idx_tail)
+                 VALUES(?,?,?,?,?, 'in_flight', ?, ?, ?)",
                 params![
                     input_record_id,
                     thread_id,
                     request_kind,
                     model,
-                    upstream_id,
                     reasoning_effort,
                     now(),
                     idx_head,
@@ -12538,27 +12547,8 @@ mod tests {
         .expect("the endpoint that was just stored")
     }
 
-    pub(super) async fn bind_thread_upstream(
-        state: &AppState,
-        user: &User,
-        thread_id: &str,
-        upstream_id: &str,
-    ) {
-        let thread_id = thread_id.to_owned();
-        let upstream_id = upstream_id.to_owned();
-        user_db(state, user, true, move |connection| {
-            connection.execute(
-                "UPDATE threads SET upstream_id=? WHERE id=?",
-                params![upstream_id, thread_id],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    }
-
     pub(super) async fn create_test_thread(state: &AppState, user: &User) -> ThreadView {
-        let upstream = insert_upstream(state, user, "fixture", "http://127.0.0.1:1").await;
+        insert_upstream(state, user, "fixture", "http://127.0.0.1:1").await;
         create_thread_for(
             state,
             user,
@@ -12569,7 +12559,6 @@ mod tests {
                 title: Some("Test".to_owned()),
                 external_ref: None,
                 model: Some("test-model".to_owned()),
-                upstream_id: Some(upstream.id),
                 reasoning_effort: None,
                 service_tier_fast: None,
                 initial_manual_ids: None,
@@ -13098,7 +13087,6 @@ mod tests {
             budget_usd_nanos: None,
             title: None,
             model: None,
-            upstream_id: None,
             reasoning_effort: None,
             service_tier_fast: None,
             context_budget_tokens: None,
@@ -13248,7 +13236,7 @@ mod tests {
     async fn thread_list_filters_by_status_origin_and_query() {
         let (_root, state) = test_state();
         let user = user_for_subject(&state, "thread-list-filter-user").unwrap();
-        let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+        insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
         let input = |title: &str, external_ref: Option<&str>| CreateThreadInput {
             search_source: None,
             preset: None,
@@ -13256,7 +13244,6 @@ mod tests {
             title: Some(title.to_owned()),
             external_ref: external_ref.map(str::to_owned),
             model: Some("test-model".to_owned()),
-            upstream_id: Some(upstream.id.clone()),
             reasoning_effort: None,
             service_tier_fast: None,
             initial_manual_ids: None,
@@ -13519,7 +13506,7 @@ mod tests {
     async fn key_created_threads_record_their_api_key_and_external_reference() {
         let (_root, state) = test_state();
         let user = user_for_subject(&state, "provenance-user").unwrap();
-        let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+        insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
         let created = create_api_key(
             State(state.clone()),
             test_identity(&user),
@@ -13546,7 +13533,6 @@ mod tests {
             .json(&json!({
                 "title": "Mahjong · seat 1",
                 "external_ref": "mahjong/room-1/seat-1",
-                "upstream_id": upstream.id,
             }))
             .send()
             .await
@@ -14384,7 +14370,6 @@ mod tests {
                  DROP TRIGGER IF EXISTS thread_rollup_audit_delete;
                  DROP TRIGGER IF EXISTS thread_rollup_thread_delete;
                  DROP TABLE IF EXISTS thread_rollup;
-                 ALTER TABLE reasoning_audits DROP COLUMN upstream_id;
                  ALTER TABLE reasoning_audits DROP COLUMN cost_usd_nanos;
                  ALTER TABLE reasoning_audits DROP COLUMN cost_attempts;
                  PRAGMA user_version = 39;",
@@ -14400,12 +14385,16 @@ mod tests {
             .unwrap()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
-        for column in ["upstream_id", "cost_usd_nanos", "cost_attempts"] {
+        for column in ["cost_usd_nanos", "cost_attempts"] {
             assert!(
                 columns.iter().any(|present| present == column),
                 "the schema version must admit every pending column migration: {column}"
             );
         }
+        assert!(
+            !columns.iter().any(|present| present == "upstream_id"),
+            "schema 68 retires the endpoint id; an upgraded database must not keep it"
+        );
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
@@ -15462,7 +15451,6 @@ mod tests {
             ).as_bytes()).await.unwrap();
         });
         let upstream = Upstream {
-            id: "fixture-upstream".to_owned(),
             name: "fixture".to_owned(),
             base_url: format!("http://{address}"),
             api_key: "sk-direct".to_owned(),
@@ -15585,7 +15573,6 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let upstream = Upstream {
-            id: "fixture-upstream".to_owned(),
             name: "fixture".to_owned(),
             base_url: format!("http://{address}"),
             api_key: "secret".to_owned(),
@@ -15694,7 +15681,6 @@ mod tests {
             }
         });
         let upstream = Upstream {
-            id: "fixture-upstream".to_owned(),
             name: "fixture".to_owned(),
             base_url: format!("http://{address}"),
             api_key: "secret".to_owned(),

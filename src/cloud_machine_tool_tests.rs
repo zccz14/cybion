@@ -14,13 +14,12 @@ async fn insert_worker(state: &AppState, user: &User, id: &str) {
     .unwrap();
 }
 
-async fn set_default_upstream(state: &AppState, user: &User, upstream_id: &str) {
-    let upstream_id = upstream_id.to_owned();
-    user_db(state, user, true, move |connection| {
+async fn set_defaults(state: &AppState, user: &User) {
+    user_db(state, user, true, |connection| {
         connection.execute(
-            "INSERT INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model) VALUES(1,'test-model',?,'medium',0,200000,0,'')
-             ON CONFLICT(id) DO UPDATE SET model=excluded.model,upstream_id=excluded.upstream_id",
-            params![upstream_id],
+            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model) VALUES(1,'test-model','medium',0,200000,0,'')
+             ON CONFLICT(id) DO UPDATE SET model=excluded.model",
+            [],
         )?;
         Ok(())
     })
@@ -51,8 +50,8 @@ async fn thread_title(state: &AppState, user: &User, thread_id: &str) -> String 
 async fn set_tool_creates_machines_for_list_and_get() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "machine-tool-user").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    set_default_upstream(&state, &user, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    set_defaults(&state, &user).await;
     let worker_id = "00000000-0000-4000-8000-000000000401";
     insert_worker(&state, &user, worker_id).await;
 
@@ -104,8 +103,8 @@ async fn set_tool_creates_machines_for_list_and_get() {
 async fn set_tool_requires_create_fields_and_treats_enabled_as_update_only() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "machine-tool-args").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    set_default_upstream(&state, &user, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    set_defaults(&state, &user).await;
     let worker_id = "00000000-0000-4000-8000-000000000402";
     insert_worker(&state, &user, worker_id).await;
 
@@ -163,8 +162,8 @@ async fn set_tool_requires_create_fields_and_treats_enabled_as_update_only() {
 async fn set_tool_updates_partially_pauses_and_clears_intent() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "machine-tool-update").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    set_default_upstream(&state, &user, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    set_defaults(&state, &user).await;
     let worker_id = "00000000-0000-4000-8000-000000000403";
     insert_worker(&state, &user, worker_id).await;
     let created = machines::set_tool_output(
@@ -263,8 +262,8 @@ async fn machine_calls(state: &AppState, user: &User, machine_id: &str) -> i64 {
 async fn delete_tool_removes_the_machine_and_keeps_its_repair_thread() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "machine-tool-delete").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    set_default_upstream(&state, &user, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    set_defaults(&state, &user).await;
     let worker_id = "00000000-0000-4000-8000-000000000404";
     insert_worker(&state, &user, worker_id).await;
     let created = machines::set_tool_output(
@@ -332,8 +331,8 @@ async fn delete_tool_removes_the_machine_and_keeps_its_repair_thread() {
 async fn pausing_a_machine_stops_its_repair_thread_and_pending_run() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "machine-tool-pause").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    set_default_upstream(&state, &user, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    set_defaults(&state, &user).await;
     let worker_id = "00000000-0000-4000-8000-000000000405";
     insert_worker(&state, &user, worker_id).await;
     let created = machines::set_tool_output(
@@ -403,8 +402,8 @@ async fn pausing_a_machine_stops_its_repair_thread_and_pending_run() {
 async fn a_finished_thread_turn_checks_the_machine_immediately() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "machine-tool-immediate").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
-    set_default_upstream(&state, &user, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    set_defaults(&state, &user).await;
     let worker_id = "00000000-0000-4000-8000-000000000406";
     insert_worker(&state, &user, worker_id).await;
     let created = machines::set_tool_output(

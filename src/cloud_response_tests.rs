@@ -1,6 +1,6 @@
 use super::tests::{
-    bind_thread_upstream, create_test_thread, insert_record, insert_upstream, read_http_request,
-    read_json_request, test_state,
+    create_test_thread, insert_record, insert_upstream, read_http_request, read_json_request,
+    test_state,
 };
 use super::*;
 use crate::responses::{ResponseCompleted, ResponseEvent};
@@ -74,8 +74,8 @@ async fn set_default_image_generation_model(state: &AppState, user: &User, model
     let model = model.to_owned();
     user_db(state, user, false, move |connection| {
         connection.execute(
-            "INSERT INTO thread_defaults(id,model,upstream_id,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model)
-             VALUES(1,'fixture-model',NULL,'medium',0,200000,0,?)
+            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model)
+             VALUES(1,'fixture-model','medium',0,200000,0,?)
              ON CONFLICT(id) DO UPDATE SET image_generation_model=excluded.image_generation_model",
             params![model],
         )?;
@@ -108,7 +108,6 @@ async fn thread_persists_deltas_and_dispatches_worker_before_response_completed(
         thread_id: thread.id.clone(),
         request_kind: "inference".to_owned(),
         model: "fixture".to_owned(),
-        upstream_id: None,
         reasoning_effort: Some("high".to_owned()),
         idx_head: input,
         idx_tail: input,
@@ -318,7 +317,6 @@ async fn false_end_turn_continues_and_preserves_commentary_phase_in_replay() {
         requests
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -1426,7 +1424,6 @@ async fn delayed_worker_calls_wait_in_the_controller_before_dispatch() {
         thread_id: thread.id.clone(),
         request_kind: "inference".to_owned(),
         model: "fixture".to_owned(),
-        upstream_id: None,
         reasoning_effort: Some("high".to_owned()),
         idx_head: input,
         idx_tail: input,
@@ -1723,7 +1720,6 @@ async fn inference_keeps_worker_tools_when_the_last_online_worker_disconnects() 
         requests
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -1788,7 +1784,6 @@ async fn inference_injects_web_search_and_the_configured_image_tool() {
         requests
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -1885,7 +1880,6 @@ async fn inference_offers_the_image_tool_only_with_a_configured_image_model() {
         requests
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -2116,7 +2110,7 @@ async fn superseded_worker_callback_is_stored_once_outside_the_protocol_context(
 async fn thread_titles_replay_the_thread_context_and_leave_reasoning_headroom() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "title-generation-user").unwrap();
-    let upstream = insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:9/v1").await;
     let thread = create_thread_for(
         &state,
         &user,
@@ -2127,7 +2121,6 @@ async fn thread_titles_replay_the_thread_context_and_leave_reasoning_headroom() 
             title: None,
             external_ref: None,
             model: Some("test-model".to_owned()),
-            upstream_id: Some(upstream.id),
             reasoning_effort: None,
             service_tier_fast: None,
             initial_manual_ids: None,
@@ -2178,8 +2171,7 @@ async fn thread_titles_replay_the_thread_context_and_leave_reasoning_headroom() 
             .unwrap();
         request
     });
-    let upstream = insert_upstream(&state, &user, "fixture", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", &format!("http://{address}")).await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     let named = maybe_name_thread(&state, &user, &thread).await;
     assert_eq!(named.title, "Flaky Thread Titles");
@@ -2268,8 +2260,7 @@ async fn manual_title_generation_replays_the_thread_context_and_overwrites_the_t
             .unwrap();
         request
     });
-    let upstream = insert_upstream(&state, &user, "fixture", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "fixture", &format!("http://{address}")).await;
     let titled = generate_thread_title_for(&state, &user, thread.id.clone())
         .await
         .unwrap();
@@ -2457,8 +2448,7 @@ async fn image_generation_calls_the_upstream_image_endpoint_and_attaches_the_ima
             .unwrap();
         (headers, request)
     });
-    let upstream = insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
     set_thread_image_generation_model(&state, &user, &thread.id, "gpt-image-2").await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     let tool = ResponseItem::from_value(json!({
@@ -2614,8 +2604,7 @@ async fn image_generation_failures_are_answered_to_the_model() {
         }
         requests
     });
-    let upstream = insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
     set_default_image_generation_model(&state, &user, "gpt-image-2").await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     for (call_id, expected) in [
@@ -2734,8 +2723,7 @@ async fn image_generation_forwards_reference_images_from_the_input() {
             .unwrap();
         request
     });
-    let upstream = insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
     set_thread_image_generation_model(&state, &user, &thread.id, "gpt-image-2").await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     let tool = ResponseItem::from_value(json!({
@@ -2879,8 +2867,7 @@ async fn superseded_image_generation_outcomes_are_activity() {
             .await
             .unwrap();
     });
-    let upstream = insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
     set_thread_image_generation_model(&state, &user, &thread.id, "gpt-image-2").await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     let thread_id = thread.id.clone();
@@ -2957,8 +2944,7 @@ async fn web_search_calls_the_upstream_web_search_endpoint_and_returns_sources()
             .unwrap();
         (headers, request)
     });
-    let upstream = insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     let tool = ResponseItem::from_value(json!({
         "type":"function_call",
@@ -3050,8 +3036,7 @@ async fn web_search_failures_are_answered_to_the_model() {
         }
         requests
     });
-    let upstream = insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     for (call_id, expected) in [
         ("call-rejected", "web search was rejected (HTTP 400)"),
@@ -3166,8 +3151,7 @@ async fn superseded_web_search_outcomes_are_activity() {
             .await
             .unwrap();
     });
-    let upstream = insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
-    bind_thread_upstream(&state, &user, &thread.id, &upstream.id).await;
+    insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     let thread_id = thread.id.clone();
     user_db(&state, &user, false, move |connection| {
@@ -3218,7 +3202,7 @@ fn replayed_context_drops_envelopes_recorded_before_a_model_switch() {
             {"type":"input_text","text":"ok"},
             {"type":"encrypted_content","encrypted_content":"cipher"}
         ]}),
-        json!({"type":"model_switch","from":{"model":"a","upstream_id":null},"to":{"model":"b","upstream_id":null}}),
+        json!({"type":"model_switch","from":{"model":"a"},"to":{"model":"b"},"endpoint_changed":false}),
         json!({"type":"reasoning","id":"rs-2","summary":[],"encrypted_content":"cipher"}),
         json!({"type":"message","id":"msg-2","role":"assistant","content":[{"type":"output_text","text":"after"}]}),
     ];
@@ -3299,7 +3283,6 @@ async fn switching_a_thread_model_records_one_barrier_and_retires_earlier_envelo
     let first_input = user_db(&state, &user, true, {
         let thread_id = thread.id.clone();
         let model = first_model.clone();
-        let upstream_id = thread.upstream_id.clone();
         move |connection| {
             let input = insert_record(
                 connection,
@@ -3320,9 +3303,9 @@ async fn switching_a_thread_model_records_one_barrier_and_retires_earlier_envelo
                 json!({"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"first answer"}]}),
             );
             connection.execute(
-                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,upstream_id,status,started_at)
-                 VALUES(?,?,'inference',?,?, 'completed', ?)",
-                params![input, &thread_id, &model, upstream_id, now()],
+                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,status,started_at)
+                 VALUES(?,?,'inference',?, 'completed', ?)",
+                params![input, &thread_id, &model, now()],
             )?;
             Ok(input)
         }
@@ -3445,12 +3428,11 @@ async fn switching_a_thread_model_records_one_barrier_and_retires_earlier_envelo
     // repeated on later attempts.
     user_db(&state, &user, true, {
         let thread_id = thread.id.clone();
-        let upstream_id = thread.upstream_id.clone();
         move |connection| {
             connection.execute(
-                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,upstream_id,status,started_at)
-                 VALUES(?,?,'inference','next-model',?, 'completed', ?)",
-                params![next_input, &thread_id, upstream_id, now()],
+                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,status,started_at)
+                 VALUES(?,?,'inference','next-model', 'completed', ?)",
+                params![next_input, &thread_id, now()],
             )?;
             Ok(())
         }
@@ -3483,10 +3465,11 @@ async fn switching_a_thread_model_records_one_barrier_and_retires_earlier_envelo
     assert_eq!(barriers, 1, "one switch records one barrier");
 }
 
-/// An audit written before `upstream_id` existed leaves that half of the pair
-/// unknown, not different: the Thread keeps replaying its envelopes.
+/// Recovery replays a turn that never moved: the model is the Thread's own and
+/// the account has not been repointed since the audit was written, so no
+/// barrier is recorded and the Thread keeps replaying its envelopes.
 #[tokio::test]
-async fn an_audit_without_upstream_id_records_no_barrier() {
+async fn a_recovered_turn_on_an_unchanged_target_records_no_barrier() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "legacy-audit-barrier").unwrap();
     let thread = create_test_thread(&state, &user).await;
@@ -3545,7 +3528,7 @@ fn replayed_context_keeps_reasoning_text_a_thinking_model_must_receive() {
         ],"encrypted_content":"cipher"}),
         json!({"type":"function_call","id":"fc-1","name":"bash","call_id":"call-a","arguments":"{}"}),
         json!({"type":"function_call_output","call_id":"call-a","output":"ok"}),
-        json!({"type":"model_switch","from":{"model":"deepseek-a","upstream_id":"u1"},"to":{"model":"deepseek-b","upstream_id":"u2"}}),
+        json!({"type":"model_switch","from":{"model":"deepseek-a"},"to":{"model":"deepseek-b"},"endpoint_changed":true}),
         json!({"role":"user","content":"next"}),
     ];
     let replay = replayable_context_items(items);
@@ -3565,6 +3548,8 @@ fn replayed_context_keeps_reasoning_text_a_thinking_model_must_receive() {
 fn a_barrier_that_did_not_move_the_replay_target_keeps_envelopes() {
     let items = vec![
         json!({"type":"reasoning","id":"rs-1","summary":[],"encrypted_content":"cipher"}),
+        // A record written before schema 68 named the two addresses instead of
+        // carrying `endpoint_changed`; one NULL half described no move at all.
         json!({"type":"model_switch",
             "from":{"model":"deepseek-flash","upstream_id":null},
             "to":{"model":"deepseek-flash","upstream_id":"u1"},
@@ -3615,7 +3600,6 @@ async fn inference_replays_the_open_notes_as_the_frozen_request_tail() {
         request
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -3739,7 +3723,6 @@ async fn inference_replays_portably_when_a_strict_validator_refuses_a_replay_fie
         (refused, replayed)
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -3835,7 +3818,6 @@ async fn a_turn_that_still_owes_a_note_is_sent_back_with_the_runtime_nudge() {
         requests
     });
     let upstream = Upstream {
-        id: "fixture-upstream".to_owned(),
         name: "fixture".to_owned(),
         base_url: format!("http://{address}"),
         api_key: "fixture".to_owned(),
@@ -3942,18 +3924,19 @@ async fn a_repeated_call_in_the_final_snapshot_is_one_history_record() {
     );
 }
 
-/// The endpoint belongs to the account, so a turn that keeps both the model and
-/// the endpoint writes no barrier. Reading the Thread's own `upstream_id` (NULL
-/// on every Thread since schema 67) made each turn look like a move to another
-/// endpoint, and every request recorded a `model_switch` that said nothing.
+/// The endpoint belongs to the account, so a turn that keeps the model and
+/// leaves the account where it was writes no barrier. Reading the Thread's own
+/// `upstream_id` (NULL on every Thread since schema 67) made each turn look like
+/// a move to another endpoint, and every request recorded a `model_switch` that
+/// said nothing.
 #[test]
 fn a_turn_on_the_account_endpoint_is_not_a_model_switch() {
-    fn insert_audit(connection: &Connection, model: &str, upstream_id: Option<&str>) {
+    fn insert_audit(connection: &Connection, model: &str, started_at: i64) {
         connection
             .execute(
-                "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,upstream_id)
-                 VALUES('switch-thread','inference',?,'completed',1,?)",
-                params![model, upstream_id],
+                "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at)
+                 VALUES('switch-thread','inference',?,'completed',?)",
+                params![model, started_at],
             )
             .unwrap();
     }
@@ -3968,12 +3951,19 @@ fn a_turn_on_the_account_endpoint_is_not_a_model_switch() {
             )
             .unwrap()
     }
+    fn forget_barriers(connection: &Connection) {
+        connection
+            .execute(
+                "DELETE FROM history_records WHERE thread_id='switch-thread'",
+                [],
+            )
+            .unwrap();
+    }
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("switch.sqlite3");
     let mut connection = open_user(&path, true).unwrap();
     upstreams::store(&connection, "http://127.0.0.1:1/v1", "sk-fixture").unwrap();
-    let endpoint = upstreams::account(&connection).unwrap().unwrap();
     connection
         .execute(
             "INSERT INTO threads(id,title,model,status,created_at,updated_at)
@@ -3982,45 +3972,24 @@ fn a_turn_on_the_account_endpoint_is_not_a_model_switch() {
         )
         .unwrap();
 
-    insert_audit(&connection, "fixture-model", Some(&endpoint.id));
+    insert_audit(&connection, "fixture-model", now());
     ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
-    assert_eq!(barriers(&connection), 0, "same endpoint, same model");
+    assert_eq!(barriers(&connection), 0, "same model, unchanged endpoint");
 
-    // An audit written before schema 40 stored no upstream. That half is
-    // unknown, not different, so it keeps a Thread replayable.
-    connection
-        .execute(
-            "DELETE FROM history_records WHERE thread_id='switch-thread'",
-            [],
-        )
-        .unwrap();
-    insert_audit(&connection, "fixture-model", None);
+    // The account was repointed at another host after the audit was written, so
+    // this turn replays to a host whose envelopes it cannot decode.
+    forget_barriers(&connection);
+    insert_audit(&connection, "fixture-model", 1);
+    upstreams::store(&connection, "http://127.0.0.1:2/v1", "sk-fixture").unwrap();
     ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
     assert_eq!(
         barriers(&connection),
-        0,
-        "no recorded endpoint is not a switch"
+        1,
+        "the account moved to another host"
     );
 
-    // A real move still records one barrier.
-    connection
-        .execute(
-            "DELETE FROM history_records WHERE thread_id='switch-thread'",
-            [],
-        )
-        .unwrap();
-    insert_audit(&connection, "other-model", Some(&endpoint.id));
+    forget_barriers(&connection);
+    insert_audit(&connection, "other-model", now());
     ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
     assert_eq!(barriers(&connection), 1, "another model is a switch");
-
-    // And so does the account moving to another endpoint.
-    connection
-        .execute(
-            "DELETE FROM history_records WHERE thread_id='switch-thread'",
-            [],
-        )
-        .unwrap();
-    insert_audit(&connection, "fixture-model", Some("another.host"));
-    ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
-    assert_eq!(barriers(&connection), 1, "another endpoint is a switch");
 }

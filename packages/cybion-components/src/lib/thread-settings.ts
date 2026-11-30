@@ -22,7 +22,6 @@ export const FALLBACK_LOADED_MANUALS = 12
  */
 export type ThreadSettings = {
   model: string
-  upstream_id: string | null
   reasoning_effort: ReasoningEffort
   service_tier_fast: boolean
   context_budget_tokens: number | null
@@ -50,14 +49,13 @@ const OVERRIDDEN = [
 
 /** Every field of the schema, so a setting added later joins every reader below. */
 export const THREAD_SETTINGS_FIELDS = [
-  "model", "upstream_id", "reasoning_effort", "service_tier_fast", ...OVERRIDDEN,
+  "model", "reasoning_effort", "service_tier_fast", ...OVERRIDDEN,
 ] as const satisfies readonly (keyof ThreadSettings)[]
 
 /** A Thread row as the value this form edits. */
 export function threadSettingsFromThread(thread: Thread): ThreadSettings {
   return {
     model: thread.model,
-    upstream_id: thread.upstream_id,
     reasoning_effort: thread.reasoning_effort,
     service_tier_fast: thread.service_tier_fast,
     context_budget_tokens: thread.context_budget_tokens,
@@ -75,7 +73,6 @@ export function threadSettingsFromThread(thread: Thread): ThreadSettings {
 export function threadSettingsFromDefaults(defaults: ThreadDefaults): ThreadSettings {
   return {
     model: defaults.model,
-    upstream_id: defaults.upstream_id,
     reasoning_effort: defaults.reasoning_effort,
     service_tier_fast: defaults.service_tier_fast,
     context_budget_tokens: defaults.context_budget_tokens,
@@ -103,7 +100,6 @@ function sameList(left: string[] | null, right: string[] | null) {
 export function threadSettingsForNewThread(defaults: ThreadSettings): ThreadSettings {
   return {
     model: defaults.model,
-    upstream_id: defaults.upstream_id,
     reasoning_effort: defaults.reasoning_effort,
     service_tier_fast: defaults.service_tier_fast,
     context_budget_tokens: null,
@@ -148,10 +144,7 @@ export function threadSettingsOverrides(next: ThreadSettings, base: ThreadSettin
  */
 export function threadSettingsPatch(next: ThreadSettings, base: ThreadSettings): ThreadPatch | null {
   const patch: ThreadPatch = threadSettingsOverrides(next, base)
-  if (next.model !== base.model || next.upstream_id !== base.upstream_id) {
-    patch.model = next.model
-    patch.upstream_id = next.upstream_id
-  }
+  if (next.model !== base.model) patch.model = next.model
   if (next.reasoning_effort !== base.reasoning_effort) patch.reasoning_effort = next.reasoning_effort
   if (next.service_tier_fast !== base.service_tier_fast) patch.service_tier_fast = next.service_tier_fast
   return Object.keys(patch).length === 0 ? null : patch
@@ -165,7 +158,6 @@ export function threadSettingsPatch(next: ThreadSettings, base: ThreadSettings):
 export function threadSettingsDefaults(next: ThreadSettings, saved: ThreadSettings): ThreadDefaults {
   return {
     model: next.model,
-    upstream_id: next.upstream_id,
     reasoning_effort: next.reasoning_effort,
     service_tier_fast: next.service_tier_fast,
     context_budget_tokens: next.context_budget_tokens ?? saved.context_budget_tokens ?? FALLBACK_CONTEXT_BUDGET,

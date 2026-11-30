@@ -25,8 +25,7 @@ beforeAll(() => {
 const thread: Thread = {
   search_source: null,
   id: "thread-a", title: "Fixture", status: "idle", display_status: "ready", running_summary: null,
-  created_by: "web", external_ref: null, model: "deepseek-flash", upstream_id: "up-deepseek",
-  reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: null, minimal_mode: null,
+  created_by: "web", external_ref: null, model: "deepseek-flash",   reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: null, minimal_mode: null,
   image_generation_model: null, audio_transcription_model: null, max_loaded_manuals: null,
   budget_usd_nanos: null, initial_manual_ids: null, archived_at: null, context_tokens: null,
   usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, cached_tokens: 0, cache_hit_rate: null, cost_usd_nanos: 0, cost_settled_requests: 0 },
@@ -35,12 +34,12 @@ const thread: Thread = {
 
 const defaults: ThreadDefaults = {
   search_source: null,
-  model: "deepseek-flash", upstream_id: "up-deepseek", reasoning_effort: "medium", service_tier_fast: false,
+  model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null,
   max_loaded_manuals: 12, budget_usd_nanos: 0, initial_manual_ids: [],
 }
 
-const catalogs: UpstreamModels = { upstreams: [{ id: "up-deepseek", name: "DeepSeek", models: ["deepseek-flash"], error: null }] }
+const catalogs: UpstreamModels = { upstreams: [{ name: "DeepSeek", models: ["deepseek-flash"], error: null }] }
 
 /** One fixture per test: records what the button asked for and what it wrote. */
 function harness(respond: (path: string) => unknown, open = false) {

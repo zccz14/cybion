@@ -34,10 +34,10 @@ export async function stubWorkspace(page: Page, options: {
   let notes = (options.notes ?? []).map((note) => ({ ...note }))
   const profile = { user_id: "onboarding-user", username: "onboarding", intro: "", lang: language, theme, avatar_url: null }
   const release = JSON.parse(readFileSync(new URL("../../worker-release.json", import.meta.url), "utf8"))
-  const upstream = { id: "norm-upstream", name: "Norm", base_url: "https://norm.ntnl.io/v1", api_key_configured: true }
+  const upstream = { name: "Norm", base_url: "https://norm.ntnl.io/v1", api_key_configured: true }
   // Every field `GET /api/thread-defaults` answers: the settings form reads the
   // whole value, so a missing one would render as an empty default.
-  const defaults = { model: "deepseek-flash", upstream_id: options.normConfigured === false ? null : upstream.id, reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null as string | null, max_loaded_manuals: 12, initial_manual_ids: [] as string[], budget_usd_nanos: 0 }
+  const defaults = { model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null as string | null, max_loaded_manuals: 12, initial_manual_ids: [] as string[], budget_usd_nanos: 0 }
   const thread = { ...defaults, id: "created-thread", title: "Fixture conversation", status: "idle", display_status: "ready", usage: emptyThreadUsage, context_tokens: 0, archived_at: null, created_at: now, updated_at: now, created_by: "web", external_ref: null }
   const notifications = { enabled: true, configured: true, bot_id: "fixture-bot", recipient_username: "onboarding", last_attempt_at: null, last_success_at: null, last_error: null, conversation_id: null, message_id: null }
   // Mirror the controller: every group keeps fractional-style keys in array order.
@@ -76,8 +76,8 @@ export async function stubWorkspace(page: Page, options: {
       // The Norm card and the composer notice read this: an account either has
       // an endpoint or it has not pasted a key yet.
       if (path === "/api/integrations/norm") return json({ configured: options.normConfigured !== false, base_url: "https://norm.ntnl.io/v1" })
-      if (path === "/api/integrations/upstreams/models") return json({ upstreams: defaults.upstream_id ? [{ ...upstream, models: [defaults.model], error: null }] : [] })
-      if (path === "/api/integrations/upstreams/search-sources") return json({ upstreams: defaults.upstream_id ? [{ ...upstream, sources: ["deepseek"], error: null }] : [] })
+      if (path === "/api/integrations/upstreams/models") return json({ upstreams: options.normConfigured === false ? [] : [{ ...upstream, models: [defaults.model], error: null }] })
+      if (path === "/api/integrations/upstreams/search-sources") return json({ upstreams: options.normConfigured === false ? [] : [{ ...upstream, sources: ["deepseek"], error: null }] })
       if (path === "/api/integrations/linkit") return json(notifications)
       if (path === "/api/workers") return json([])
       if (path === "/api/exe") return json({ address: "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9", created_at: 1, devices: [] })

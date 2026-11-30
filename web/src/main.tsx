@@ -160,7 +160,6 @@ type Language = "en" | "zh"
 const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
 type ThreadDefaults = {
   model: string
-  upstream_id: string | null
   reasoning_effort: typeof REASONING_EFFORTS[number]
   service_tier_fast: boolean
   context_budget_tokens: number

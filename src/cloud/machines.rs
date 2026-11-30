@@ -147,7 +147,6 @@ pub(super) async fn create_for(
             title: Some(machine_thread_title(&name)),
             external_ref: None,
             model: None,
-            upstream_id: None,
             reasoning_effort: None,
             service_tier_fast: None,
             initial_manual_ids: None,

@@ -7,20 +7,20 @@ import { Button } from "../src/components/ui/button"
 import "../src/styles.css"
 
 const catalogs: ModelCatalog[] = [
-  { id: "up-deepseek", name: "DeepSeek", models: ["deepseek-flash", "gpt-6-astra"], error: null },
-  { id: "up-lb", name: "OpenAI-LB", models: ["meta-llama/Llama-3.1-8B-Instruct"], error: "Could not load models" },
+  { name: "DeepSeek", models: ["deepseek-flash", "gpt-6-astra"], error: null },
+  { name: "OpenAI-LB", models: ["meta-llama/Llama-3.1-8B-Instruct"], error: "Could not load models" },
 ]
 
 // Image and speech-to-text catalogs come from the same endpoint, narrowed by
 // `?kind=`; the control asks for all three itself.
 const audioCatalogs: ModelCatalog[] = [
-  { id: "up-deepseek", name: "DeepSeek", models: ["whisper-1"], error: null },
-  { id: "up-lb", name: "OpenAI-LB", models: ["gpt-4o-transcribe"], error: null },
+  { name: "DeepSeek", models: ["whisper-1"], error: null },
+  { name: "OpenAI-LB", models: ["gpt-4o-transcribe"], error: null },
 ]
 
 const imageCatalogs: ModelCatalog[] = [
-  { id: "up-deepseek", name: "DeepSeek", models: ["gpt-image-2"], error: null },
-  { id: "up-lb", name: "OpenAI-LB", models: ["gpt-image-2-mini"], error: null },
+  { name: "DeepSeek", models: ["gpt-image-2"], error: null },
+  { name: "OpenAI-LB", models: ["gpt-image-2-mini"], error: null },
 ]
 
 // The Manuals the picker may name, exactly as `GET /api/manual-summaries`
@@ -33,7 +33,7 @@ const manualChoices = [
 
 // The account defaults: what every Thread follows where its own value is null.
 const defaults = {
-  model: "deepseek-flash", upstream_id: "up-deepseek", reasoning_effort: "medium", service_tier_fast: false,
+  model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "gpt-image-2",
   audio_transcription_model: "whisper-1", max_loaded_manuals: 12, budget_usd_nanos: 10_000_000_000,
   initial_manual_ids: [manualChoices[0].manual_id],
@@ -56,7 +56,7 @@ function Fixture() {
   const [language, setLanguage] = useState<"zh" | "en">("zh")
   // One value for the whole panel, exactly as the three real surfaces hold it.
   const [value, setValue] = useState<ThreadSettings>({
-    model: "deepseek-flash", upstream_id: "up-deepseek", reasoning_effort: "medium", service_tier_fast: false,
+    model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false,
     context_budget_tokens: null, minimal_mode: null, image_generation_model: null,
     audio_transcription_model: null, max_loaded_manuals: null, initial_manual_ids: null, budget_usd_nanos: null,
   })

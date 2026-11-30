@@ -75,9 +75,9 @@ export type NewThreadSettings = {
   value: ThreadSettings | null
   onChange: (next: ThreadSettings) => void
   /** 第一条消息创建 Thread 时带上的设置。 */
-  payload: Omit<ThreadSettings, "model" | "upstream_id" | "reasoning_effort" | "service_tier_fast"> | null
+  payload: Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> | null
   /** 模型与推理强度也要随消息发出。 */
-  model: Pick<ThreadSettings, "model" | "upstream_id" | "reasoning_effort" | "service_tier_fast"> | null
+  model: Pick<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> | null
   loading: boolean
   error: Error | null
   retry: () => void
@@ -103,7 +103,6 @@ export function useNewThreadSettings({ queryKey = ["thread-defaults"] }: { query
     },
     model: value && {
       model: value.model,
-      upstream_id: value.upstream_id,
       reasoning_effort: value.reasoning_effort,
       service_tier_fast: value.service_tier_fast,
     },

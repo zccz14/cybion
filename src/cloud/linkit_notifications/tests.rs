@@ -233,8 +233,7 @@ async fn thread(f: &Fixture) -> ThreadView {
     create_thread_for(
         &f.state,
         &f.user,
-        serde_json::from_value(json!({"title":"Notification fixture","upstream_id":f.upstream.id}))
-            .unwrap(),
+        serde_json::from_value(json!({"title":"Notification fixture"})).unwrap(),
         ThreadOrigin::Web,
     )
     .await

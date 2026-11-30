@@ -9,8 +9,8 @@ use axum::Router;
 use axum::routing::get;
 use serde_json::json;
 
-async fn key_secret(state: &AppState, user: &User) -> (String, String) {
-    let upstream = insert_upstream(state, user, "fixture", "http://127.0.0.1:1").await;
+async fn key_secret(state: &AppState, user: &User) -> String {
+    insert_upstream(state, user, "fixture", "http://127.0.0.1:1").await;
     let created = create_api_key(
         State(state.clone()),
         axum::Extension(Caller {
@@ -26,7 +26,7 @@ async fn key_secret(state: &AppState, user: &User) -> (String, String) {
     .await
     .unwrap()
     .0;
-    (created.secret, upstream.id)
+    created.secret
 }
 
 async fn serve(router: Router) -> String {
@@ -58,7 +58,7 @@ fn key_router(state: AppState) -> Router {
 async fn an_api_key_reaches_the_console_routes_a_session_reaches() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "console-key-user").unwrap();
-    let (secret, upstream_id) = key_secret(&state, &user).await;
+    let secret = key_secret(&state, &user).await;
     let base = serve(console_router(state.clone())).await;
     let client = reqwest::Client::new();
 
@@ -76,7 +76,7 @@ async fn an_api_key_reaches_the_console_routes_a_session_reaches() {
     let thread: Value = client
         .post(format!("{base}/api/threads"))
         .bearer_auth(&secret)
-        .json(&json!({ "title": "Driven by a key", "upstream_id": upstream_id }))
+        .json(&json!({ "title": "Driven by a key" }))
         .send()
         .await
         .unwrap()
@@ -139,7 +139,7 @@ async fn an_api_key_reaches_the_console_routes_a_session_reaches() {
 async fn an_api_key_cannot_manage_api_keys() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "console-key-manager").unwrap();
-    let (secret, _upstream_id) = key_secret(&state, &user).await;
+    let secret = key_secret(&state, &user).await;
     let base = serve(key_router(state.clone())).await;
     let client = reqwest::Client::new();
 

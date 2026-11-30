@@ -73,7 +73,7 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
     // The account's endpoint is now a row only the settings page writes; seed it
     // the way the Norm switch would so the rest of the round trip stays the same.
     let owner = user_for_subject(&state, "http-settings-owner").unwrap();
-    let seeded = crate::cloud::tests::insert_upstream_with_key(
+    crate::cloud::tests::insert_upstream_with_key(
         &state,
         &owner,
         "http fixture",
@@ -81,15 +81,9 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         "sk-http-fixture",
     )
     .await;
-    let upstream_id = seeded.id.clone();
     let other_owner = user_for_subject(&state, "http-settings-other").unwrap();
-    let other_upstream = crate::cloud::tests::insert_upstream(
-        &state,
-        &other_owner,
-        "other",
-        "http://127.0.0.1:9/v1",
-    )
-    .await;
+    crate::cloud::tests::insert_upstream(&state, &other_owner, "other", "http://127.0.0.1:9/v1")
+        .await;
     let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
     let client = reqwest::Client::new();
     // The endpoint editor and the managed NormAI credential are gone: nothing
@@ -118,7 +112,7 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         );
     }
     let settings_url = format!("{base}/api/thread-defaults");
-    let defaults = json!({"model":"gpt-6-astra","upstream_id":upstream_id,"reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000,"minimal_mode":false,"image_generation_model":"gpt-image-2","audio_transcription_model":null,"search_source":null,"max_loaded_manuals":12,"initial_manual_ids":[],"budget_usd_nanos":0});
+    let defaults = json!({"model":"gpt-6-astra","reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000,"minimal_mode":false,"image_generation_model":"gpt-image-2","audio_transcription_model":null,"search_source":null,"max_loaded_manuals":12,"initial_manual_ids":[],"budget_usd_nanos":0});
     for method in [reqwest::Method::GET, reqwest::Method::PUT] {
         assert_eq!(
             client
@@ -326,7 +320,7 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         unchanged_features,
         json!({"thread_id_header":true,"session_id_header":false})
     );
-    let other_defaults = json!({"model":"gpt-6-astra","upstream_id":other_upstream.id,"reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000});
+    let other_defaults = json!({"model":"gpt-6-astra","reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000});
     assert_eq!(
         client
             .put(&settings_url)
@@ -421,9 +415,9 @@ async fn authenticated_http_models_route_serves_the_endpoint_catalog() {
     let upstreams = models["upstreams"].as_array().unwrap();
     assert_eq!(upstreams.len(), 1);
     // The catalog names the endpoint by its host: there is one per account and
-    // no row id to hand out.
-    assert_eq!(upstreams[0]["id"], "127.0.0.1");
+    // no id of any kind to hand out.
     assert_eq!(upstreams[0]["name"], "127.0.0.1");
+    assert!(upstreams[0].get("id").is_none());
     assert_eq!(
         upstreams[0]["models"],
         json!(["gpt-5.6-terra", "meta-llama/Llama-3.1-8B-Instruct"])
@@ -475,7 +469,7 @@ async fn available_models_come_from_each_configured_endpoint_catalog() {
     .unwrap()
     .0;
     assert_eq!(models.upstreams.len(), 1);
-    assert_eq!(models.upstreams[0].id, created.id);
+    assert_eq!(models.upstreams[0].name, created.name);
     assert_eq!(
         models.upstreams[0].models,
         ["gpt-5.6-terra", "meta-llama/Llama-3.1-8B-Instruct"]
@@ -491,7 +485,6 @@ async fn available_models_come_from_each_configured_endpoint_catalog() {
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "meta-llama/Llama-3.1-8B-Instruct".to_owned(),
-        upstream_id: Some(created.id),
         reasoning_effort: "high".to_owned(),
         service_tier_fast: false,
         context_budget_tokens: 150_000,
@@ -540,7 +533,7 @@ async fn the_audio_picker_reads_the_upstream_speech_to_text_catalog() {
     .unwrap()
     .0;
     assert_eq!(catalogs.upstreams.len(), 1);
-    assert_eq!(catalogs.upstreams[0].id, created.id);
+    assert_eq!(catalogs.upstreams[0].name, created.name);
     assert_eq!(
         catalogs.upstreams[0].models,
         ["gpt-5.6-terra", "meta-llama/Llama-3.1-8B-Instruct"]
@@ -597,11 +590,11 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         .unwrap()
         .0;
     assert_eq!(initial, ThreadDefaults::default());
-    let upstream = insert_upstream(&state, &user, "defaults", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "defaults", "http://127.0.0.1:9/v1").await;
     let old_thread = create_thread(
         State(state.clone()),
         browser_identity_for(&user),
-        Json(serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap()),
+        Json(serde_json::from_value(json!({})).unwrap()),
     )
     .await
     .unwrap()
@@ -611,7 +604,6 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "max".to_owned(),
         service_tier_fast: true,
         context_budget_tokens: 150_000,
@@ -652,10 +644,6 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     .unwrap()
     .0;
     assert_eq!(new_thread.model, defaults.model);
-    assert!(
-        new_thread.upstream_id.is_none(),
-        "the endpoint is the account's; a Thread carries no id of its own"
-    );
     assert_eq!(new_thread.reasoning_effort, defaults.reasoning_effort);
     assert!(new_thread.service_tier_fast);
     for model in [None, Some("gpt-5.6-sol")] {
@@ -674,7 +662,6 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
                 title: None,
                 external_ref: None,
                 model: model.map(str::to_owned),
-                upstream_id: None,
                 reasoning_effort: None,
                 service_tier_fast: None,
                 initial_manual_ids: None,
@@ -689,10 +676,6 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         .unwrap()
         .0;
         assert_eq!(thread.model, model.unwrap_or(&defaults.model));
-        assert!(
-            thread.upstream_id.is_none(),
-            "the endpoint belongs to the account, not to the Thread"
-        );
         assert_eq!(thread.reasoning_effort, "max");
         assert!(thread.service_tier_fast);
     }
@@ -708,7 +691,6 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: initial.model.clone(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: initial.reasoning_effort.clone(),
         service_tier_fast: initial.service_tier_fast,
         context_budget_tokens: initial.context_budget_tokens,
@@ -733,7 +715,6 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     .await
     .unwrap();
     assert_eq!(next.model, initial.model);
-    assert!(next.upstream_id.is_none());
     assert_eq!(next.reasoning_effort, initial.reasoning_effort);
     assert!(!next.service_tier_fast);
     let existing = read_thread_for(&state, &user, new_thread.id).await.unwrap();
@@ -753,13 +734,12 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
 async fn thread_defaults_reject_invalid_values_without_overwriting_saved_settings() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "validation-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "validation", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "validation", "http://127.0.0.1:9/v1").await;
     let saved = ThreadDefaults {
         search_source: None,
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "high".to_owned(),
         service_tier_fast: true,
         context_budget_tokens: 150_000,
@@ -788,7 +768,6 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: model.to_owned(),
-                upstream_id: Some(upstream.id.clone()),
                 reasoning_effort: effort.to_owned(),
                 service_tier_fast: false,
                 context_budget_tokens: 150_000,
@@ -810,7 +789,6 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
             budget_usd_nanos: 0,
             audio_transcription_model: None,
             model: "gpt-6-astra".to_owned(),
-            upstream_id: Some(upstream.id.clone()),
             reasoning_effort: "high".to_owned(),
             service_tier_fast: false,
             context_budget_tokens: 150_000,
@@ -847,7 +825,6 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: "gpt-6-astra".to_owned(),
-                upstream_id: Some(upstream.id.clone()),
                 reasoning_effort: "high".to_owned(),
                 service_tier_fast: true,
                 context_budget_tokens: budget,
@@ -872,7 +849,6 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: "gpt-6-astra".to_owned(),
-                upstream_id: Some(upstream.id.clone()),
                 reasoning_effort: "high".to_owned(),
                 service_tier_fast: true,
                 context_budget_tokens: 150_000,
@@ -948,7 +924,6 @@ fn legacy_thread_schema_upgrade_keeps_threads_and_defaults() {
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: "gpt-6-astra".to_owned(),
-                upstream_id: None,
                 reasoning_effort: "max".to_owned(),
                 service_tier_fast: true,
                 context_budget_tokens: DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -1073,11 +1048,11 @@ fn max_reasoning_upgrade_preserves_existing_history_and_foreign_keys() {
 async fn minimal_mode_round_trips_at_both_configuration_levels() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "minimal-mode-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "minimal", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "minimal", "http://127.0.0.1:9/v1").await;
     let thread = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
@@ -1098,7 +1073,6 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
                 audio_transcription_model: None,
                 title: None,
                 model: None,
-                upstream_id: None,
                 reasoning_effort: None,
                 service_tier_fast: None,
                 context_budget_tokens: None,
@@ -1119,7 +1093,6 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "high".to_owned(),
         service_tier_fast: false,
         context_budget_tokens: 150_000,
@@ -1150,11 +1123,11 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
 async fn image_generation_model_round_trips_at_both_configuration_levels() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "image-model-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "image-model", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "image-model", "http://127.0.0.1:9/v1").await;
     let thread = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
@@ -1188,7 +1161,6 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
                 audio_transcription_model: None,
                 title: None,
                 model: None,
-                upstream_id: None,
                 reasoning_effort: None,
                 service_tier_fast: None,
                 context_budget_tokens: None,
@@ -1214,7 +1186,6 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
             audio_transcription_model: None,
             title: None,
             model: None,
-            upstream_id: None,
             reasoning_effort: None,
             service_tier_fast: None,
             context_budget_tokens: None,
@@ -1233,7 +1204,6 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "high".to_owned(),
         service_tier_fast: false,
         context_budget_tokens: 150_000,
@@ -1264,11 +1234,11 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
 async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "loaded-cap-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "loaded-cap", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "loaded-cap", "http://127.0.0.1:9/v1").await;
     let thread = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
@@ -1295,7 +1265,6 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
                 audio_transcription_model: None,
                 title: None,
                 model: None,
-                upstream_id: None,
                 reasoning_effort: None,
                 service_tier_fast: None,
                 context_budget_tokens: None,
@@ -1322,7 +1291,6 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
                 audio_transcription_model: None,
                 title: None,
                 model: None,
-                upstream_id: None,
                 reasoning_effort: None,
                 service_tier_fast: None,
                 context_budget_tokens: None,
@@ -1342,7 +1310,6 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "high".to_owned(),
         service_tier_fast: false,
         context_budget_tokens: 150_000,
@@ -1373,13 +1340,13 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
 async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "create-settings-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "create-settings", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "create-settings", "http://127.0.0.1:9/v1").await;
     // Omitted: every setting follows the account default, exactly like a Thread
     // that never set an override.
     let plain = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
@@ -1396,7 +1363,6 @@ async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
         &state,
         &user,
         serde_json::from_value(json!({
-            "upstream_id": upstream.id,
             "context_budget_tokens": 150000,
             "minimal_mode": true,
             "image_generation_model": "gpt-image-2",
@@ -1433,11 +1399,11 @@ async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
 async fn a_thread_keeps_its_own_speech_to_text_model() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "stt-override-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "stt", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "stt", "http://127.0.0.1:9/v1").await;
     let thread = create_thread_for(
         &state,
         &user,
-        serde_json::from_value(json!({"upstream_id": upstream.id})).unwrap(),
+        serde_json::from_value(json!({})).unwrap(),
         ThreadOrigin::Web,
     )
     .await
@@ -1499,13 +1465,12 @@ async fn a_thread_keeps_its_own_speech_to_text_model() {
 async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "preset-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "presets", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "presets", "http://127.0.0.1:9/v1").await;
     let settings = ThreadDefaults {
         search_source: None,
         budget_usd_nanos: 2_000_000_000,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "max".to_owned(),
         service_tier_fast: true,
         context_budget_tokens: 150_000,
@@ -1716,10 +1681,9 @@ async fn a_database_stamped_63_without_the_preset_table_is_repaired() {
 async fn renaming_a_preset_moves_the_label_and_leaves_the_thread_alone() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "rename-owner").unwrap();
-    let upstream = insert_upstream(&state, &user, "rename", "http://127.0.0.1:9/v1").await;
+    insert_upstream(&state, &user, "rename", "http://127.0.0.1:9/v1").await;
     let settings = ThreadDefaults {
         model: "gpt-6-astra".to_owned(),
-        upstream_id: Some(upstream.id.clone()),
         reasoning_effort: "max".to_owned(),
         ..ThreadDefaults::default()
     };
