@@ -534,3 +534,97 @@ fn a_fresh_thread_reads_only_the_time() {
     assert!(text.contains("UTC"), "{text}");
     assert!(!text.contains("This turn"), "{text}");
 }
+
+/// The request right after a compaction replays the checkpoint and the tail and
+/// nothing else: no user, assistant, or tool turn. A strict upstream refuses a
+/// request with nothing to answer — Gemini's `contents` and Anthropic's
+/// `messages` must both be non-empty — so the tail stands in as that turn.
+#[test]
+fn a_checkpoint_only_range_replays_its_tail_as_the_user_turn() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(&connection, "input", json!({"role":"user","content":"go"}));
+    record(
+        &connection,
+        "checkpoint",
+        json!({"role":"developer","content":"# Durable working context\n\n## Current objective and next step\n- keep going"}),
+    );
+    note(&connection, "n1", "完成交付");
+    let tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail).unwrap();
+    assert_eq!(compiled.items.len(), 2);
+    assert_eq!(compiled.items[0]["role"], "developer");
+    let last = compiled.items.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let text = last["content"].as_str().unwrap();
+    assert!(text.contains("完成交付"), "{text}");
+    assert!(text.contains("[spend]"), "{text}");
+}
+
+/// A range that still holds the user's message keeps the tail where it belongs:
+/// standing bookkeeping rather than a second request.
+#[test]
+fn a_range_that_holds_a_conversation_keeps_the_developer_tail() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(
+        &connection,
+        "checkpoint",
+        json!({"role":"developer","content":"# Durable working context"}),
+    );
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"next"}),
+    );
+    let tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail).unwrap();
+    assert_eq!(compiled.items.last().unwrap()["role"], "developer");
+}
+
+/// A tool answer is a turn too: a Thread continuing after a Worker call is not
+/// asking the tail to speak for it.
+#[test]
+fn a_tool_answer_alone_still_keeps_the_developer_tail() {
+    let connection = tail_connection();
+    record(
+        &connection,
+        "checkpoint",
+        json!({"role":"developer","content":"# Durable working context"}),
+    );
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"function_call","call_id":"c1","name":"bash","arguments":"{}"}),
+    );
+    record(
+        &connection,
+        "tool_output",
+        json!({"type":"function_call_output","call_id":"c1","output":"ok"}),
+    );
+    let tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM history_records WHERE id=?",
+            [tail],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let message = request_tail::message(&serde_json::from_str::<Value>(&payload).unwrap()).unwrap();
+    assert_eq!(message["role"], "developer");
+}
+
+/// Records frozen before the role was written replay as they always did.
+#[test]
+fn a_tail_without_a_frozen_role_keeps_the_developer_role() {
+    let payload = json!({"type": "request_tail", "text": "[spend] $0.00", "spend": null});
+    let message = request_tail::message(&payload).unwrap();
+    assert_eq!(message["role"], "developer");
+    assert_eq!(message["content"], "[spend] $0.00");
+}

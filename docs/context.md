@@ -58,8 +58,8 @@ request compiles.
 
 `recovery::current_context` writes it as an `activity` record — `kind` stays
 `activity`, `payload.type` is `request_tail`, `payload.text` is the rendered
-`developer` message — inside the transaction that compiles the request, after the
-Manual copies. The record's id becomes the range's `idx_tail`, so the audit row of
+message — inside the transaction that compiles the request, after the Manual
+copies. The record's id becomes the range's `idx_tail`, so the audit row of
 every inference request points at the exact tail the model read.
 
 Three properties follow, and each one is enforced rather than assumed:
@@ -77,6 +77,15 @@ Three properties follow, and each one is enforced rather than assumed:
   has something to report, so the range always ends at a tail record and the
   checkpoint invariant — the replayed records reach `idx_tail` — holds by
   construction.
+
+`payload.role` is the role the tail replays as, frozen with the text. A range
+that holds a user, assistant, or tool turn reads the tail as a `developer`
+message: standing state, not a request. The first request after a compaction
+replays the checkpoint and this tail and nothing else, and a request with no
+turn at all is one strict upstreams refuse — Gemini's `contents` and Anthropic's
+`messages` must both be non-empty — so in exactly that range the tail is frozen
+as the `user` turn the checkpoint cannot supply. Records written before the role
+was frozen keep the `developer` role.
 
 ## What the tail says
 
