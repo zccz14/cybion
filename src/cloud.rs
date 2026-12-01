@@ -4751,6 +4751,12 @@ fn externalize_input_images(data_dir: &Path, input: &mut Value) -> Result<(), Ap
 // once a tool result lands the reasoning that preceded it never shows again. A
 // reasoning record without a non-blank text part is skipped rather than shown, so
 // it cannot shadow an older reasoning summary that still carries text.
+//
+// INVARIANT: the two places a provider may put its thinking are one source here.
+// `summary` is what a client that asked for summaries reads, but a provider may
+// ignore that request and send the same thinking as `content[].reasoning_text`
+// instead (DeepSeek ships no `summary` at all), so a record's text is its summary
+// parts, or its content parts when the summary carries none.
 const THREAD_VIEW_SELECT: &str = r#"
 SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.created_at,t.updated_at,
        CASE
@@ -4798,20 +4804,32 @@ SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.cr
            ORDER BY h.id DESC LIMIT 1
          ),
          (
-           -- Reasoning is the fallback: the newest summary recorded after the
-           -- waterline that still carries text.
-           SELECT NULLIF(TRIM((
-             SELECT group_concat(json_extract(value,'$.text'), char(10)||char(10))
-             FROM json_each(r.payload,'$.summary')
-             WHERE json_type(value,'$.text')='text' AND TRIM(json_extract(value,'$.text'))<>''
+           -- Reasoning is the fallback: the newest record after the waterline
+           -- whose summary or reasoning content still carries text.
+           SELECT NULLIF(TRIM(COALESCE(
+             (SELECT group_concat(json_extract(value,'$.text'), char(10)||char(10))
+              FROM json_each(CASE WHEN json_type(r.payload,'$.summary')='array'
+                                  THEN json_extract(r.payload,'$.summary') ELSE '[]' END)
+              WHERE json_type(value,'$.text')='text' AND TRIM(json_extract(value,'$.text'))<>''),
+             (SELECT group_concat(json_extract(value,'$.text'), char(10)||char(10))
+              FROM json_each(CASE WHEN json_type(r.payload,'$.content')='array'
+                                  THEN json_extract(r.payload,'$.content') ELSE '[]' END)
+              WHERE json_type(value,'$.text')='text' AND TRIM(json_extract(value,'$.text'))<>'')
            )),'')
            FROM history_records r INDEXED BY history_records_thread_kind_created
            WHERE r.thread_id=t.id AND r.kind='response_output' AND json_valid(r.payload)
              AND json_extract(r.payload,'$.type')='reasoning'
-             AND json_type(r.payload,'$.summary')='array'
-             AND EXISTS (
-               SELECT 1 FROM json_each(r.payload,'$.summary')
-               WHERE json_type(value,'$.text')='text' AND TRIM(json_extract(value,'$.text'))<>''
+             AND (
+               EXISTS (
+                 SELECT 1 FROM json_each(CASE WHEN json_type(r.payload,'$.summary')='array'
+                                              THEN json_extract(r.payload,'$.summary') ELSE '[]' END)
+                 WHERE json_type(value,'$.text')='text' AND TRIM(json_extract(value,'$.text'))<>''
+               )
+               OR EXISTS (
+                 SELECT 1 FROM json_each(CASE WHEN json_type(r.payload,'$.content')='array'
+                                              THEN json_extract(r.payload,'$.content') ELSE '[]' END)
+                 WHERE json_type(value,'$.text')='text' AND TRIM(json_extract(value,'$.text'))<>''
+               )
              )
              AND r.id > max(
                COALESCE((SELECT MAX(id) FROM history_records INDEXED BY history_records_thread_kind_created
