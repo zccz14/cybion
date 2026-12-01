@@ -1108,6 +1108,18 @@ fn reasoning(parts: &[&str]) -> Value {
     })
 }
 
+/// DeepSeek 形态：没有 `summary` 字段，thinking 全在 `content` 的
+/// `reasoning_text` 片段里。
+fn reasoning_content(parts: &[&str]) -> Value {
+    json!({
+        "type": "reasoning",
+        "content": parts
+            .iter()
+            .map(|text| json!({"type": "reasoning_text", "text": text}))
+            .collect::<Vec<_>>(),
+    })
+}
+
 async fn append_record(
     state: &AppState,
     user: &User,
@@ -1256,6 +1268,61 @@ async fn running_summary_falls_back_to_the_newest_unanswered_reasoning_summary()
     assert_eq!(
         running_summary(&state, &user, &thread).await.as_deref(),
         Some("第一段\n\n第二段")
+    );
+
+    // 上游没给 summary、把 thinking 放在 `content` 里的记录同样算数：两处是
+    // 同一份思考，读取方不该只认其中一个。
+    append_record(
+        &state,
+        &user,
+        &thread,
+        "response_output",
+        reasoning_content(&["读 content 里的推理", "", "第二段"]),
+    )
+    .await;
+    assert_eq!(
+        running_summary(&state, &user, &thread).await.as_deref(),
+        Some("读 content 里的推理\n\n第二段")
+    );
+
+    // summary 存在但没有文字时，仍然取同一条记录里的 content。
+    append_record(
+        &state,
+        &user,
+        &thread,
+        "response_output",
+        json!({
+            "type":"reasoning",
+            "summary":[{"type":"summary_text","text":"   "}],
+            "content":[{"type":"reasoning_text","text":"summary 空着就取正文"}],
+        }),
+    )
+    .await;
+    assert_eq!(
+        running_summary(&state, &user, &thread).await.as_deref(),
+        Some("summary 空着就取正文")
+    );
+
+    // 两处都没有文字、或者字段形状读不懂，都不算数，也不会盖掉更早的那条。
+    append_record(
+        &state,
+        &user,
+        &thread,
+        "response_output",
+        json!({"type":"reasoning","summary":[],"content":[]}),
+    )
+    .await;
+    append_record(
+        &state,
+        &user,
+        &thread,
+        "response_output",
+        json!({"type":"reasoning","content":"不是数组"}),
+    )
+    .await;
+    assert_eq!(
+        running_summary(&state, &user, &thread).await.as_deref(),
+        Some("summary 空着就取正文")
     );
 
     // A new turn starts over from its own input.

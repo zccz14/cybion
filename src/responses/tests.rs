@@ -526,7 +526,9 @@ fn a_reasoning_item_without_a_summary_is_still_a_reasoning_item() {
         "content": [{"type": "reasoning_text", "text": "plan the patch"}],
     }));
     assert_eq!(reasoning.kind(), "reasoning");
-    assert_eq!(reasoning.value()["summary"], json!([]));
+    // 回放这份记录时不能凭空长出上游没发过的空 `summary`：字段缺席就是缺席，
+    // 读取方才能分清「没有 summary」与「summary 恰好是空的」。
+    assert!(reasoning.value().get("summary").is_none());
     assert_eq!(reasoning.value()["content"][0]["text"], "plan the patch");
     assert_eq!(reasoning.text(), "");
 }

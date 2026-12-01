@@ -113,8 +113,11 @@ response_items! {
         // COMPATIBILITY: thinking-mode providers return the chain of thought as
         // reasoning content and omit `summary` outright (DeepSeek), so a
         // reasoning item without a summary is still a reasoning item — one with
-        // nothing to replay as a summary — not a malformed payload.
-        #[serde(default)]
+        // nothing to replay as a summary — not a malformed payload. The field
+        // stays absent on the way back out too: a record that came without a
+        // summary must not grow an empty one, so a reader can tell "no summary"
+        // from "summary that happens to be empty".
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         summary: Vec<ReasoningSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<Vec<ReasoningContent>>,
