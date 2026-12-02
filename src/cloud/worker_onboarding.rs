@@ -460,15 +460,15 @@ pub(super) async fn release_asset(
     Ok(response)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct CheckView {
-    id: String,
-    worker_id: String,
-    status: String,
-    created_at: i64,
-    received_at: Option<i64>,
-    completed_at: Option<i64>,
-    result: Option<Value>,
+    pub(super) id: String,
+    pub(super) worker_id: String,
+    pub(super) status: String,
+    pub(super) created_at: i64,
+    pub(super) received_at: Option<i64>,
+    pub(super) completed_at: Option<i64>,
+    pub(super) result: Option<Value>,
 }
 
 fn latest_check(connection: &Connection, worker_id: &str) -> Result<Option<CheckView>, ApiError> {
@@ -508,26 +508,37 @@ pub(super) async fn check_start(
     AxumPath(worker_id): AxumPath<String>,
 ) -> Result<Json<Option<CheckView>>, ApiError> {
     let id = record_id(&worker_id)?;
-    Ok(Json(
-        user_db(&state, &identity.user, true, move |connection| {
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(check) = latest_check(&tx, &id)?
-                && check.created_at + 30 > now()
+    if let Err(error) = exe::refresh_for_dispatch(&state, &identity.user, &id).await {
+        tracing::warn!(error = %error.message, "eXe status re-probe before check deferred");
+    }
+    let id_for_db = id.clone();
+    let (check, exe_dispatch) = user_db(&state, &identity.user, true, move |connection| {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(check) = latest_check(&tx, &id_for_db)?
+            && check.created_at + 30 > now()
+        {
+            return Ok((Some(check), None));
+        }
+        let (version, kind, exe_address): (Option<String>, String, Option<String>) = tx.query_row(
+            "SELECT version,kind,exe_address FROM workers WHERE deleted_at IS NULL AND id=?",
+            [&id_for_db],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let exe_target = if kind == "exe" {
+            // COMPATIBILITY: eXe clients prior to 0.8.0 only implement `shell` and
+            // reject `diagnostics`. Remove once older eXe clients are retired.
+            if let Some(ver) = version.as_deref()
+                && !supports_exe_checks(ver)
             {
-                return Ok(Some(check));
-            }
-            let (version, kind): (Option<String>, String) = tx.query_row(
-                "SELECT version,kind FROM workers WHERE deleted_at IS NULL AND id=?",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            // An eXe device runs its own client on its own schedule: there is no
-            // Worker process here to diagnose, and no channel to send a check on.
-            if kind == "exe" {
                 return Err(ApiError::conflict(
-                    "An eXe device has no Cybion Worker to diagnose; run `exe status` on the device instead",
+                    "Upgrade the eXe device to v0.8.0 or newer (`exe upgrade`) before running connection checks",
                 ));
             }
+            let address = exe_address
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ApiError::conflict("eXe device has no address"))?;
+            Some(address)
+        } else {
             // COMPATIBILITY: maintained by Cybion. Pre-0.1.4 Workers cannot dispatch
             // diagnostics. Remove this guard only when the supported minimum is 0.1.4
             // and stored/active Worker versions have been audited; keep a version test.
@@ -536,17 +547,38 @@ pub(super) async fn check_start(
                     "Stop the old Worker process, then start v0.1.4 or newer before running diagnostics",
                 ));
             }
-            tx.execute("DELETE FROM worker_checks WHERE worker_id=?", [&id])?;
-            tx.execute(
-                "INSERT INTO worker_checks(id,worker_id,created_at) VALUES(?,?,?)",
-                params![Uuid::new_v4().to_string(), id, now()],
-            )?;
-            let check = latest_check(&tx, &id)?;
-            tx.commit()?;
-            Ok(check)
-        })
-        .await?,
-    ))
+            None
+        };
+        let check_id = Uuid::new_v4().to_string();
+        tx.execute("DELETE FROM worker_checks WHERE worker_id=?", [&id_for_db])?;
+        tx.execute(
+            "INSERT INTO worker_checks(id,worker_id,created_at) VALUES(?,?,?)",
+            params![check_id, id_for_db, now()],
+        )?;
+        let check = latest_check(&tx, &id_for_db)?;
+        tx.commit()?;
+        Ok((check, exe_target.map(|address| (check_id, address))))
+    })
+    .await?;
+    if let Some((check_id, address)) = exe_dispatch {
+        tokio::spawn(exe::drive_diagnostics_check(
+            state.clone(),
+            identity.user.clone(),
+            id,
+            check_id,
+            address,
+        ));
+    }
+    Ok(Json(check))
+}
+
+fn supports_exe_checks(version: &str) -> bool {
+    let parts: Vec<_> = version
+        .trim_start_matches('v')
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect();
+    matches!(parts.as_slice(), [Ok(major),Ok(minor),Ok(patch)] if (*major,*minor,*patch)>=(0,8,0))
 }
 
 fn supports_checks(version: &str) -> bool {

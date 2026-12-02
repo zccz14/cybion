@@ -187,7 +187,7 @@ fn a_sealed_call_opens_only_for_its_device() {
 }
 
 #[test]
-fn a_bash_call_is_mapped_to_the_one_verb_exe_implements() {
+fn every_worker_tool_maps_onto_its_exe_verb_without_controller_fields() {
     let encoded = encode_call(&pending(
         "bash",
         json!({
@@ -208,28 +208,100 @@ fn a_bash_call_is_mapped_to_the_one_verb_exe_implements() {
     assert!(args.get("worker_id").is_none());
     assert!(args.get("summary").is_none());
 
-    assert!(encode_call(&pending("browser_control", json!({"action":"status"}))).is_none());
+    let browser: Value = serde_json::from_str(
+        &encode_call(&pending(
+            "browser_control",
+            json!({"worker_id":"w","summary":"open","action":"navigate","url":"https://example.com"}),
+        ))
+        .expect("browser_control encodes"),
+    )
+    .unwrap();
+    assert_eq!(browser["name"], "browser_control");
+    let bargs: Value = serde_json::from_str(browser["args"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        bargs,
+        json!({"action":"navigate","url":"https://example.com"})
+    );
+
+    let computer: Value = serde_json::from_str(
+        &encode_call(&pending(
+            "computer_use",
+            json!({"worker_id":"w","summary":"click","action":"click","x":12,"y":34}),
+        ))
+        .expect("computer_use encodes"),
+    )
+    .unwrap();
+    assert_eq!(computer["name"], "computer_use");
+    let cargs: Value = serde_json::from_str(computer["args"].as_str().unwrap()).unwrap();
+    assert_eq!(cargs, json!({"action":"click","x":12.0,"y":34.0}));
+
+    let image: Value = serde_json::from_str(
+        &encode_call(&pending(
+            "view_image",
+            json!({"worker_id":"w","summary":"see","path":"/tmp/pic.png"}),
+        ))
+        .expect("view_image encodes"),
+    )
+    .unwrap();
+    assert_eq!(image["name"], "view_image");
+    let iargs: Value = serde_json::from_str(image["args"].as_str().unwrap()).unwrap();
+    assert_eq!(iargs, json!({"path":"/tmp/pic.png"}));
+
+    assert!(encode_call(&pending("unknown_tool", json!({"action":"status"}))).is_none());
     assert!(encode_call(&pending("bash", json!({"command":"echo hi"}))).is_some());
     assert!(encode_call(&pending("bash", json!({"note":"no command"}))).is_none());
 }
 
 #[test]
 fn an_exe_answer_becomes_the_shape_a_worker_returns() {
+    // A non-zero exit code comes back with ok=false from eXe, yet it is a completed process.
     let (result, status, error) = tool_result(
-        true,
-        json!({"ok":true,"output":{"tool":"shell","exit_code":3,"stdout":"out","stderr":"err"}}),
+        "bash",
+        false,
+        json!({"ok":false,"output":{"tool":"shell","exit_code":3,"stdout":"out","stderr":"err"}}),
     );
     assert_eq!(status, "completed");
     assert!(error.is_none());
     assert_eq!(result, json!({"exit_code":3,"stdout":"out","stderr":"err"}));
 
     let (result, status, error) = tool_result(
+        "bash",
         false,
         json!({"ok":false,"code":"timeout","error":"too slow"}),
     );
     assert_eq!(status, "failed");
     assert_eq!(error.as_deref(), Some("too slow"));
     assert_eq!(result["code"], "timeout");
+
+    let (result, status, error) = tool_result(
+        "view_image",
+        true,
+        json!({"ok":true,"output":{"tool":"view_image","data":"iVBORw0KGgo=","media_type":"image/png","bytes":8}}),
+    );
+    assert_eq!(status, "completed");
+    assert!(error.is_none());
+    assert_eq!(
+        result,
+        json!({"data":"iVBORw0KGgo=","media_type":"image/png"})
+    );
+
+    let (result, status, error) = tool_result(
+        "browser_control",
+        true,
+        json!({"ok":true,"output":{"tool":"browser_control","data":"iVBORw0KGgo="}}),
+    );
+    assert_eq!(status, "completed");
+    assert!(error.is_none());
+    assert_eq!(result, json!({"data":"iVBORw0KGgo="}));
+
+    let (result, status, error) = tool_result(
+        "computer_use",
+        true,
+        json!({"ok":true,"output":{"tool":"computer_use","action":"screenshot","data":"iVBORw0KGgo="}}),
+    );
+    assert_eq!(status, "completed");
+    assert!(error.is_none());
+    assert_eq!(result, json!({"data":"iVBORw0KGgo="}));
 }
 
 /// A stand-in for the relay plus a device that answers: it verifies the caller's
@@ -322,14 +394,67 @@ async fn mock_relay(
         };
         let plaintext = open_sealed(&context, &device.identity, &envelope.sealed).unwrap();
         let call: Value = serde_json::from_slice(&plaintext).unwrap();
-        assert_eq!(call["name"], "shell");
         let args: Value = serde_json::from_str(call["args"].as_str().unwrap()).unwrap();
-        let stdout = format!("ran {}", args["command"].as_str().unwrap());
-        let answer = json!({
-            "ok": true,
-            "output": {"tool": "shell", "exit_code": 0, "stdout": stdout, "stderr": ""},
-        })
-        .to_string();
+        let (ok, answer_value) = match call["name"].as_str().unwrap_or_default() {
+            "shell" => {
+                let command = args["command"].as_str().unwrap();
+                let exit = if command == "exit 7" { 7 } else { 0 };
+                let stdout = format!("ran {command}");
+                (
+                    exit == 0,
+                    json!({
+                        "ok": exit == 0,
+                        "output": {"tool": "shell", "exit_code": exit, "stdout": stdout, "stderr": ""},
+                    }),
+                )
+            }
+            "view_image" => (
+                true,
+                json!({
+                    "ok": true,
+                    "output": {
+                        "tool": "view_image",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                        "media_type": "image/png",
+                        "bytes": 68,
+                    }
+                }),
+            ),
+            "browser_control" => (
+                true,
+                json!({
+                    "ok": true,
+                    "output": {"tool": "browser_control", "frameId": "f1"}
+                }),
+            ),
+            "computer_use" => (
+                true,
+                json!({
+                    "ok": true,
+                    "output": {"tool": "computer_use", "action": "screenshot", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+                }),
+            ),
+            "diagnostics" => (
+                true,
+                json!({
+                    "ok": true,
+                    "output": {
+                        "tool": "diagnostics",
+                        "shell": {"status": "ready", "detail": "shell_ok"},
+                        "browser": {"status": "not_checked", "detail": "browser_installed"},
+                        "desktop": {"status": "not_checked", "detail": "desktop_permissions"},
+                        "platform": "linux",
+                        "arch": "x86_64",
+                        "version": "0.8.0"
+                    }
+                }),
+            ),
+            other => (
+                false,
+                json!({"ok": false, "code": "unknown_tool", "error": format!("unknown tool {other}")}),
+            ),
+        };
+        let answer = answer_value.to_string();
         let issued_at = unix();
         let context = SealContext {
             direction: "result",
@@ -344,7 +469,7 @@ async fn mock_relay(
         let mut result = ResultEnvelope {
             call_id: envelope.call_id.clone(),
             device: envelope.device.clone(),
-            ok: true,
+            ok,
             issued_at,
             sealed,
             sig: String::new(),
@@ -365,7 +490,11 @@ async fn mock_relay(
     match (method, verb.as_deref()) {
         (axum::http::Method::GET, None) => match device.calls.get(&call_id) {
             Some(result) => Json(json!({
-                "call": {"call_id": call_id, "status": "succeeded", "blob_bytes": null},
+                "call": {
+                    "call_id": call_id,
+                    "status": if result["ok"].as_bool().unwrap_or(true) { "succeeded" } else { "failed" },
+                    "blob_bytes": null
+                },
                 "result": result,
             }))
             .into_response(),
@@ -612,7 +741,8 @@ async fn an_offline_exe_device_and_a_missing_verb_are_refused_before_queueing() 
     })
     .await
     .unwrap();
-    let error = user_db(&state, &user, false, {
+    // Supported desktop tools enqueue on an online eXe device.
+    let browser_id = user_db(&state, &user, false, {
         let worker = worker_id.clone();
         let thread_id = thread.id.clone();
         move |c| {
@@ -624,14 +754,34 @@ async fn an_offline_exe_device_and_a_missing_verb_are_refused_before_queueing() 
                 "call-2",
                 "function_call_output",
                 "browser_control",
-                &json!({"action": "status"}),
+                &json!({"action": "screenshot"}),
+            )
+        }
+    })
+    .await
+    .expect("browser_control is supported on eXe devices");
+    assert!(!browser_id.is_empty());
+
+    let error = user_db(&state, &user, false, {
+        let worker = worker_id.clone();
+        let thread_id = thread.id.clone();
+        move |c| {
+            enqueue_worker_call_tx(
+                c,
+                &worker,
+                &thread_id,
+                input,
+                "call-3",
+                "function_call_output",
+                "unknown_tool",
+                &json!({}),
             )
         }
     })
     .await
     .unwrap_err();
     assert!(
-        error.message.contains("executes shell commands only"),
+        error.message.contains("is not available on an eXe device"),
         "{}",
         error.message
     );
@@ -819,4 +969,296 @@ async fn a_device_stays_refused_when_the_relay_cannot_be_reached() {
     // An unreachable relay must not soften the gate: an offline mirror still
     // refuses, exactly as it did before the re-probe existed.
     assert!(error.message.contains("is offline"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn view_image_and_nonzero_bash_on_exe_settle_like_a_worker() {
+    let fixture = mock_fixture([29u8; 32]).await;
+    let state = fixture.state.clone();
+    let user = fixture.user.clone();
+    let thread = create_test_thread(&state, &user).await;
+    let worker_id = Uuid::new_v4().to_string();
+    let (worker, address) = (
+        worker_id.clone(),
+        fixture.device.lock().await.identity.address(),
+    );
+    user_db(&state, &user, false, move |c| {
+        insert_device(
+            c,
+            &worker,
+            "Desktop",
+            &address,
+            &DeviceStatus {
+                registered: true,
+                online: true,
+                platform: Some("linux".into()),
+                version: Some("0.8.0".into()),
+                last_seen_at: Some(now()),
+            },
+        )
+    })
+    .await
+    .unwrap();
+    let input = user_db(&state, &user, false, {
+        let thread_id = thread.id.clone();
+        move |c| {
+            c.execute(
+                "UPDATE threads SET status='running' WHERE id=?",
+                [&thread_id],
+            )?;
+            Ok(insert_record(
+                c,
+                &thread_id,
+                "input",
+                json!({"role":"user","content":"inspect"}),
+            ))
+        }
+    })
+    .await
+    .unwrap();
+
+    let img_call = user_db(&state, &user, false, {
+        let worker = worker_id.clone();
+        let thread_id = thread.id.clone();
+        move |c| {
+            enqueue_worker_call_tx(
+                c,
+                &worker,
+                &thread_id,
+                input,
+                "call-img",
+                "function_call_output",
+                "view_image",
+                &json!({"worker_id": worker, "summary": "read image", "path": "/tmp/a.png"}),
+            )
+        }
+    })
+    .await
+    .unwrap();
+
+    let exit_call = user_db(&state, &user, false, {
+        let worker = worker_id.clone();
+        let thread_id = thread.id.clone();
+        move |c| {
+            enqueue_worker_call_tx(
+                c,
+                &worker,
+                &thread_id,
+                input,
+                "call-exit",
+                "function_call_output",
+                "bash",
+                &json!({"worker_id": worker, "summary": "run failing command", "command": "exit 7"}),
+            )
+        }
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..60 {
+        drive_once(&state).await.unwrap();
+        let open: i64 = user_db(&state, &user, false, move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM worker_calls WHERE status IN ('queued','delivered')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+        if open == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (img_status, img_json): (String, String) = user_db(&state, &user, false, {
+        let id = img_call.clone();
+        move |c| {
+            Ok(c.query_row(
+                "SELECT status,result_json FROM worker_calls WHERE id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(img_status, "completed");
+    let parts: Value = serde_json::from_str(&img_json).unwrap();
+    assert_eq!(parts[0]["type"], "input_image");
+    assert_eq!(parts[0]["media_type"], "image/png");
+    assert!(parts[0]["image_ref"].as_str().is_some());
+
+    let (exit_status, exit_json): (String, String) = user_db(&state, &user, false, {
+        let id = exit_call.clone();
+        move |c| {
+            Ok(c.query_row(
+                "SELECT status,result_json FROM worker_calls WHERE id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit_status, "completed");
+    let parsed_exit: Value = serde_json::from_str(&exit_json).unwrap();
+    assert_eq!(parsed_exit["exit_code"], 7);
+    assert_eq!(parsed_exit["stdout"], "ran exit 7");
+}
+
+#[tokio::test]
+async fn connection_check_runs_diagnostics_on_an_exe_device() {
+    let fixture = mock_fixture([31u8; 32]).await;
+    let state = fixture.state.clone();
+    let user = fixture.user.clone();
+    let caller = Caller {
+        user: user.clone(),
+        credential: Credential::Session {
+            bearer: "fixture".into(),
+        },
+    };
+    let worker_id = Uuid::new_v4().to_string();
+    let (worker, address) = (
+        worker_id.clone(),
+        fixture.device.lock().await.identity.address(),
+    );
+    // Reject pre-0.8.0 eXe clients cleanly.
+    user_db(&state, &user, false, {
+        let worker = worker.clone();
+        let address = address.clone();
+        move |c| {
+            insert_device(
+                c,
+                &worker,
+                "OldExe",
+                &address,
+                &DeviceStatus {
+                    registered: true,
+                    online: true,
+                    platform: Some("linux".into()),
+                    version: Some("0.7.2".into()),
+                    last_seen_at: Some(now()),
+                },
+            )
+        }
+    })
+    .await
+    .unwrap();
+    let refused = worker_onboarding::check_start(
+        State(state.clone()),
+        axum::Extension(caller.clone()),
+        AxumPath(worker_id.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert!(refused.message.contains("v0.8.0"));
+
+    // Upgrade version in mirror and verify diagnostics completes end-to-end.
+    user_db(&state, &user, false, {
+        let worker = worker.clone();
+        move |c| {
+            c.execute("UPDATE workers SET version='0.8.0' WHERE id=?", [&worker])?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    let started = worker_onboarding::check_start(
+        State(state.clone()),
+        axum::Extension(caller.clone()),
+        AxumPath(worker_id.clone()),
+    )
+    .await
+    .unwrap()
+    .0
+    .unwrap();
+    assert_eq!(started.worker_id, worker_id);
+
+    let mut completed = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let current = worker_onboarding::check_read(
+            State(state.clone()),
+            axum::Extension(caller.clone()),
+            AxumPath(worker_id.clone()),
+        )
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+        if current.status == "completed" {
+            completed = Some(current);
+            break;
+        }
+    }
+    let done = completed.expect("eXe connection check must settle with diagnostics result");
+    let result = done.result.expect("result payload");
+    assert_eq!(result["shell"]["status"], "ready");
+    assert_eq!(result["shell"]["detail"], "shell_ok");
+    assert_eq!(result["browser"]["detail"], "browser_installed");
+    assert_eq!(result["desktop"]["detail"], "desktop_permissions");
+}
+
+#[tokio::test]
+async fn an_ultimate_machine_on_an_exe_device_refreshes_a_stale_mirror_and_reports_nonzero_exit() {
+    let fixture = mock_fixture([37u8; 32]).await;
+    let state = fixture.state.clone();
+    let user = fixture.user.clone();
+    let worker_id = Uuid::new_v4().to_string();
+    let (worker, address) = (
+        worker_id.clone(),
+        fixture.device.lock().await.identity.address(),
+    );
+    // Start with a stale offline mirror even though the mock relay says online.
+    let thread = create_test_thread(&state, &user).await;
+    let machine_id = Uuid::new_v4().to_string();
+    user_db(&state, &user, false, {
+        let machine_id = machine_id.clone();
+        let thread_id = thread.id.clone();
+        let worker_for_machine = worker.clone();
+        move |c| {
+            insert_device(c, &worker, "ExeBox", &address, &DeviceStatus::default())?;
+            c.execute(
+                "INSERT INTO machines(id,name,worker_id,command,intent,interval_seconds,thread_id,enabled,created_at) VALUES(?,?,?,?,?,?,?,1,?)",
+                params![machine_id, "eXe检查", worker_for_machine, "exit 7", Some("ensure ok"), 60i64, thread_id, now()],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    // Scheduler pass refreshes eXe online status and dispatches the check.
+    machines::process_user_for_test(&state, &user)
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        drive_once(&state).await.unwrap();
+        let open: i64 = user_db(&state, &user, false, {
+            let machine_id = machine_id.clone();
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM worker_calls WHERE machine_id=? AND status IN ('queued','delivered')",
+                    [&machine_id],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+        if open == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let updated = serde_json::to_value(
+        machines::load_for(&state, &user, &machine_id)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated["last_exit"], 7);
 }

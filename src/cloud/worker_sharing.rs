@@ -337,8 +337,8 @@ fn views(c: &Connection, owner: &str) -> Result<Vec<WorkerView>, ApiError> {
                     .get::<_, Option<String>>(5)?
                     .and_then(|v| serde_json::from_str(&v).ok()),
                 version: r.get(6)?,
-                // An eXe device runs its own binary on its own schedule: there
-                // is nothing here for Cybion to upgrade or check.
+                // An eXe device runs its own binary on its own schedule: it
+                // upgrades itself rather than taking Cybion Worker upgrades.
                 can_upgrade: !exe && r.get::<_, Option<String>>(7)?.is_some(),
                 upgrade_target: if exe {
                     None

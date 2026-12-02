@@ -44,26 +44,33 @@ and removing a device here does not change what the device trusts.
 
 ## What runs on an eXe device
 
-Exactly one verb: a shell. Cybion's `bash` arguments are mapped onto it
-(`command`, `cwd`, `timeout_seconds`); the worker id and the call summary never
-reach the device. `browser_control`, `computer_use` and `view_image` need a
-Cybion Worker — on an eXe device they are refused before a call is queued.
+An eXe v0.8.0+ client implements the full desktop Worker tool surface inside the
+same end-to-end encrypted `SealedCall` envelope:
 
-The result is stored in the same shape a Worker returns —
-`{exit_code, stdout, stderr}` — so a Thread, the audit page and an Ultimate
-Machine read the same fields either way. A result larger than 64 KiB arrives as
-an eXe attachment, which the Controller opens with the same key.
+- `bash` → `shell` (`command`, `cwd`, `timeout_seconds`)
+- `browser_control` → `browser_control` (`action`, `url`, `selector`, `text`)
+- `computer_use` → `computer_use` (`action`, `x`, `y`, `text`)
+- `view_image` → `view_image` (`path`)
+- Connection checks (`POST /api/workers/:id/check`) → `diagnostics`
+
+The worker id and the call summary never reach the device. Every answer is
+mapped onto the exact same shape a paired Cybion Worker returns — including
+`{exit_code, stdout, stderr}`, PNG screenshot replay, `view_image` object-store
+parts, and `diagnostics` capability cards — so a Thread, the audit page, the
+连接设备 page and an Ultimate Machine read the same fields either way. A result
+larger than 64 KiB arrives as an eXe attachment, which the Controller opens with
+the same key.
 
 ## How a call travels
 
-1. `bash` is enqueued in `worker_calls` exactly like a Worker call, after the
-   device is known to be online (otherwise the model is told, and nothing is
-   queued).
+1. A device tool call is enqueued in `worker_calls` exactly like a Worker call,
+   after the device is known to be online (re-probing the relay if the mirror
+   is stale; otherwise the model is told, and nothing is queued).
 2. The eXe driver (`exe::Driver`, every 2 s) claims the call, seals
-   `{"name":"shell","args":…}` to the device address, signs the envelope and
+   `{"name":"<verb>","args":…}` to the device address, signs the envelope and
    posts it to the relay.
 3. The relay queues it; the device verifies the signature against its trust
-   list, opens the seal and runs the command.
+   list, opens the seal and runs the tool.
 4. The device signs and seals its answer. The driver reads the relay, verifies
    the device's signature, opens the answer and settles the call through the
    same `settle_worker_call_result` the Worker result endpoint uses.
@@ -79,8 +86,9 @@ promise a Worker makes: **"I don't know" is a real answer.**
   trust list; there is no rotation UI yet.
 - **No sharing.** An eXe device cannot be granted to another user: the call
   would be signed by the owner's key, so the grant would be the owner acting.
-- **No upgrade, no capability check, no browser.** Everything that needs
-  something other than a shell needs a Cybion Worker.
-- **Ultimate Machines work**, because they are just `bash` on a schedule.
-- **Online means "the relay saw it recently".** The driver re-reads that state
-  periodically; a device that goes quiet flips to offline within about a minute.
+- **Self-managed upgrades.** An eXe device updates itself (`exe upgrade` or its
+  own signed auto-update loop) rather than taking Cybion Worker upgrades.
+- **Ultimate Machines work**, and re-probe the relay before dispatching when the
+  stored mirror is stale.
+- **Online means "the relay saw it recently".** The Controller re-probes the
+  relay when listing devices or dispatching calls.
