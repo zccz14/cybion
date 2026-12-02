@@ -93,7 +93,7 @@ export function CopyBlock({ text, language }: { text: string; language: Language
   return <div className="space-y-2"><div className="flex items-start gap-2 rounded-lg border bg-muted/40 p-3"><pre className="min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap break-all text-xs leading-6">{text}</pre><Button size="icon-sm" variant="outline" aria-label={t.copy} onClick={async () => { try { await navigator.clipboard.writeText(text); setStatus("copied") } catch { setStatus("failed") } }}>{status === "copied" ? <CheckIcon /> : <CopyIcon />}</Button></div><p role="status" className="text-xs text-muted-foreground">{status === "copied" ? t.copied : status === "failed" ? t.copyFailed : ""}</p></div>
 }
 
-function ConnectionCheck({ device, language, request, sessionId, automatic = false }: { device: Device; language: Language; request: Request; sessionId: string | null | undefined; automatic?: boolean }) {
+export function ConnectionCheck({ device, language, request, sessionId, automatic = false }: { device: Device; language: Language; request: Request; sessionId: string | null | undefined; automatic?: boolean }) {
   const t = copy[language]
   const client = useQueryClient()
   const key = ["worker-check", sessionId, device.id]

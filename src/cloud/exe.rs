@@ -1035,10 +1035,7 @@ impl Driver {
     ) -> Result<(), ApiError> {
         let Some(plaintext) = encode_call(call) else {
             self.failures.remove(&call.id);
-            let message = format!(
-                "{} is not available on an eXe device: it executes shell commands only, so use bash",
-                call.name
-            );
+            let message = format!("{} could not be encoded for an eXe device", call.name);
             return self
                 .settle(
                     state,
@@ -1187,7 +1184,7 @@ impl Driver {
                             .await;
                     }
                 };
-                let (result, status, error) = tool_result(status == "succeeded", body);
+                let (result, status, error) = tool_result(&call.name, status == "succeeded", body);
                 self.settle(state, user, call, result, status, error).await
             }
             "cancelled" => {
@@ -1302,14 +1299,28 @@ impl PendingCall {
     }
 }
 
-/// The one verb an eXe device implements: `shell`. Cybion's `bash` arguments are
-/// mapped onto it explicitly — a device never sees the worker id, the summary,
-/// or any field the device did not ask for.
+/// Worker tool names an eXe device executes natively.
+pub(super) fn supports_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "bash" | "browser_control" | "computer_use" | "view_image"
+    )
+}
+
+/// Maps one Cybion Worker tool call onto the corresponding eXe `SealedCall`.
+/// A device never sees the worker id, the summary, or any controller-only field.
 fn encode_call(call: &PendingCall) -> Option<String> {
-    if call.name != "bash" {
-        return None;
-    }
     let arguments: Value = serde_json::from_str(&call.arguments_json).ok()?;
+    match call.name.as_str() {
+        "bash" => encode_bash(&arguments),
+        "browser_control" => encode_browser_control(&arguments),
+        "computer_use" => encode_computer_use(&arguments),
+        "view_image" => encode_view_image(&arguments),
+        _ => None,
+    }
+}
+
+fn encode_bash(arguments: &Value) -> Option<String> {
     let command = arguments.get("command")?.as_str()?;
     let mut ask = json!({ "command": command });
     if let Some(cwd) = arguments.get("cwd").and_then(Value::as_str) {
@@ -1323,6 +1334,37 @@ fn encode_call(call: &PendingCall) -> Option<String> {
         .min(MAX_CALL_LIFETIME_SECONDS);
     ask["timeout_seconds"] = json!(timeout);
     Some(json!({ "name": "shell", "args": ask.to_string() }).to_string())
+}
+
+fn encode_browser_control(arguments: &Value) -> Option<String> {
+    let action = arguments.get("action")?.as_str()?;
+    let mut ask = json!({ "action": action });
+    for field in ["url", "selector", "text"] {
+        if let Some(value) = arguments.get(field).and_then(Value::as_str) {
+            ask[field] = json!(value);
+        }
+    }
+    Some(json!({ "name": "browser_control", "args": ask.to_string() }).to_string())
+}
+
+fn encode_computer_use(arguments: &Value) -> Option<String> {
+    let action = arguments.get("action")?.as_str()?;
+    let mut ask = json!({ "action": action });
+    for field in ["x", "y"] {
+        if let Some(value) = arguments.get(field).and_then(Value::as_f64) {
+            ask[field] = json!(value);
+        }
+    }
+    if let Some(text) = arguments.get("text").and_then(Value::as_str) {
+        ask["text"] = json!(text);
+    }
+    Some(json!({ "name": "computer_use", "args": ask.to_string() }).to_string())
+}
+
+fn encode_view_image(arguments: &Value) -> Option<String> {
+    let path = arguments.get("path")?.as_str()?;
+    let ask = json!({ "path": path });
+    Some(json!({ "name": "view_image", "args": ask.to_string() }).to_string())
 }
 
 /// Verifies and opens one device answer. Nothing here trusts the relay: the
@@ -1376,27 +1418,184 @@ async fn open_result(
         .map_err(|_| ApiError::bad_request("the eXe result body is not JSON"))
 }
 
-/// The device's answer, mapped onto the shape a Cybion Worker returns for
-/// `bash`, so a Thread reads `exit_code`/`stdout`/`stderr` either way. eXe's
-/// `ok` is about the tool, not the exit code: a command that ran and exited
-/// non-zero still completed, which is why the machine scheduler can read this.
-fn tool_result(ok: bool, body: Value) -> (Value, &'static str, Option<String>) {
-    if ok {
-        let output = body.get("output").cloned().unwrap_or(Value::Null);
-        let result = json!({
-            "exit_code": output.get("exit_code").cloned().unwrap_or(Value::Null),
-            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
-            "stderr": output.get("stderr").cloned().unwrap_or_else(|| json!("")),
-        });
-        (result, "completed", None)
-    } else {
+/// Maps an eXe device answer onto the shape a Cybion Worker returns for each
+/// tool, so a Thread, the audit view, screenshot replay, `view_image`, and an
+/// Ultimate Machine read the exact same fields either way.
+///
+/// For process-backed commands (`bash` and non-screenshot `computer_use`), eXe
+/// sets `ok: false` when the child exits non-zero while still returning the
+/// full `output` object with `exit_code`/`stdout`/`stderr`. Cybion treats a
+/// finished process as `completed` (the same way Cybion Worker does), and
+/// reserves `failed` for tool-level errors without a process output (timeout,
+/// cancellation, spawn failure, invalid arguments, unsupported verb).
+fn tool_result(name: &str, ok: bool, body: Value) -> (Value, &'static str, Option<String>) {
+    let output = body.get("output");
+    let has_exit_output = output.is_some_and(|value| value.get("exit_code").is_some());
+    let completed = ok || (matches!(name, "bash" | "computer_use") && has_exit_output);
+    if !completed {
         let message = body
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("the eXe device could not run the command")
             .to_owned();
-        (body, "failed", Some(message))
+        return (body, "failed", Some(message));
     }
+    let output = output.cloned().unwrap_or(Value::Null);
+    let result = match name {
+        "bash" => json!({
+            "exit_code": output.get("exit_code").cloned().unwrap_or(Value::Null),
+            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
+            "stderr": output.get("stderr").cloned().unwrap_or_else(|| json!("")),
+        }),
+        "view_image" => json!({
+            "data": output.get("data").cloned().unwrap_or(Value::Null),
+            "media_type": output.get("media_type").cloned().unwrap_or(Value::Null),
+        }),
+        "computer_use" if output.get("data").is_some() => json!({
+            "data": output.get("data").cloned().unwrap_or(Value::Null),
+        }),
+        "computer_use" => json!({
+            "exit_code": output.get("exit_code").cloned().unwrap_or(Value::Null),
+            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
+            "stderr": output.get("stderr").cloned().unwrap_or_else(|| json!("")),
+        }),
+        "browser_control" => {
+            let mut stripped = output;
+            if let Some(map) = stripped.as_object_mut() {
+                map.remove("tool");
+            }
+            stripped
+        }
+        _ => output,
+    };
+    (result, "completed", None)
+}
+
+/// Runs one connection check (`diagnostics`) against an eXe device and updates
+/// the `worker_checks` row in place, so the 连接设备 page uses the exact same
+/// check lifecycle as a paired Cybion Worker without adding database columns.
+pub(super) async fn drive_diagnostics_check(
+    state: AppState,
+    user: User,
+    worker_id: String,
+    check_id: String,
+    address: String,
+) {
+    if let Err(error) = run_diagnostics_check(&state, &user, &worker_id, &check_id, &address).await
+    {
+        tracing::warn!(
+            user = %user.id,
+            worker = %worker_id,
+            check = %check_id,
+            error = %error.message,
+            "eXe diagnostics check did not complete"
+        );
+    }
+}
+
+async fn run_diagnostics_check(
+    state: &AppState,
+    user: &User,
+    worker_id: &str,
+    check_id: &str,
+    address: &str,
+) -> Result<(), ApiError> {
+    let Some((identity, _)) = user_db(state, user, false, |c| stored(c)).await? else {
+        return Err(ApiError::conflict("this account has no eXe identity"));
+    };
+    let relay = Relay::new(state, &identity);
+    let exe_call = Uuid::new_v4().simple().to_string();
+    let issued_at = unix();
+    let expires_at = issued_at + 30;
+    let plaintext = json!({ "name": "diagnostics", "args": "{}" }).to_string();
+    let envelope = CallEnvelope::build(
+        &identity,
+        address,
+        &exe_call,
+        plaintext.as_bytes(),
+        issued_at,
+        expires_at,
+    )?;
+    relay.submit(&envelope).await?;
+    let delivered_at = now();
+    let check_id_delivered = check_id.to_owned();
+    let worker_id_delivered = worker_id.to_owned();
+    user_db(state, user, false, move |c| {
+        c.execute(
+            "UPDATE worker_checks SET delivered_at=COALESCE(delivered_at,?) WHERE id=? AND worker_id=? AND completed_at IS NULL",
+            params![delivered_at, check_id_delivered, worker_id_delivered],
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(28);
+    let mut wait = Duration::from_millis(300);
+    let mut received_marked = false;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(2));
+        let detail = match relay.call(&exe_call).await {
+            Ok(detail) => detail,
+            Err(error) if error.status == StatusCode::CONFLICT => return Err(error),
+            Err(_) => continue,
+        };
+        let status = detail["call"]["status"].as_str().unwrap_or("queued");
+        if status == "received" && !received_marked {
+            received_marked = true;
+            let received_at = now();
+            let check_id_recv = check_id.to_owned();
+            let worker_id_recv = worker_id.to_owned();
+            let _ = user_db(state, user, false, move |c| {
+                c.execute(
+                    "UPDATE worker_checks SET received_at=COALESCE(received_at,?) WHERE id=? AND worker_id=?",
+                    params![received_at, check_id_recv, worker_id_recv],
+                )?;
+                Ok(())
+            })
+            .await;
+            continue;
+        }
+        if matches!(status, "succeeded" | "failed") {
+            let body = open_result(&relay, &identity, &envelope, &detail).await?;
+            let _ = relay.ack(&exe_call).await;
+            let payload = if status == "succeeded" {
+                let mut output = body.get("output").cloned().unwrap_or(Value::Null);
+                if let Some(map) = output.as_object_mut() {
+                    map.remove("tool");
+                }
+                output
+            } else {
+                let reason = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("diagnostics failed");
+                json!({
+                    "shell": { "status": "failed", "detail": reason },
+                    "browser": { "status": "not_checked", "detail": "browser_missing" },
+                    "desktop": { "status": "not_checked", "detail": "desktop_permissions" },
+                })
+            };
+            let serialized = serde_json::to_string(&payload).map_err(ApiError::internal)?;
+            let completed_at = now();
+            let check_id_done = check_id.to_owned();
+            let worker_id_done = worker_id.to_owned();
+            user_db(state, user, false, move |c| {
+                c.execute(
+                    "UPDATE worker_checks SET completed_at=?,result_json=?,received_at=COALESCE(received_at,?) WHERE id=? AND worker_id=? AND delivered_at IS NOT NULL AND completed_at IS NULL AND created_at>?",
+                    params![completed_at, serialized, completed_at, check_id_done, worker_id_done, completed_at - 30],
+                )?;
+                Ok(())
+            })
+            .await?;
+            return Ok(());
+        }
+        if matches!(status, "cancelled" | "expired" | "lost") {
+            let _ = relay.ack(&exe_call).await;
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// One driver pass. The hosted Controller runs it on a timer; a test runs it

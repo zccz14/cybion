@@ -10872,7 +10872,7 @@ async fn list_workers_tool_output(state: &AppState, user: &User) -> Result<Value
             });
             if let Some(address) = &worker.address {
                 view["address"] = json!(address);
-                view["executes"] = json!(["bash"]);
+                view["executes"] = json!(["bash", "browser_control", "computer_use", "view_image"]);
             }
             view
         })
@@ -11544,11 +11544,9 @@ fn enqueue_worker_call_tx(
     }
     let worker_id = record_id(worker_id)?;
     let snapshot=c.query_row("SELECT label,hostname,version,resource_json,status,last_seen_at,kind FROM workers WHERE deleted_at IS NULL AND id=?",[&worker_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?))).optional()?.ok_or_else(||ApiError::not_found("selected Worker not found"))?;
-    if snapshot.6 == "exe" && name != "bash" {
-        // An eXe client implements one verb, a shell. Refusing here keeps the
-        // model from reading a tool's absence as a device problem.
+    if snapshot.6 == "exe" && !exe::supports_tool(name) {
         return Err(ApiError::bad_request(format!(
-            "{name} is not available on an eXe device: it executes shell commands only, so use bash"
+            "{name} is not available on an eXe device"
         )));
     }
     let offline = snapshot.4 != "online"

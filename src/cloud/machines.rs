@@ -488,6 +488,22 @@ pub(super) async fn run_now(
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = record_id(&id)?;
+    let machine_worker: Option<String> = user_db(&state, &identity.user, false, {
+        let id = id.clone();
+        move |connection| {
+            Ok(connection
+                .query_row("SELECT worker_id FROM machines WHERE id=?", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        }
+    })
+    .await?;
+    if let Some(worker_id) = machine_worker
+        && let Err(error) = exe::refresh_for_dispatch(&state, &identity.user, &worker_id).await
+    {
+        tracing::warn!(error = %error.message, "eXe status re-probe before machine run deferred");
+    }
     user_db(&state, &identity.user, true, move |connection| {
         let machine: Option<(String, String, String)> = connection
             .query_row(
@@ -664,7 +680,31 @@ async fn tick(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) async fn process_user_for_test(state: &AppState, user: &User) -> Result<(), ApiError> {
+    process_user(state, user).await
+}
+
 async fn process_user(state: &AppState, user: &User) -> Result<(), ApiError> {
+    let due_exe_workers: Vec<String> = user_db(state, user, false, |connection| {
+        let at = now();
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT m.worker_id
+             FROM machines m JOIN workers w ON w.id=m.worker_id
+             WHERE m.enabled=1 AND w.kind='exe' AND w.deleted_at IS NULL
+               AND (COALESCE(m.last_run_at, 0) + m.interval_seconds) <= ?",
+        )?;
+        let rows = statement
+            .query_map([at], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .await?;
+    for worker_id in due_exe_workers {
+        if let Err(error) = exe::refresh_for_dispatch(state, user, &worker_id).await {
+            tracing::warn!(error = %error.message, "eXe status re-probe before scheduled machine run deferred");
+        }
+    }
     let effects = user_db(state, user, true, |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let effects = run_due_machines(&transaction)?;
@@ -809,6 +849,23 @@ fn offline_notice(
 /// be retryable, and re-checking at once would only burn turns.
 pub(super) async fn check_after_thread_turn(state: &AppState, user: &User, thread_id: &str) {
     let thread_id = thread_id.to_owned();
+    if let Ok(Some(worker_id)) = user_db(state, user, false, {
+        let thread_id = thread_id.clone();
+        move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT worker_id FROM machines WHERE thread_id=? AND enabled=1",
+                    [&thread_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        }
+    })
+    .await
+        && let Err(error) = exe::refresh_for_dispatch(state, user, &worker_id).await
+    {
+        tracing::warn!(error = %error.message, "eXe status re-probe before immediate machine check deferred");
+    }
     let checked = user_db(state, user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         run_machine_of_thread(&transaction, &thread_id)?;

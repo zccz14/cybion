@@ -2,9 +2,9 @@ import { test, expect, type Page } from "@playwright/test"
 
 const ADDRESS = "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9"
 const DEVICES = [
-  { worker_id: "exe-1", label: "客厅 Mac mini", address: "GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse", status: "online", last_seen_at: 1_770_000_000, platform: "macos", version: "0.6.3" },
-  { worker_id: "exe-2", label: "机房 Linux", address: "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", status: "offline", last_seen_at: null, platform: "linux", version: "0.6.3" },
-  { worker_id: "exe-3", label: "旧笔记本", address: "9xQeWvG816bUx9EPf7r1b1X5jEzj8m4j8m4j8m4j8m4j", status: "offline", last_seen_at: 1_760_000_000, platform: "windows", version: "0.6.2" },
+  { worker_id: "exe-1", label: "客厅 Mac mini", address: "GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse", status: "online", last_seen_at: 1_770_000_000, platform: "macos", version: "0.8.0" },
+  { worker_id: "exe-2", label: "机房 Linux", address: "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", status: "offline", last_seen_at: null, platform: "linux", version: "0.8.0" },
+  { worker_id: "exe-3", label: "旧笔记本", address: "9xQeWvG816bUx9EPf7r1b1X5jEzj8m4j8m4j8m4j8m4j", status: "offline", last_seen_at: 1_760_000_000, platform: "windows", version: "0.7.2" },
 ]
 const WORKER = { id: "worker-1", label: "MacMini", owner_user_id: "stable-owner", access: "owner", kind: "worker", status: "online", created_at: 1_770_000_000, last_seen_at: 1_770_000_000, version: "0.6.32", can_upgrade: false, upgrade_target: null, upgrade: null }
 
@@ -24,6 +24,25 @@ async function fixture(page: Page) {
       const device = { worker_id: `exe-${devices.length + 1}`, label: body.label ?? "eXe 设备", address: body.address, status: "online", last_seen_at: 1_770_000_100 }
       devices = [device, ...devices]
       return route.fulfill({ json: device })
+    }
+    if (path === "/api/workers/exe-1/check") {
+      if (request.method() === "POST") {
+        return route.fulfill({
+          json: {
+            id: "check-exe-1",
+            worker_id: "exe-1",
+            status: "completed",
+            created_at: 1_770_000_050,
+            completed_at: 1_770_000_051,
+            result: {
+              shell: { status: "ready", detail: "shell_ok" },
+              browser: { status: "not_checked", detail: "browser_installed" },
+              desktop: { status: "not_checked", detail: "desktop_permissions" },
+            },
+          },
+        })
+      }
+      return route.fulfill({ json: null })
     }
     if (path.startsWith("/api/workers/") && request.method() === "DELETE") {
       const id = path.split("/").at(-1)!
@@ -46,9 +65,12 @@ test("shows the account address, the trust command and every connected eXe devic
   await expect(card.getByText("在线", { exact: true })).toHaveCount(1)
   await expect(card.getByText("离线", { exact: true })).toHaveCount(2)
   await expect(card.getByText("从未上线", { exact: false })).toBeVisible()
-  // An eXe device is not a Worker: no upgrade, check or sharing controls.
+  // An eXe device handles its own upgrades and cannot be shared, but supports connection checks.
   await expect(card.getByRole("button", { name: "升级 Worker" })).toHaveCount(0)
   await expect(card.getByRole("button", { name: "共享访问" })).toHaveCount(0)
+  await card.getByRole("button", { name: "运行连接检查" }).first().click()
+  await card.getByRole("button", { name: "运行连接检查" }).nth(1).click()
+  await expect(card.getByText("命令执行已验证，可开始使用")).toBeVisible()
   await page.screenshot({ path: "test-results/exe-devices-desktop-zh.png", fullPage: true })
 })
 
@@ -85,7 +107,7 @@ test("stays readable in English, dark mode and a narrow viewport", async ({ page
   await page.getByRole("button", { name: "Language", exact: true }).click()
   await page.getByRole("button", { name: "Theme", exact: true }).click()
   const card = page.getByRole("region", { name: "eXe devices" })
-  await expect(card.getByText("An eXe device runs shell commands only", { exact: false })).toBeVisible()
+  await expect(card.getByText("An eXe device supports shell commands, browser control, desktop control, image reading, and connection checks", { exact: false })).toBeVisible()
   await expect(card.getByText(ADDRESS, { exact: true }).first()).toBeVisible()
   await page.screenshot({ path: "test-results/exe-devices-mobile-en-dark.png", fullPage: true })
 })
