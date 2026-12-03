@@ -4,8 +4,7 @@
 //! second code path through inference: it is the account's one endpoint —
 //! `https://norm.ntnl.io/v1` plus a Norm consumer key. Everything that calls an
 //! endpoint (Responses streaming, image generation, web search, audio
-//! transcription, request-cost settlement) reads that one row and keeps working
-//! unchanged.
+//! transcription) reads that one row and keeps working unchanged.
 //!
 //! The key is created on `norm.ntnl.io` by the user and pasted here, because
 //! Norm's management surface authenticates each request with a browser-held
