@@ -9561,6 +9561,25 @@ fn response_usage(response: &Value) -> (Option<i64>, Option<i64>, Option<i64>) {
     )
 }
 
+/// What the gateway says this call cost, when it says it inline.
+///
+/// Norm states the same amount in three places depending on the shape it
+/// answered in: inside `usage` when it stamped a terminal frame (or rendered
+/// the answer into another dialect), at the top level of a same-shape JSON
+/// body, and as `norm.fee_nanos` beside it. A gateway that carries the amount
+/// nowhere — a plain provider endpoint, an older console — leaves all three
+/// empty, and the asynchronous cost pass is what answers those, or never does.
+fn response_cost(response: &Value) -> Option<i64> {
+    [
+        "/usage/cost_usd_nanos",
+        "/cost_usd_nanos",
+        "/norm/fee_nanos",
+    ]
+    .iter()
+    .find_map(|pointer| response.pointer(pointer).and_then(Value::as_i64))
+    .filter(|cost| *cost >= 0)
+}
+
 #[allow(dead_code)]
 async fn responses_request(
     state: &AppState,
@@ -9769,6 +9788,7 @@ async fn send_responses_request(
                         None,
                         None,
                         None,
+                        None,
                         Some(error.message.as_str()),
                     )
                     .await;
@@ -9796,6 +9816,7 @@ async fn send_responses_request(
                         } else {
                             "failed"
                         },
+                        None,
                         None,
                         None,
                         None,
@@ -9848,6 +9869,7 @@ async fn send_responses_request(
                 None,
                 None,
                 None,
+                None,
                 response_id.as_deref(),
                 Some(error.message.as_str()),
             )
@@ -9889,6 +9911,7 @@ async fn send_responses_request(
                         None,
                         None,
                         None,
+                        None,
                         response_id.as_deref(),
                         Some(&error.message),
                     )
@@ -9927,6 +9950,7 @@ async fn send_responses_request(
                     None,
                     None,
                     None,
+                    None,
                     response_id.as_deref(),
                     Some(&error.message),
                 )
@@ -9947,6 +9971,7 @@ async fn send_responses_request(
                 spec,
                 id,
                 "failed",
+                None,
                 None,
                 None,
                 None,
@@ -9971,6 +9996,7 @@ async fn send_responses_request(
                 None,
                 None,
                 None,
+                None,
                 response_id.as_deref(),
                 Some(error.message.as_str()),
             )
@@ -9988,6 +10014,7 @@ async fn send_responses_request(
             input_tokens,
             output_tokens,
             cached_tokens,
+            response_cost(value),
             response_id.as_deref(),
             None,
         )
@@ -10227,6 +10254,10 @@ async fn begin_reasoning_audit(state: &AppState, spec: &AuditSpec) -> Result<i64
     .await
 }
 
+/// Closes one audit row. Tokens and the amount the response stated are written
+/// together: a gateway that states its cost inline is answered here and never
+/// enters the asynchronous cost scan, while a NULL amount leaves the row to
+/// that pass — which is the only answer for a gateway that states nothing.
 #[allow(clippy::too_many_arguments)]
 async fn finish_reasoning_audit(
     state: &AppState,
@@ -10236,6 +10267,7 @@ async fn finish_reasoning_audit(
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cached_tokens: Option<i64>,
+    cost_usd_nanos: Option<i64>,
     request_id: Option<&str>,
     error: Option<&str>,
 ) {
@@ -10247,7 +10279,8 @@ async fn finish_reasoning_audit(
         connection.execute(
             "UPDATE reasoning_audits
                  SET status=CASE WHEN status='cancelled' THEN status ELSE ? END,
-                     finished_at=?,input_tokens=?,output_tokens=?,cached_tokens=?,request_id=?,
+                     finished_at=?,input_tokens=?,output_tokens=?,cached_tokens=?,
+                     cost_usd_nanos=COALESCE(?,cost_usd_nanos),request_id=?,
                      error=CASE WHEN status='cancelled' THEN error ELSE ? END
                  WHERE id=?",
             params![
@@ -10256,6 +10289,7 @@ async fn finish_reasoning_audit(
                 input_tokens,
                 output_tokens,
                 cached_tokens,
+                cost_usd_nanos,
                 request_id,
                 error,
                 audit_id
@@ -15657,6 +15691,31 @@ mod tests {
             }
         }
         server.abort();
+    }
+
+    #[test]
+    fn a_response_states_its_own_cost_in_every_shape_a_gateway_answers_in() {
+        // A stamped terminal frame, and anything rendered into another dialect:
+        // the amount sits in `usage`, next to the tokens it was priced from.
+        assert_eq!(
+            response_cost(&json!({"usage":{"input_tokens":3,"cost_usd_nanos":4200}})),
+            Some(4200)
+        );
+        // A same-shape JSON body: at the top level, with the `norm` receipt.
+        assert_eq!(
+            response_cost(&json!({"cost_usd_nanos":4200,"norm":{"fee_nanos":4200}})),
+            Some(4200)
+        );
+        // A body that carries only the receipt still states what it cost.
+        assert_eq!(
+            response_cost(&json!({"usage":{"input_tokens":3},"norm":{"fee_nanos":4200}})),
+            Some(4200)
+        );
+        // A gateway that states nothing is left to the asynchronous pass.
+        assert_eq!(response_cost(&json!({"usage":{"input_tokens":3}})), None);
+        // An amount that is not an amount is not booked as one.
+        assert_eq!(response_cost(&json!({"cost_usd_nanos":-1})), None);
+        assert_eq!(response_cost(&json!({"cost_usd_nanos":"4200"})), None);
     }
 
     #[tokio::test]

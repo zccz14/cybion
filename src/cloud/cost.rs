@@ -1,11 +1,19 @@
 //! Reasoning-cost settlement.
 //!
-//! Every inference response carries the gateway's request ID, and a gateway
-//! that serves the request-cost contract answers what that call actually cost
+//! An inference response often states what it cost right in its body — Norm
+//! stamps `cost_usd_nanos` into the terminal frame of a stream and beside a
+//! same-shape JSON answer — and `send_responses_request` books that amount on
+//! the audit row as it closes it. This module is the answer for the rest: every
+//! inference response also carries the gateway's request ID, and a gateway that
+//! serves the request-cost contract answers what that call actually cost
 //! (`POST {base_url}/requests/query` with `{"ids":[...]}`). This worker asks
 //! per upstream, in batches, and books the amount on the audit row, so a
 //! Thread's cost is summed the same way its tokens are — from its own audit
 //! records, no second pricing of the same call anywhere in Cybion.
+//!
+//! The two paths never race: a row settles inline only when the response stated
+//! an amount, and the scan below only reads rows still holding NULL. The scan
+//! stays the only answer for a gateway that states nothing at all.
 //!
 //! Two things keep the pass honest rather than optimistic:
 //!

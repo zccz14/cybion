@@ -99,6 +99,21 @@ async fn seed_audit(state: &AppState, user: &User, thread: &str, request_id: &st
     .unwrap();
 }
 
+async fn audit_row(state: &AppState, user: &User, request_id: &str) -> i64 {
+    let request_id = request_id.to_owned();
+    user_db(state, user, false, move |connection| {
+        connection
+            .query_row(
+                "SELECT id FROM reasoning_audits WHERE request_id=?",
+                [request_id],
+                |row| row.get(0),
+            )
+            .map_err(ApiError::internal)
+    })
+    .await
+    .unwrap()
+}
+
 async fn read_cost(state: &AppState, user: &User, request_id: &str) -> (Option<i64>, i64) {
     let request_id = request_id.to_owned();
     user_db(state, user, false, move |connection| {
@@ -150,6 +165,73 @@ async fn a_pass_books_the_answered_amount_and_stops_asking() {
         gateway.queries.load(Ordering::SeqCst),
         1,
         "an answered amount is never asked for twice"
+    );
+}
+
+#[tokio::test]
+async fn an_amount_the_response_stated_is_booked_without_a_query() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "cost-inline").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    // The gateway would answer 999 for this ID. A response that states its own
+    // amount is the answer, not a hint: the row must never be asked about.
+    let (base_url, gateway) =
+        spawn_gateway(ledger(&[("req-inline", Some(999)), ("req-null", Some(7))])).await;
+    insert_upstream(&state, &user, "gateway", &base_url).await;
+    seed_audit(&state, &user, &thread.id, "req-inline").await;
+    seed_audit(&state, &user, &thread.id, "req-null").await;
+    let inline = audit_row(&state, &user, "req-inline").await;
+    let spec = AuditSpec {
+        user: user.clone(),
+        input_record_id: None,
+        thread_id: thread.id.clone(),
+        request_kind: "inference".to_owned(),
+        model: "fixture".to_owned(),
+        reasoning_effort: None,
+        idx_head: 0,
+        idx_tail: 0,
+    };
+
+    finish_reasoning_audit(
+        &state,
+        &spec,
+        inline,
+        "completed",
+        Some(3),
+        Some(1),
+        Some(0),
+        Some(4200),
+        Some("req-inline"),
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        read_cost(&state, &user, "req-inline").await,
+        (Some(4200), 0)
+    );
+
+    run_pass(&state).await.unwrap();
+
+    assert_eq!(
+        gateway.queries.load(Ordering::SeqCst),
+        1,
+        "only the row that stated nothing is asked about"
+    );
+    assert_eq!(
+        read_cost(&state, &user, "req-inline").await,
+        (Some(4200), 0),
+        "the stated amount is never overwritten by a later answer"
+    );
+    assert_eq!(read_cost(&state, &user, "req-null").await, (Some(7), 0));
+    assert_eq!(
+        read_thread_for(&state, &user, thread.id.clone())
+            .await
+            .unwrap()
+            .usage
+            .cost_usd_nanos,
+        4207,
+        "the Thread panel sums both paths off its own audit rows"
     );
 }
 
