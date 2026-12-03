@@ -39,7 +39,6 @@ mod admin_users;
 mod blocked;
 mod common_manuals;
 mod continuation;
-mod cost;
 mod exe;
 mod history;
 mod linkit_notifications;
@@ -511,7 +510,6 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
     tokio::spawn(stats::supervise(state.clone()));
     tokio::spawn(machines::supervise(state.clone()));
     tokio::spawn(exe::supervise(state.clone()));
-    tokio::spawn(cost::supervise(state.clone()));
     axum::serve(listener, app(state)).await?;
     Ok(())
 }
@@ -9561,14 +9559,14 @@ fn response_usage(response: &Value) -> (Option<i64>, Option<i64>, Option<i64>) {
     )
 }
 
-/// What the gateway says this call cost, when it says it inline.
+/// What the gateway says this call cost.
 ///
-/// Norm states the same amount in three places depending on the shape it
-/// answered in: inside `usage` when it stamped a terminal frame (or rendered
-/// the answer into another dialect), at the top level of a same-shape JSON
-/// body, and as `norm.fee_nanos` beside it. A gateway that carries the amount
-/// nowhere — a plain provider endpoint, an older console — leaves all three
-/// empty, and the asynchronous cost pass is what answers those, or never does.
+/// Norm states the amount in three places depending on the shape it answered
+/// in: inside `usage` when it stamped a terminal frame (or rendered the answer
+/// into another dialect), at the top level of a same-shape JSON body, and as
+/// `norm.fee_nanos` beside it. This is the whole answer — there is no second
+/// pass that asks later, so a response that states nothing leaves its audit row
+/// without an amount.
 fn response_cost(response: &Value) -> Option<i64> {
     [
         "/usage/cost_usd_nanos",
@@ -12303,10 +12301,6 @@ async fn worker_call_received(
 #[cfg(test)]
 #[path = "cloud_subthread_tests.rs"]
 mod subthread_tests;
-
-#[cfg(test)]
-#[path = "cloud_cost_tests.rs"]
-mod cost_tests;
 
 #[cfg(test)]
 #[path = "cloud_thread_usage_tests.rs"]
@@ -15716,6 +15710,75 @@ mod tests {
         // An amount that is not an amount is not booked as one.
         assert_eq!(response_cost(&json!({"cost_usd_nanos":-1})), None);
         assert_eq!(response_cost(&json!({"cost_usd_nanos":"4200"})), None);
+    }
+
+    #[tokio::test]
+    async fn the_amount_a_response_stated_is_the_amount_the_panel_sums() {
+        let (_root, state) = test_state();
+        let user = user_for_subject(&state, "cost-inline").unwrap();
+        let thread = create_test_thread(&state, &user).await;
+        let spec = AuditSpec {
+            user: user.clone(),
+            input_record_id: None,
+            thread_id: thread.id.clone(),
+            request_kind: "inference".to_owned(),
+            model: "fixture".to_owned(),
+            reasoning_effort: None,
+            idx_head: 0,
+            idx_tail: 0,
+        };
+        let audit_id = begin_reasoning_audit(&state, &spec).await.unwrap();
+
+        // The shape a streamed Responses answer closes with.
+        let stated = response_cost(&json!({"usage":{"input_tokens":3,"cost_usd_nanos":4200}}));
+        finish_reasoning_audit(
+            &state,
+            &spec,
+            audit_id,
+            "completed",
+            Some(3),
+            Some(1),
+            Some(0),
+            stated,
+            Some("req-inline"),
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            read_thread_for(&state, &user, thread.id.clone())
+                .await
+                .unwrap()
+                .usage
+                .cost_usd_nanos,
+            4200,
+            "the amount the response stated is the amount the Thread adds up"
+        );
+        // A response that states nothing leaves the row without an amount; no
+        // later pass fills it in.
+        let silent = begin_reasoning_audit(&state, &spec).await.unwrap();
+        finish_reasoning_audit(
+            &state,
+            &spec,
+            silent,
+            "completed",
+            Some(3),
+            Some(1),
+            Some(0),
+            response_cost(&json!({"usage":{"input_tokens":3}})),
+            Some("req-silent"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            read_thread_for(&state, &user, thread.id.clone())
+                .await
+                .unwrap()
+                .usage
+                .cost_usd_nanos,
+            4200,
+            "an unstated amount is never invented"
+        );
     }
 
     #[tokio::test]

@@ -116,8 +116,8 @@ fn read_spend(connection: &Connection, thread_id: &str) -> Result<Spend, ApiErro
     // The same aggregate `THREAD_USAGE_SELECT` computes for the UI, narrowed to
     // one Thread: an index scan over this Thread's audits, cheaper than the
     // context estimate the very same request already pays for. Recomputed, never
-    // carried forward from the previous tail: cost settles asynchronously, so a
-    // running total would miss a settlement that landed after it was written.
+    // carried forward from the previous tail: the audit rows behind it keep
+    // changing while their requests run, so a running total would go stale.
     let usage = connection.query_row(
         "SELECT COUNT(*),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),
                 COALESCE(SUM(cached_tokens),0),COALESCE(SUM(cost_usd_nanos),0),

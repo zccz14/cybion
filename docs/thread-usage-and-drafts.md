@@ -21,13 +21,12 @@ creation, retries, and failed/cancelled requests with reported usage. Request
 status is not a substitute for whether Tokens were consumed. Each audit row is
 counted once; updating its streaming/final state does not add a second copy.
 This is reported usage, not a billing estimate. The same reported numbers, plus
-`cost_usd_nanos` once the upstream settles it, are what the Thread reads about
+the `cost_usd_nanos` each answer states, are what the Thread reads about
 itself: the request tail aggregates this Thread's audits on every inference
 request and renders one line from them (see
 [The request tail](context.md#what-the-tail-says)). Nothing is stored a second
 time — no rollup table, no triggers to keep in step — because the aggregate is
-cheap and because a stored total would have to be corrected every time a
-settlement lands late.
+cheap and because the rows behind it keep changing while their requests run.
 
 The conversation header separately shows the latest context: the input Tokens of
 the most recent inference request (`context_tokens`) against the effective
@@ -140,15 +139,14 @@ so no existing Thread changes behavior.
 The limit is checked once per inference attempt, inside the request loop and
 before the context compiles — a Thread that cannot afford another request
 freezes no request tail for one and spends nothing on the compaction that would
-otherwise shrink its context first. Only **settled** cost counts
-(`SUM(reasoning_audits.cost_usd_nanos)`), so an unanswered request is never
-treated as free; the practical bound is therefore one request wide, and an
-upstream that never answers `POST /requests/query` never settles an amount and
-never trips the limit.
+otherwise shrink its context first. Only a cost an answer actually stated
+counts (`SUM(reasoning_audits.cost_usd_nanos)`), so a request still running is
+never treated as free; the practical bound is therefore one request wide, and a
+response that states no amount never trips the limit.
 
 Reaching it stops the turn without an error: the Thread is marked `blocked` (the
-same axis `block_thread` uses) and a `system` activity record states the settled
-amount, the limit, and how to continue. Only the user's next message clears the
+same axis `block_thread` uses) and a `system` activity record states the amount,
+the limit, and how to continue. Only the user's next message clears the
 block, exactly as for a model-declared block; the gate then fires again unless
 the limit was raised. `blocked=1` is written conditionally, so resuming a
 running Thread after a Controller restart does not stack a second record.
