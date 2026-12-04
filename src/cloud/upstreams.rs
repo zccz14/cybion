@@ -185,7 +185,7 @@ pub(super) struct UpstreamSourceCatalogView {
 /// The web-search sources each of this account's own upstreams serves. A
 /// Thread setting offers exactly these, so an offered choice is always one the
 /// call can reach.
-pub(super) async fn search_sources(
+pub(super) async fn search_models(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
 ) -> Result<Json<UpstreamSearchSourcesView>, ApiError> {
@@ -198,7 +198,7 @@ pub(super) async fn search_sources(
     let catalogs = futures_util::future::join_all(upstreams.iter().map(|upstream| {
         let state = state.clone();
         async move {
-            match fetch_search_sources(&state, upstream).await {
+            match fetch_search_models(&state, upstream).await {
                 Ok(sources) => UpstreamSourceCatalogView {
                     name: upstream.name.clone(),
                     sources,
@@ -220,7 +220,7 @@ pub(super) async fn search_sources(
 
 /// Reads the sources an upstream reports for this account. An upstream that
 /// does not serve the endpoint offers nothing and its error says why.
-async fn fetch_search_sources(
+async fn fetch_search_models(
     state: &AppState,
     upstream: &Upstream,
 ) -> Result<Vec<String>, ApiError> {

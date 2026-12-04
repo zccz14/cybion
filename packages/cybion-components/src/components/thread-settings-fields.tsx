@@ -25,7 +25,7 @@ const FOLLOW_DEFAULT = "\u0000default"
 const beforeDefaults: ThreadSettings = {
   model: "", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: FALLBACK_CONTEXT_BUDGET, minimal_mode: false,
-  image_generation_model: "", audio_transcription_model: null, search_source: null,
+  image_generation_model: "", audio_transcription_model: null, search_model: null,
   max_loaded_manuals: FALLBACK_LOADED_MANUALS, initial_manual_ids: [], budget_usd_nanos: 0,
 }
 
@@ -67,7 +67,7 @@ export function ThreadSettingsFields({
   const models = useUpstreamModels()
   const imageModels = useUpstreamModels("image")
   const audioModels = useUpstreamModels("sst")
-  const searchSources = useUpstreamSearchSources()
+  const searchModels = useUpstreamSearchSources()
   const manualChoices = useManualChoices()
   const fallback = defaults.data ? threadSettingsFromDefaults(defaults.data) : beforeDefaults
   const text = (key: CopyKey) => mode === "defaults" ? defaultsHints[key]?.[language] ?? copyFor(language, key) : copyFor(language, key)
@@ -187,17 +187,17 @@ export function ThreadSettingsFields({
       <p className="text-xs text-muted-foreground">{copyFor(language, "minimalModeHint")}</p>
     </div>
     <div className="flex shrink-0 flex-col gap-2">
-      <Label>{copyFor(language, "searchSource")}</Label>
+      <Label>{copyFor(language, "searchModel")}</Label>
       {/* The options are the sources this Thread's own channel serves, read from
           the upstream itself: an offered source is one its call can reach. */}
-      <Select value={value.search_source === null ? FOLLOW_DEFAULT : value.search_source} onValueChange={(next) => set("search_source", next === FOLLOW_DEFAULT ? null : next)} disabled={disabled}>
-        <SelectTrigger className="w-full" aria-label={copyFor(language, "searchSource")}><SelectValue /></SelectTrigger>
+      <Select value={value.search_model === null ? FOLLOW_DEFAULT : value.search_model} onValueChange={(next) => set("search_model", next === FOLLOW_DEFAULT ? null : next)} disabled={disabled}>
+        <SelectTrigger className="w-full" aria-label={copyFor(language, "searchModel")}><SelectValue /></SelectTrigger>
         <SelectContent><SelectGroup>
-          {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "searchSourceDefault")} (${fallback.search_source ?? ""})`}</SelectItem>}
-          {searchSourceOptions(searchSources.data?.upstreams, [value.search_source, fallback.search_source]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+          {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "searchModelDefault")} (${fallback.search_model ?? ""})`}</SelectItem>}
+          {searchModelOptions(searchModels.data?.upstreams, [value.search_model, fallback.search_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
         </SelectGroup></SelectContent>
       </Select>
-      <p className="text-xs text-muted-foreground">{copyFor(language, "searchSourceHint")}</p>
+      <p className="text-xs text-muted-foreground">{copyFor(language, "searchModelHint")}</p>
     </div>
     <div className="flex shrink-0 flex-col gap-2">
       <Label>{copyFor(language, "audioTranscription")}</Label>
@@ -234,7 +234,7 @@ export type { ReasoningEffort }
 
 /// Search sources the upstream serving this Thread offers, plus any the current
 /// values already name so a saved choice stays selectable before the catalog lands.
-function searchSourceOptions(
+function searchModelOptions(
   upstreams: UpstreamSourceCatalog[] | undefined,
   selected: (string | null)[],
 ) {
