@@ -98,7 +98,7 @@ const copy = {
   audioTranscriptionDefault: { en: "Follow default", zh: "跟随默认" },
   audioTranscriptionDisabled: { en: "Disabled", zh: "关闭" },
   searchModel: { en: "Web search model", zh: "搜索模型" },
-  searchModelHint: { en: "Which search model this thread asks its channel for when it searches the web; the options are the search models that channel actually serves.", zh: "该线程联网搜索时向所走渠道请求的搜索模型；可选项就是这条渠道实际提供的型号。" },
+  searchModelHint: { en: "The search model this thread asks its channel for: deepseek-search runs a search engine directly, openai-search wraps a host model's web_search tool.", zh: "该线程联网搜索时向所走渠道请求的搜索模型：deepseek-search 直连搜索引擎，openai-search 由上游的宿主模型 + web_search 工具包出来。" },
   searchModelDefault: { en: "Follow default", zh: "跟随默认" },
   recordAudio: { en: "Record voice", zh: "录制语音" },
   stopRecording: { en: "Stop recording", zh: "结束录音" },

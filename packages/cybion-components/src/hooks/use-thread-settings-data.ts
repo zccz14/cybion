@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 
-import type { Thread, ThreadDefaults, UpstreamModels, UpstreamSearchSources } from "../api"
+import type { Thread, ThreadDefaults, UpstreamModels } from "../api"
 import type { ManualChoice } from "../lib/model-catalog"
 import { useCybion } from "../provider"
 
@@ -20,16 +20,6 @@ export function useUpstreamModels(kind?: "image" | "sst") {
   })
 }
 
-/** The web-search sources each of this account's own upstreams serves. */
-export function useUpstreamSearchSources() {
-  const { client } = useCybion()
-  return useQuery({
-    queryKey: ["upstream-search-sources"],
-    queryFn: ({ signal }) => client.request<UpstreamSearchSources>("/api/integrations/upstreams/search-sources", { signal }),
-    staleTime: 5 * 60 * 1000,
-    retry: false,
-  })
-}
 
 /** The Manuals a picker may name; their bodies stay on the Manuals page. */
 export function useManualChoices() {

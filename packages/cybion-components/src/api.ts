@@ -53,8 +53,6 @@ export type ThreadDefaults = {
 
 export type UpstreamCatalog = { name: string; models: string[]; error: string | null }
 export type UpstreamModels = { upstreams: UpstreamCatalog[] }
-export type UpstreamSourceCatalog = { name: string; sources: string[]; error: string | null }
-export type UpstreamSearchSources = { upstreams: UpstreamSourceCatalog[] }
 
 export type ThreadPatch = Partial<Pick<Thread,
   "title" | "model" | "reasoning_effort" | "service_tier_fast" |
@@ -184,10 +182,6 @@ export class CybionThreadClient {
 
   deleteThread(id: string) {
     return this.request<void>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" })
-  }
-
-  searchModels() {
-    return this.request<UpstreamSearchSources>("/api/integrations/upstreams/search-sources")
   }
 
   modelCatalog(kind?: "image" | "sst") {

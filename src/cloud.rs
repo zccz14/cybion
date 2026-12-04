@@ -1162,10 +1162,6 @@ fn app(state: AppState) -> Router {
             get(experimental_features).put(update_experimental_features),
         )
         .route("/api/integrations/upstreams/models", get(upstreams::models))
-        .route(
-            "/api/integrations/upstreams/search-sources",
-            get(upstreams::search_models),
-        )
         .route("/api/integrations/norm", get(norm::read).put(norm::update))
         .route(
             "/api/integrations/linkit",
