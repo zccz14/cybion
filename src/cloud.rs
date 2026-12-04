@@ -4525,10 +4525,18 @@ fn settings_for_new_thread(
     preset: Option<&str>,
 ) -> Result<ThreadDefaults, ApiError> {
     match preset {
+        // 指名内置那条等于没指名：它本来就是默认。
+        Some(DEFAULT_PRESET_NAME) | None => load_thread_defaults(connection),
         Some(name) => load_thread_preset(connection, name),
-        None => load_thread_defaults(connection),
     }
 }
+
+/// 账户默认配置在内置名下露面：它就是「没有指名预设的线程会拿到什么」。
+/// 放进同一张取单里，改它、读它、把它当预设用，都只有一条路。
+const DEFAULT_PRESET_NAME: &str = "default";
+/// 内置那条的 `use_when`：模型读预设取单时会看到它，所以它照条件写。
+const DEFAULT_PRESET_USE_WHEN: &str =
+    "The account default: every Thread that names no preset starts here.";
 
 /// One saved settings snapshot, with how many Threads were started from it.
 #[derive(Clone, Debug, Serialize)]
@@ -4538,6 +4546,23 @@ struct ThreadPresetView {
     use_when: String,
     settings: ThreadDefaults,
     thread_count: i64,
+    /// true = 内置的账户默认配置（`default`）：能改，不能删、不能改名。
+    builtin: bool,
+}
+
+/// 内置那条：设置就是账户默认，计数是「没有指名预设的线程」有多少条。
+fn default_preset_view(connection: &Connection) -> Result<ThreadPresetView, ApiError> {
+    Ok(ThreadPresetView {
+        name: DEFAULT_PRESET_NAME.to_owned(),
+        use_when: DEFAULT_PRESET_USE_WHEN.to_owned(),
+        settings: load_thread_defaults(connection)?,
+        thread_count: connection.query_row(
+            "SELECT COUNT(*) FROM threads WHERE preset_name IS NULL",
+            [],
+            |row| row.get(0),
+        )?,
+        builtin: true,
+    })
 }
 
 fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>, ApiError> {
@@ -4555,16 +4580,21 @@ fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|(name, use_when, settings, thread_count)| {
-            Ok(ThreadPresetView {
-                name,
-                use_when,
-                settings: serde_json::from_str(&settings).map_err(|_| unreadable_preset())?,
-                thread_count,
+    let mut views = vec![default_preset_view(connection)?];
+    views.extend(
+        rows.into_iter()
+            .map(|(name, use_when, settings, thread_count)| {
+                Ok(ThreadPresetView {
+                    name,
+                    use_when,
+                    settings: serde_json::from_str(&settings).map_err(|_| unreadable_preset())?,
+                    thread_count,
+                    builtin: false,
+                })
             })
-        })
-        .collect()
+            .collect::<Result<Vec<_>, ApiError>>()?,
+    );
+    Ok(views)
 }
 
 async fn list_thread_presets(
@@ -4591,7 +4621,16 @@ async fn update_thread_preset(
     };
     let use_when = thread_preset_use_when(&input.use_when)?;
     let settings = validate_thread_defaults(input.settings)?;
-    user_db(&state, &identity.user, true, move |connection| {
+    // `default` 不是一张快照，它就是账户默认本身：改它等于改默认配置，改名与
+    // 使用说明对它没有意义。
+    if current == DEFAULT_PRESET_NAME {
+        user_db(&state, &identity.user, true, move |connection| {
+            write_thread_defaults(connection, &settings)?;
+            default_preset_view(connection).map(Json)
+        })
+        .await
+    } else {
+        user_db(&state, &identity.user, true, move |connection| {
         let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1)",
@@ -4641,10 +4680,12 @@ async fn update_thread_preset(
             name: target,
             use_when,
             settings,
+            builtin: false,
         })
     })
     .await
     .map(Json)
+    }
 }
 
 async fn delete_thread_preset(
@@ -4653,6 +4694,11 @@ async fn delete_thread_preset(
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let name = thread_preset_name(&name)?;
+    if name == DEFAULT_PRESET_NAME {
+        return Err(ApiError::bad_request(
+            "the default preset is the account default; edit it instead of deleting it",
+        ));
+    }
     user_db(&state, &identity.user, true, move |connection| {
         let removed = connection.execute("DELETE FROM thread_presets WHERE name=?1", [&name])?;
         if removed == 0 {
@@ -4664,6 +4710,31 @@ async fn delete_thread_preset(
     .map(Json)
 }
 
+/// 账户默认只有一张，写它的 SQL 也只有这一份：预设页里那条 `default` 走的是同一个函数。
+fn write_thread_defaults(
+    connection: &Connection,
+    defaults: &ThreadDefaults,
+) -> Result<(), ApiError> {
+    connection.execute(
+        "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_model,initial_manual_ids,budget_usd_nanos) VALUES(1,?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET model=excluded.model,reasoning_effort=excluded.reasoning_effort,service_tier_fast=excluded.service_tier_fast,context_budget_tokens=excluded.context_budget_tokens,minimal_mode=excluded.minimal_mode,image_generation_model=excluded.image_generation_model,max_loaded_manuals=excluded.max_loaded_manuals,audio_transcription_model=excluded.audio_transcription_model,search_model=excluded.search_model,initial_manual_ids=excluded.initial_manual_ids,budget_usd_nanos=excluded.budget_usd_nanos",
+        params![
+            defaults.model,
+            defaults.reasoning_effort,
+            defaults.service_tier_fast,
+            defaults.context_budget_tokens,
+            defaults.minimal_mode,
+            defaults.image_generation_model,
+            defaults.max_loaded_manuals,
+            defaults.audio_transcription_model,
+            defaults.search_model,
+            manual_loads::encode_initial_ids(&defaults.initial_manual_ids),
+            defaults.budget_usd_nanos
+        ],
+    )?;
+    Ok(())
+}
+
 async fn update_thread_defaults(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
@@ -4671,23 +4742,7 @@ async fn update_thread_defaults(
 ) -> Result<Json<ThreadDefaults>, ApiError> {
     let defaults = validate_thread_defaults(input)?;
     user_db(&state, &identity.user, true, move |connection| {
-        connection.execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_model,initial_manual_ids,budget_usd_nanos) VALUES(1,?,?,?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(id) DO UPDATE SET model=excluded.model,reasoning_effort=excluded.reasoning_effort,service_tier_fast=excluded.service_tier_fast,context_budget_tokens=excluded.context_budget_tokens,minimal_mode=excluded.minimal_mode,image_generation_model=excluded.image_generation_model,max_loaded_manuals=excluded.max_loaded_manuals,audio_transcription_model=excluded.audio_transcription_model,search_model=excluded.search_model,initial_manual_ids=excluded.initial_manual_ids,budget_usd_nanos=excluded.budget_usd_nanos",
-            params![
-                defaults.model,
-                defaults.reasoning_effort,
-                defaults.service_tier_fast,
-                defaults.context_budget_tokens,
-                defaults.minimal_mode,
-                defaults.image_generation_model,
-                defaults.max_loaded_manuals,
-                defaults.audio_transcription_model,
-                defaults.search_model,
-                manual_loads::encode_initial_ids(&defaults.initial_manual_ids),
-                defaults.budget_usd_nanos
-            ],
-        )?;
+        write_thread_defaults(connection, &defaults)?;
         Ok(defaults)
     })
     .await

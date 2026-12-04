@@ -42,6 +42,8 @@ const copy = {
     loadFailed: "Could not load presets",
     writeFailed: "Could not save the preset",
     retry: "Retry",
+    defaultName: "Default (account)",
+    defaultEdit: "Edit the account default",
   },
   zh: {
     title: "线程预设",
@@ -69,6 +71,8 @@ const copy = {
     loadFailed: "预设列表读不到",
     writeFailed: "预设没有保存成功",
     retry: "重试",
+    defaultName: "默认配置（账户）",
+    defaultEdit: "编辑账户默认配置",
   },
 } as const
 
@@ -126,15 +130,18 @@ export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; 
           <p className="mt-1 text-sm leading-6 text-muted-foreground">{t.emptyHint}</p>
         </div>}
         {list.presets.length > 0 && <ul className="divide-y rounded-md border">
-          {list.presets.map((preset) => <li key={preset.name} className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center">
+          {list.presets.map((preset) => {
+            // `default` 就是账户默认本身：它能改，但没有「删掉」「以它起线程」这两件事。
+            const builtin = preset.name === "default"
+            return <li key={preset.name} className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center">
             <div className="min-w-0 flex-1">
-              <p className="truncate font-mono text-sm font-medium">{preset.name}</p>
+              <p className="truncate font-mono text-sm font-medium">{builtin ? t.defaultName : preset.name}</p>
               <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
                 {preset.use_when} · {summary(preset, t.manuals, t.noManuals)} · {t.usage.replace("{count}", String(preset.thread_count))}
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              {confirming === preset.name
+              {builtin ? null : confirming === preset.name
                 ? <>
                     <Button size="sm" variant="destructive" disabled={editor.removing} onClick={() => { editor.remove(preset.name); setConfirming(null) }}>
                       {editor.removing ? <Spinner /> : <Trash2Icon data-icon="inline-start" />}{t.delete}
@@ -142,10 +149,10 @@ export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; 
                     <Button size="sm" variant="ghost" onClick={() => setConfirming(null)}>{t.cancel}</Button>
                   </>
                 : <Button size="sm" variant="ghost" aria-label={`${t.delete} ${preset.name}`} onClick={() => setConfirming(preset.name)}><Trash2Icon /></Button>}
-              <Button size="sm" variant="outline" onClick={() => navigate("/threads/new", { state: { preset: preset.name } })}>{t.start}</Button>
-              <Button size="sm" variant="outline" onClick={() => editor.openEdit(preset)}>{t.edit}</Button>
+              {builtin ? null : <Button size="sm" variant="outline" onClick={() => navigate("/threads/new", { state: { preset: preset.name } })}>{t.start}</Button>}
+              <Button size="sm" variant="outline" onClick={() => editor.openEdit(preset)} aria-label={builtin ? t.defaultEdit : undefined}>{t.edit}</Button>
             </div>
-          </li>)}
+          </li>})}
         </ul>}
         {editor.failure && <Alert>
           <AlertTitle>{t.writeFailed}</AlertTitle>
@@ -160,11 +167,11 @@ export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; 
     <Dialog open={editor.draft !== null} onOpenChange={(open) => { if (!open) editor.close() }}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{editor.draft?.created === false ? t.editPreset : t.newPreset}</DialogTitle>
+          <DialogTitle>{editor.draft?.original === "default" ? t.defaultName : editor.draft?.created === false ? t.editPreset : t.newPreset}</DialogTitle>
           <DialogDescription>{t.description}</DialogDescription>
         </DialogHeader>
         {editor.draft && <div className="flex max-h-[60vh] flex-col gap-5 overflow-y-auto pr-1">
-          <FieldGroup>
+          {editor.draft.original === "default" ? null : <FieldGroup>
             <Field>
               <FieldLabel htmlFor="thread-preset-name">{t.name}</FieldLabel>
               <Input
@@ -187,7 +194,7 @@ export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; 
               />
               <FieldDescription>{editor.useWhenInvalid ? t.useWhenInvalid : t.useWhenHint}</FieldDescription>
             </Field>
-          </FieldGroup>
+          </FieldGroup>}
           <FieldGroup>
             <ThreadSettingsFields
               mode="defaults"

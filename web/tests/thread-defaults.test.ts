@@ -74,10 +74,10 @@ test("the schema carries one converter per source and one writer per target", ()
 })
 
 test("the defaults card keeps no settings algorithm of its own", () => {
-  // 读取、草稿、脏检查、PUT 负载都在包里的钩子里：宿主这张卡片只排版。
-  assert.match(source, /const form = useThreadDefaultsForm\(\{ queryKey: \["thread-defaults"/)
-  assert.match(source, /form\.canSave/)
-  assert.match(source, /form\.save\(\)/)
+  // 默认配置的表单已经搬到「线程预设」页的内置 default 上：宿主这张卡片只剩一个入口，
+  // 读取、草稿、脏检查、PUT 负载依旧全在包里的钩子里。
+  assert.match(source, /navigate\("\/presets"\)/)
+  assert.doesNotMatch(source, /const form = useThreadDefaultsForm\(/)
   for (const algorithm of ["threadSettingsDefaults", "sameThreadSettings", "threadSettingsFromDefaults", "threadSettingsFromThread", "threadSettingsPatch", "budgetTooLarge", "defaultsChanged"]) {
     assert.doesNotMatch(source, new RegExp(`\\b${algorithm}\\b`), `${algorithm} belongs inside the package`)
   }

@@ -558,6 +558,8 @@ const copy = {
     systemConfigurationDescription: "Administrator-only global settings for all users' upstream requests.",
     threadDefaults: "New thread defaults",
     presets: "Thread presets",
+    threadDefaultsMoved: "The account default now lives in Thread presets, as the built-in “default” preset: one form for the same schema.",
+    threadDefaultsOpenPresets: "Open Thread presets",
     toolListPresets: "List Thread presets",
     presetsDescription: "A saved answer to \"how should this Thread be built\": model, endpoint, reasoning effort, the Manuals it opens with, the caps it runs under. A Thread keeps a copy of what it was given, so editing or deleting a preset never reaches a Thread that already exists.",
     presetSaveFromDefaults: "Save defaults as a preset",
@@ -862,6 +864,8 @@ const copy = {
     systemConfigurationDescription: "仅管理员可修改，影响所有用户的上游请求。",
     threadDefaults: "新线程默认设置",
     presets: "线程预设",
+    threadDefaultsMoved: "账户默认配置已经收进「线程预设」，就是内置的那条 default：同一个 schema 只有一份表单。",
+    threadDefaultsOpenPresets: "打开线程预设",
     toolListPresets: "列出线程预设",
     presetsDescription: "把「这条线程该怎么配」预先存好：模型、端点、推理强度、开场要加载的手册、各项上限。线程创建时会留一份副本，所以改预设、删预设都不会影响已经存在的线程。",
     presetSaveFromDefaults: "把默认设置存为预设",
@@ -2620,27 +2624,15 @@ function ThreadPresetsPage({ sdk }: { sdk: AuthMiniApi }) {
   </Page>
 }
 
-function ThreadDefaultsCard({ sdk }: { sdk: AuthMiniApi }) {
-  const { t, language } = useUi()
+function ThreadDefaultsCard({ sdk: _sdk }: { sdk: AuthMiniApi }) {
+  const { t } = useUi()
   const navigate = useNavigate()
-  // 读取、草稿、脏检查、PUT 负载全部在包里：这张卡片只负责排版和文案。
-  const form = useThreadDefaultsForm({ queryKey: ["thread-defaults", sdk.session.getState().sessionId] })
-  const value = form.value
+  // 默认配置只有一份表单，放在「线程预设」页的那条 `default` 上：这里只留入口，
+  // 免得同一个 schema 有两处编辑面、两处文案。
   return <Card>
-    <CardHeader><CardTitle>{t("threadDefaults")}</CardTitle><CardDescription>{t("threadDefaultsDescription")}</CardDescription></CardHeader>
+    <CardHeader><CardTitle>{t("threadDefaults")}</CardTitle><CardDescription>{t("threadDefaultsMoved")}</CardDescription></CardHeader>
     <CardContent>
-      {form.error && <RequestError error={form.error} onRetry={form.retry} />}
-      {form.loading && <div className="flex flex-col gap-4"><Skeleton className="h-14" /><Skeleton className="h-14" /><Skeleton className="h-9 w-36" /></div>}
-      {value && <form className="flex max-w-xl flex-col gap-5" onSubmit={(event) => { event.preventDefault(); form.save() }}>
-        <FieldGroup>
-          <ThreadSettingsFields mode="defaults" idPrefix="default-thread" value={value} onChange={form.onChange} language={language} disabled={form.pending} />
-        </FieldGroup>
-        <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!form.canSave}>{form.pending ? <Spinner /> : <CheckIcon data-icon="inline-start" />}{form.pending ? t("savingDefaults") : t("saveDefaults")}</Button>
-          <Button type="button" variant="outline" disabled={!value} onClick={() => navigate("/presets", { state: { presetSeed: value } })}>{t("presetSaveFromDefaults")}</Button>
-          <p role="status" className="text-sm text-muted-foreground">{form.saved && t("defaultsSaved")}</p>
-        </div>
-      </form>}
+      <Button onClick={() => navigate("/presets")}>{t("threadDefaultsOpenPresets")}</Button>
     </CardContent>
   </Card>
 }

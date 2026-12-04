@@ -126,8 +126,10 @@ test("thread settings are one form control the three surfaces render", () => {
   // 三个界面都是同一个控件，而每个界面的数据流由包里的钩子拥有：宿主只把关卡
   // 的值递进去，不比较、不拼负载。
   assert.match(source, /<ThreadSettingsPopover value=\{value\} onChange=\{edit\}/)
-  assert.match(source, /<ThreadSettingsFields mode="defaults" idPrefix="default-thread" value=\{value\} onChange=\{form\.onChange\}/)
-  assert.match(source, /const form = useThreadDefaultsForm\(/)
+  // 账户默认那一面已经收进「线程预设」页（内置的 default），宿主这里只剩一个入口：
+  // 同一个 schema 不再有第二份表单。
+  assert.match(source, /navigate\("\/presets"\)/)
+  assert.match(source, /threadDefaultsOpenPresets/)
   assert.match(source, /const settings = useNewThreadSettings\(/)
   // 宿主不再自己转值、比较或拼负载——这些算法签名也不在公开面上。
   assert.doesNotMatch(source, /threadSettings(FromThread|FromDefaults|ForNewThread|Defaults|Patch|Overrides)\(/)
