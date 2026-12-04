@@ -1791,3 +1791,74 @@ fn presets_saved_before_the_rename_still_decode() {
     assert!(current.contains("\"search_model\""));
     assert!(!current.contains("\"search_source\""));
 }
+
+/// 线上真实形状：预置是端点并入模型名之前存的，`upstream_id` 今天已经不在结构体
+/// 里。读侧得把它当历史忽略——一条旧预置不该让整张预设列表变成 500。
+#[test]
+fn presets_saved_with_a_dropped_field_still_decode() {
+    let legacy = r#"{"model":"gpt-6.2-astra","upstream_id":"01a0fc24-2f21-7671-bdbe-8e071d8be2a1","reasoning_effort":"max","service_tier_fast":false,"context_budget_tokens":400000,"minimal_mode":false,"image_generation_model":"gpt-image-2.5-sunburst","max_loaded_manuals":12,"initial_manual_ids":["2b7b2b90-00a7-4c92-8b10-bee31b246e3a"],"audio_transcription_model":"qwen-audio-3.0-asr-flash","budget_usd_nanos":0}"#;
+    let decoded = decode_stored_defaults(legacy).expect("带已经删掉的键也要读得出来");
+    assert_eq!(decoded.model, "gpt-6.2-astra");
+    assert_eq!(decoded.reasoning_effort, "max");
+    assert_eq!(decoded.context_budget_tokens, 400_000);
+    assert_eq!(decoded.image_generation_model, "gpt-image-2.5-sunburst");
+    assert_eq!(
+        decoded.initial_manual_ids,
+        vec!["2b7b2b90-00a7-4c92-8b10-bee31b246e3a"]
+    );
+    assert_eq!(
+        decoded.audio_transcription_model.as_deref(),
+        Some("qwen-audio-3.0-asr-flash")
+    );
+    // 写回去只有今天的字段：用户改一次，库里的老键就跟着消退。
+    let rewritten = serde_json::to_string(&decoded).unwrap();
+    assert!(!rewritten.contains("upstream_id"));
+
+    // 严格留给写入侧：请求里拼错的字段仍然是错，不是被悄悄丢掉。
+    assert!(serde_json::from_str::<ThreadDefaults>(legacy).is_err());
+
+    // 改过名的旧键仍旧说话：忽略的是删掉的字段，不是旧名字。
+    let renamed = r#"{"model":"deepseek-flash","search_source":"openai","reasoning_effort":"medium","service_tier_fast":false,"audio_transcription_model":null}"#;
+    assert_eq!(
+        decode_stored_defaults(renamed)
+            .unwrap()
+            .search_model
+            .as_deref(),
+        Some("openai")
+    );
+}
+
+/// 列表读的是整张表，所以一条旧行就够打挂整页。这条用例把库里的形状按老版本写好，
+/// 再走一遍页面走的那条路：取单要成功，且那条旧预置的设置原样还在。
+#[tokio::test]
+async fn a_preset_saved_before_a_field_was_dropped_still_lists() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "legacy-preset-owner").unwrap();
+    let legacy = r#"{"model":"gpt-6.2-astra","upstream_id":"01a0fc24-2f21-7671-bdbe-8e071d8be2a1","reasoning_effort":"max","service_tier_fast":false,"context_budget_tokens":400000,"minimal_mode":false,"image_generation_model":"gpt-image-2.5-sunburst","max_loaded_manuals":12,"initial_manual_ids":[],"audio_transcription_model":null,"budget_usd_nanos":0}"#;
+    user_db(&state, &user, true, move |connection| {
+        connection.execute(
+            "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
+            params!["researcher", legacy, "需要外部资料检索时", now()],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let listed = list_thread_presets(State(state.clone()), browser_identity_for(&user))
+        .await
+        .expect("一条旧预置不该让预设列表读不到")
+        .0;
+    // 内置那条排最前，旧预置照它保存的样子列出来。
+    assert_eq!(listed[0].name, "default");
+    assert!(listed[0].builtin);
+    let researcher = listed
+        .iter()
+        .find(|preset| preset.name == "researcher")
+        .unwrap();
+    assert_eq!(researcher.use_when, "需要外部资料检索时");
+    assert_eq!(researcher.settings.model, "gpt-6.2-astra");
+    assert_eq!(researcher.settings.reasoning_effort, "max");
+    assert_eq!(researcher.settings.context_budget_tokens, 400_000);
+    assert!(!researcher.builtin);
+}

@@ -4429,6 +4429,28 @@ fn unreadable_preset() -> ApiError {
     ApiError::internal("stored Thread preset is unreadable")
 }
 
+/// 库里的设置是历史，读它的人挑不了版本：老版本写进去、今天已经删掉的键只能
+/// 忽略。所以读侧先过这张名单——认识的留下，认不出的丢掉——再交给
+/// `ThreadDefaults`；写侧仍然 `deny_unknown_fields`，因为请求里的未知键是笔误，
+/// 不是历史。
+///
+/// 认识的键取自结构体自己的序列化，删字段时这张名单跟着缩，不会过期；改过名的
+/// 旧键单独列在这里，含义由 serde 的 alias 负责，两处不重复维护同一件事。
+const LEGACY_SETTINGS_KEYS: &[&str] = &["search_source"];
+
+/// 读一条库里的设置：先按今天的字段筛，再严格解。筛不掉的部分是历史噪音，
+/// 不是这条记录的错，所以它不会让整张预设列表变成 500。
+fn decode_stored_defaults(stored: &str) -> Result<ThreadDefaults, ApiError> {
+    let value: Value = serde_json::from_str(stored).map_err(|_| unreadable_preset())?;
+    let Value::Object(mut fields) = value else {
+        return Err(unreadable_preset());
+    };
+    let schema = serde_json::to_value(ThreadDefaults::default()).map_err(ApiError::internal)?;
+    let known = schema.as_object().ok_or_else(unreadable_preset)?;
+    fields.retain(|key, _| known.contains_key(key) || LEGACY_SETTINGS_KEYS.contains(&key.as_str()));
+    serde_json::from_value(Value::Object(fields)).map_err(|_| unreadable_preset())
+}
+
 /// The settings a preset holds. A name the account does not have is a mistake,
 /// so the error carries the names it does have: that list is how a caller that
 /// only knows preset names from a Manual discovers the real ones.
@@ -4451,7 +4473,7 @@ fn load_thread_preset(connection: &Connection, name: &str) -> Result<ThreadDefau
             format!("Thread preset not found; available: {}", names.join(", "))
         }));
     };
-    serde_json::from_str(&stored).map_err(|_| unreadable_preset())
+    decode_stored_defaults(&stored)
 }
 
 /// Where a new Thread's settings come from: the preset it names, otherwise the
@@ -4590,7 +4612,7 @@ fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>,
                 Ok(ThreadPresetView {
                     name,
                     use_when,
-                    settings: serde_json::from_str(&settings).map_err(|_| unreadable_preset())?,
+                    settings: decode_stored_defaults(&settings)?,
                     thread_count,
                     builtin: false,
                 })
