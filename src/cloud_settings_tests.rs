@@ -1538,8 +1538,11 @@ async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
         .await
         .unwrap()
         .0;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].thread_count, 1);
+    // 取单里排在最前的是内置的账户默认，后面才是这条具名预设。
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].name, "default");
+    assert!(listed[0].builtin);
+    assert_eq!(listed[1].thread_count, 1);
 
     // A name the account does not have is a mistake, and the error says which
     // names it does have: that list is how a caller discovers real presets.
@@ -1575,13 +1578,13 @@ async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
     .unwrap()
     .0;
     assert_eq!(deleted, json!({ "deleted": true }));
-    assert!(
-        list_thread_presets(State(state), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0
-            .is_empty()
-    );
+    // 删掉具名预设之后，取单里只剩内置的账户默认那一条。
+    let listed = list_thread_presets(State(state), browser_identity_for(&user))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "default");
 }
 
 /// A user database written before presets shipped sits at schema 62: it has
@@ -1635,7 +1638,8 @@ async fn a_schema_62_database_gains_the_preset_table_when_it_upgrades() {
         .await
         .unwrap()
         .0;
-    assert!(listed.is_empty());
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "default");
 }
 
 /// The databases 0.6.116 already stamped are the ones that must also heal: they
@@ -1665,13 +1669,13 @@ async fn a_database_stamped_63_without_the_preset_table_is_repaired() {
     })
     .await
     .unwrap();
-    assert!(
-        list_thread_presets(State(state), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0
-            .is_empty()
-    );
+    // 删掉具名预设之后，取单里只剩内置的账户默认那一条。
+    let listed = list_thread_presets(State(state), browser_identity_for(&user))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "default");
 }
 
 /// A rename moves the label carried by the Threads that recorded it — and nothing
