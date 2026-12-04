@@ -8,8 +8,11 @@ import { stubWorkspace } from "./workspace-fixture"
 test("the account default carries a spend limit to the API", async ({ page }) => {
   const fixture = await stubWorkspace(page, { language: "zh" })
   await page.setViewportSize({ width: 1280, height: 900 })
-  await page.goto("/#/configuration")
-  const field = page.locator("#default-thread-usd-budget")
+  // The account default has one form now, and it is the built-in preset on this page.
+  await page.goto("/#/presets")
+  await page.getByRole("button", { name: "编辑账户默认配置" }).click()
+  const dialog = page.getByRole("dialog")
+  const field = dialog.locator("#thread-preset-usd-budget")
   await expect(field).toBeVisible()
   await expect(field).toHaveValue("0")
 
@@ -20,10 +23,12 @@ test("the account default carries a spend limit to the API", async ({ page }) =>
   await field.pressSequentially("5", { delay: 30 })
   await expect(field).toHaveValue("0.05")
 
-  await page.getByRole("button", { name: "保存默认设置" }).click()
-  await expect.poll(() => fixture.writes.filter((entry) => entry.path === "/api/thread-defaults" && entry.body.budget_usd_nanos === 50_000_000).length).toBe(1)
-  await expect(page.getByText("默认设置已保存")).toBeVisible()
-  await page.screenshot({ path: "test-results/configuration-usd-budget.png", fullPage: true })
+  await dialog.getByRole("button", { name: "保存" }).click()
+  await expect.poll(() => fixture.writes.filter((entry) => entry.path === "/api/thread-presets/default" && (entry.body.settings as { budget_usd_nanos?: number }).budget_usd_nanos === 50_000_000).length).toBe(1)
+  // Saving closes the form, and the list it goes back to carries the new amount.
+  await expect(dialog).toBeHidden()
+  await expect(page.getByText("默认配置（账户）", { exact: true })).toBeVisible()
+  await page.screenshot({ path: "test-results/presets-default-usd-budget.png", fullPage: true })
   expect(fixture.unexpected).toEqual([])
 })
 

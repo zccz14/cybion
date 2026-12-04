@@ -38,6 +38,12 @@ export async function stubWorkspace(page: Page, options: {
   // Every field `GET /api/thread-defaults` answers: the settings form reads the
   // whole value, so a missing one would render as an empty default.
   const defaults = { model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null as string | null, max_loaded_manuals: 12, initial_manual_ids: [] as string[], budget_usd_nanos: 0 }
+  // The presets page reads one list and the account default appears in it under
+  // the built-in name, so the fixture keeps them in the same shape the controller
+  // answers and lets a PUT to `default` move the same object `/api/thread-defaults` reads.
+  const presets: { name: string; use_when: string; settings: typeof defaults; thread_count: number }[] = [
+    { name: "default", use_when: "The account default: every Thread that names no preset starts here.", settings: { ...defaults }, thread_count: 0 },
+  ]
   const thread = { ...defaults, id: "created-thread", title: "Fixture conversation", status: "idle", display_status: "ready", usage: emptyThreadUsage, context_tokens: 0, archived_at: null, created_at: now, updated_at: now, created_by: "web", external_ref: null }
   const notifications = { enabled: true, configured: true, bot_id: "fixture-bot", recipient_username: "onboarding", last_attempt_at: null, last_success_at: null, last_error: null, conversation_id: null, message_id: null }
   // Mirror the controller: every group keeps fractional-style keys in array order.
@@ -73,6 +79,14 @@ export async function stubWorkspace(page: Page, options: {
       if (!["GET", "HEAD"].includes(request.method())) writes.push({ path, body: request.postDataJSON() ?? {} })
       if (path === "/api/me") return json({ user_id: profile.user_id, hosted: true, is_admin: options.admin ?? false })
       if (path === "/api/thread-defaults") return json(defaults)
+      if (path === "/api/thread-presets") return json(presets)
+      // Editing the built-in `default` is editing the account default itself: the
+      // controller writes one row, and both reads answer the same value.
+      if (path === "/api/thread-presets/default" && request.method() === "PUT") {
+        Object.assign(defaults, (request.postDataJSON() as { settings: typeof defaults }).settings)
+        presets[0].settings = { ...defaults }
+        return json(presets[0])
+      }
       // The Norm card and the composer notice read this: an account either has
       // an endpoint or it has not pasted a key yet.
       if (path === "/api/integrations/norm") return json({ configured: options.normConfigured !== false, base_url: "https://norm.ntnl.io/v1" })
