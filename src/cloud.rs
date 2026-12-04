@@ -3660,8 +3660,11 @@ struct ThreadDefaults {
     #[serde(default)]
     audio_transcription_model: Option<String>,
     /// Web-search model threads without an override ask for; null falls back
-    /// to [`DEFAULT_SEARCH_MODEL`].
-    #[serde(default)]
+    /// to [`DEFAULT_SEARCH_MODEL`]. `search_source` is the key this struct
+    /// used to carry, and presets saved before the rename still say it — with
+    /// `deny_unknown_fields` on this struct, dropping the alias makes every
+    /// stored preset unreadable.
+    #[serde(default, alias = "search_source")]
     search_model: Option<String>,
     /// Settled USD spend a Thread may reach when it carries no override of its
     /// own, in nanodollars. `0` keeps the limit off.
