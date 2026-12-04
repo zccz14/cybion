@@ -758,7 +758,7 @@ pub(super) async fn create_tool_output(
         state,
         user,
         CreateThreadInput {
-            search_source: None,
+            search_model: None,
             title: arguments.title,
             external_ref: None,
             model: settings.model,

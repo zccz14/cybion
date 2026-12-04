@@ -839,21 +839,21 @@ async fn schema_50_upgrade_adds_the_loaded_manual_cap_columns() {
 }
 
 #[test]
-fn schema_65_upgrade_adds_search_source_and_preserves_history() {
+fn schema_65_upgrade_adds_search_model_and_preserves_history() {
     for already_present in [false, true] {
         let mut connection = Connection::open_in_memory().unwrap();
         ensure_user_schema(&mut connection).unwrap();
         connection.execute_batch(
             "INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES('search-upgrade','Keep me','m','idle',1,1);
              INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES('search-upgrade','input','{\"text\":\"keep history\"}',1);
-             INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,search_source) VALUES(1,'m','medium',0,'openai');
-             UPDATE threads SET search_source='deepseek' WHERE id='search-upgrade';",
+             INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,search_model) VALUES(1,'m','medium',0,'openai');
+             UPDATE threads SET search_model='deepseek' WHERE id='search-upgrade';",
         ).unwrap();
         if !already_present {
             connection
                 .execute_batch(
-                    "ALTER TABLE threads DROP COLUMN search_source;
-                 ALTER TABLE thread_defaults DROP COLUMN search_source;",
+                    "ALTER TABLE threads DROP COLUMN search_model;
+                 ALTER TABLE thread_defaults DROP COLUMN search_model;",
                 )
                 .unwrap();
         }
@@ -869,13 +869,13 @@ fn schema_65_upgrade_adds_search_source_and_preserves_history() {
         let thread = load_thread(&connection, "search-upgrade").unwrap();
         assert_eq!(thread.title, "Keep me");
         assert_eq!(
-            thread.search_source.as_deref(),
-            already_present.then_some("deepseek")
+            thread.search_model.as_deref(),
+            already_present.then_some("deepseek-search")
         );
         let defaults = load_thread_defaults(&connection).unwrap();
         assert_eq!(
-            defaults.search_source.as_deref(),
-            already_present.then_some("openai")
+            defaults.search_model.as_deref(),
+            already_present.then_some("openai-search")
         );
         assert_eq!(
             connection

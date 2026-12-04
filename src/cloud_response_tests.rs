@@ -2115,7 +2115,7 @@ async fn thread_titles_replay_the_thread_context_and_leave_reasoning_headroom() 
         &state,
         &user,
         CreateThreadInput {
-            search_source: None,
+            search_model: None,
             preset: None,
             budget_usd_nanos: None,
             title: None,
@@ -2977,7 +2977,10 @@ async fn web_search_calls_the_upstream_web_search_endpoint_and_returns_sources()
             .lines()
             .any(|line| line.eq_ignore_ascii_case("originator: cybion"))
     );
-    assert_eq!(request, json!({"source":"deepseek","query":"rust release"}));
+    assert_eq!(
+        request,
+        json!({"model":"deepseek-search","query":"rust release"})
+    );
     let history = history_for(&state, &user, thread.id.clone(), 0)
         .await
         .unwrap();
@@ -3074,7 +3077,7 @@ async fn web_search_failures_are_answered_to_the_model() {
     assert_eq!(requests.len(), 2);
     assert_eq!(
         requests[0],
-        json!({"source":"deepseek","query":"rust release"})
+        json!({"model":"deepseek-search","query":"rust release"})
     );
 }
 
