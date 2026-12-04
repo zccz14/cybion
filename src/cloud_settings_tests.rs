@@ -1762,3 +1762,32 @@ fn search_model_normalizes_legacy_values_and_falls_back_to_deepseek() {
     };
     assert_eq!(effective_search_model(None, &configured), "openai-search");
 }
+
+/// 改名之前存下来的预置（`search_source` 那一版）必须还能读：`ThreadDefaults` 是
+/// `deny_unknown_fields` 的，少一个别名，所有老预置都会变成「unreadable」500。
+#[test]
+fn presets_saved_before_the_rename_still_decode() {
+    let legacy = r#"{
+        "model":"deepseek-flash","reasoning_effort":"medium","service_tier_fast":false,
+        "context_budget_tokens":200000,"minimal_mode":false,"image_generation_model":"",
+        "max_loaded_manuals":12,"initial_manual_ids":[],"audio_transcription_model":null,
+        "search_source":"openai","budget_usd_nanos":0
+    }"#;
+    let decoded: ThreadDefaults = serde_json::from_str(legacy).expect("老预置要能读出来");
+    assert_eq!(decoded.search_model.as_deref(), Some("openai"));
+    assert_eq!(
+        effective_search_model(
+            None,
+            &ThreadDefaults {
+                search_model: decoded.search_model,
+                ..ThreadDefaults::default()
+            }
+        ),
+        "openai-search"
+    );
+
+    // 改名之后写进去的 key 同样是新名字，两个方向都不含糊。
+    let current = serde_json::to_string(&ThreadDefaults::default()).unwrap();
+    assert!(current.contains("\"search_model\""));
+    assert!(!current.contains("\"search_source\""));
+}
