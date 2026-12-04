@@ -2,6 +2,11 @@ import type { Thread, ThreadDefaults, ThreadPatch } from "../api"
 import { MAX_BUDGET_USD_NANOS } from "./budget-stop"
 
 export const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
+
+/// 控制器只认这两个搜索型号：`deepseek-search` 直连搜索引擎，`openai-search` 由上游
+/// 宿主模型 + `web_search` 工具包出来。选单就照这两个列——一个会被控制器拒掉的可选项，
+/// 比一张短一点的单子更糟。
+export const SEARCH_MODELS = ["deepseek-search", "openai-search"] as const
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 /// The literals a panel shows before `/api/thread-defaults` answers, so no field

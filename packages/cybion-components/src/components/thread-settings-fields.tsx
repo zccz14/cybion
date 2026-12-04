@@ -2,12 +2,11 @@ import { XIcon, ZapIcon } from "lucide-react"
 
 import { imageModelOptions, modelGroups, modelSelection, parseModelSelection } from "../lib/model-catalog"
 import {
-  FALLBACK_CONTEXT_BUDGET, FALLBACK_LOADED_MANUALS, REASONING_EFFORTS,
+  FALLBACK_CONTEXT_BUDGET, FALLBACK_LOADED_MANUALS, REASONING_EFFORTS, SEARCH_MODELS,
   budgetTooLarge, threadSettingsFromDefaults, type ReasoningEffort, type ThreadSettings,
 } from "../lib/thread-settings"
 import { copyFor, type CopyKey } from "../copy"
-import { useManualChoices, useThreadDefaults, useUpstreamModels, useUpstreamSearchSources } from "../hooks/use-thread-settings-data"
-import type { UpstreamSourceCatalog } from "../api"
+import { useManualChoices, useThreadDefaults, useUpstreamModels } from "../hooks/use-thread-settings-data"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
 import { Label } from "../ui/label"
@@ -67,7 +66,6 @@ export function ThreadSettingsFields({
   const models = useUpstreamModels()
   const imageModels = useUpstreamModels("image")
   const audioModels = useUpstreamModels("sst")
-  const searchModels = useUpstreamSearchSources()
   const manualChoices = useManualChoices()
   const fallback = defaults.data ? threadSettingsFromDefaults(defaults.data) : beforeDefaults
   const text = (key: CopyKey) => mode === "defaults" ? defaultsHints[key]?.[language] ?? copyFor(language, key) : copyFor(language, key)
@@ -188,13 +186,15 @@ export function ThreadSettingsFields({
     </div>
     <div className="flex shrink-0 flex-col gap-2">
       <Label>{copyFor(language, "searchModel")}</Label>
-      {/* The options are the sources this Thread's own channel serves, read from
-          the upstream itself: an offered source is one its call can reach. */}
+      {/* The options are the two search models the controller accepts: nothing
+          is asked of the channel. The only upstream family we talk to does not
+          report a list, and offering what the controller would refuse is worse
+          than a short list. */}
       <Select value={value.search_model === null ? FOLLOW_DEFAULT : value.search_model} onValueChange={(next) => set("search_model", next === FOLLOW_DEFAULT ? null : next)} disabled={disabled}>
         <SelectTrigger className="w-full" aria-label={copyFor(language, "searchModel")}><SelectValue /></SelectTrigger>
         <SelectContent><SelectGroup>
           {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "searchModelDefault")} (${fallback.search_model ?? ""})`}</SelectItem>}
-          {searchModelOptions(searchModels.data?.upstreams, [value.search_model, fallback.search_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+          {searchModelOptions([value.search_model, fallback.search_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
         </SelectGroup></SelectContent>
       </Select>
       <p className="text-xs text-muted-foreground">{copyFor(language, "searchModelHint")}</p>
@@ -232,13 +232,9 @@ export function ThreadSettingsFields({
 export { REASONING_EFFORTS }
 export type { ReasoningEffort }
 
-/// Search sources the upstream serving this Thread offers, plus any the current
-/// values already name so a saved choice stays selectable before the catalog lands.
-function searchModelOptions(
-  upstreams: UpstreamSourceCatalog[] | undefined,
-  selected: (string | null)[],
-) {
-  const served = (upstreams ?? []).flatMap((upstream) => upstream.sources)
-  const named = selected.filter((source): source is string => Boolean(source))
-  return Array.from(new Set([...served, ...named])).sort()
+/// The two search models the controller accepts, plus any value already saved —
+/// a Thread holding an older name stays readable instead of silently blank.
+function searchModelOptions(selected: (string | null)[]) {
+  const named = selected.filter((value): value is string => Boolean(value))
+  return Array.from(new Set<string>([...SEARCH_MODELS, ...named])).sort()
 }
