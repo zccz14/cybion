@@ -16,7 +16,7 @@ use futures_util::{Stream, StreamExt};
 use reqwest::{Response, header::HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt::Display, pin::Pin, time::Duration};
+use std::{fmt::Display, pin::Pin, time::Duration, time::Instant};
 use tokio::{sync::watch, time::timeout};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -567,10 +567,17 @@ fn header_events(headers: &HeaderMap) -> Vec<ResponseEvent> {
 pub(crate) type ResponseStream =
     Pin<Box<dyn Stream<Item = Result<ResponseEvent, ResponsesStreamError>> + Send>>;
 
+/// `idle_timeout` 是**帧间**阈值；`startup_timeout` 是**开头**那段静默的预算。
+///
+/// 两者必须分开：这条链上的首包是几十秒到四分钟（实测 45–160 秒，慢的时候 240 秒
+/// 才出第一个 token），这期间上游一帧都不发，和「流卡死」在下游看起来一模一样。拿帧间
+/// 阈值去量它，就会把一次慢启动判成 transient error，而重试还要把整份前缀重打一遍
+/// （cybion#887）。
 pub(crate) fn response_stream(
     response: Response,
     mut cancellation: Option<watch::Receiver<bool>>,
     idle_timeout: Duration,
+    startup_timeout: Duration,
 ) -> ResponseStream {
     let headers = header_events(response.headers());
     let mut decoder = EventDecoder {
@@ -585,10 +592,14 @@ pub(crate) fn response_stream(
         for event in headers { yield Ok(event); }
         let mut stream = response.bytes_stream().eventsource();
         let mut response_error = None;
+        let started = Instant::now();
         loop {
             if cancellation.as_ref().is_some_and(|rx| *rx.borrow()) { yield Err(ResponsesStreamError::Cancelled); return }
+            // 开头那段按剩余启动预算等，窗口过后回到帧间阈值：一份慢预填充不会被判成
+            // 卡死，而真正卡死的流仍然在窗口结束时按帧间阈值收场。
+            let budget = idle_timeout.max(startup_timeout.saturating_sub(started.elapsed()));
             let poll = async {
-                match timeout(idle_timeout, stream.next()).await {
+                match timeout(budget, stream.next()).await {
                     Err(_) => Err(ResponsesStreamError::Timeout),
                     Ok(None) => Err(response_error.clone().unwrap_or(ResponsesStreamError::Closed)),
                     Ok(Some(Err(cause))) => Err(ResponsesStreamError::Sse(cause.to_string())),
