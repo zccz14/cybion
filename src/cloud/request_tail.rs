@@ -23,12 +23,21 @@ use super::*;
 /// `manual_loaded` and `context` records do.
 pub(super) const TYPE: &str = "request_tail";
 
-/// The role a tail replays as while the range it ends already holds a
-/// conversation: standing state, not a request.
-const TAIL_ROLE: &str = "developer";
+/// The role a tail replays as: the last turn of the request it was frozen for.
+///
+/// It used to be `developer`, which reads as standing state rather than a
+/// request — but a provider that folds every `system`/`developer` message into
+/// one leading system instruction reads the tail's volatile numbers *first*.
+/// The tail carries this Thread's spend, its context and the clock, so it
+/// changes on every request: folded to the front it made each request a fresh
+/// prefix and the provider's prompt cache never hit. As a user turn the tail
+/// stays where it was written — last — so everything before it keeps matching,
+/// and a range that holds no other turn still carries one.
+const TAIL_ROLE: &str = "user";
 
-/// The role it takes when the range holds no user, assistant, or tool turn.
-const ORPHAN_ROLE: &str = "user";
+/// The role a tail written before the role was frozen into the record replays
+/// as: `message` only falls back to it for records that predate the field.
+const LEGACY_TAIL_ROLE: &str = "developer";
 
 /// A Thread at this share of its context budget is told what to do about it:
 /// `compact_context` buys room, and the alternative the budget line must never
@@ -373,45 +382,6 @@ impl Spend {
     }
 }
 
-/// Whether the range this tail is about to end holds a user, assistant, or tool
-/// turn. The head is the one the compiler will pick: the newest checkpoint, or
-/// the oldest protocol record when the Thread has none.
-fn carries_conversation(connection: &Connection, thread_id: &str) -> Result<bool, ApiError> {
-    let latest = latest_protocol_record_id(connection, thread_id)?;
-    let head = context_idx_head(connection, thread_id, latest)?;
-    let found: Option<i64> = connection
-        .query_row(
-            "SELECT 1 FROM history_records
-             WHERE thread_id=? AND id>=? AND id<=?
-               AND (kind IN ('response_output','tool_output')
-                    OR (kind='input' AND COALESCE(json_extract(payload,'$.role'),'user')='user'))
-             LIMIT 1",
-            params![thread_id, head, latest],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
-}
-
-/// The role this tail replays as. A request must carry at least one turn for an
-/// upstream to answer: the first request after a compaction replays the
-/// checkpoint and nothing else, and strict upstreams refuse a request with no
-/// turn at all — Gemini wants a non-empty `contents`, Anthropic a non-empty
-/// `messages`. In exactly that range the tail becomes the user turn the
-/// conversation cannot supply; anywhere else it stays the developer message
-/// every request had before this rule existed.
-///
-/// A range whose conversation cannot be read keeps the developer role: the tail
-/// is bookkeeping, so an unreadable rollup must never quietly change what the
-/// model is asked.
-fn replay_role(connection: &Connection, thread_id: &str) -> &'static str {
-    if carries_conversation(connection, thread_id).unwrap_or(true) {
-        TAIL_ROLE
-    } else {
-        ORPHAN_ROLE
-    }
-}
-
 /// Freezes this request's tail and returns the record id. Called inside the
 /// transaction that compiles the request, after the Manual copies, so the tail
 /// is the last record of the range the model reads.
@@ -461,7 +431,7 @@ pub(super) fn append(
     if text.is_empty() {
         return Ok(None);
     }
-    let role = replay_role(connection, thread_id);
+    let role = TAIL_ROLE;
     let payload = json!({ "type": TYPE, "text": text, "spend": reported, "role": role });
     // A tail that cannot be written must not cost the request: the model simply
     // reads a request without it, exactly as before this feature existed.
@@ -498,7 +468,7 @@ pub(super) fn replays(payload: &str) -> bool {
 
 /// A tail record replays as the message it froze, in the role it froze with it:
 /// the folded card in the conversation is the same text the model reads, and a
-/// record written before roles were frozen keeps the developer role.
+/// record written before roles were frozen keeps the developer role it had.
 pub(super) fn message(payload: &Value) -> Option<Value> {
     if payload.get("type").and_then(Value::as_str)? != TYPE {
         return None;
@@ -510,6 +480,6 @@ pub(super) fn message(payload: &Value) -> Option<Value> {
     let role = payload
         .get("role")
         .and_then(Value::as_str)
-        .unwrap_or(TAIL_ROLE);
+        .unwrap_or(LEGACY_TAIL_ROLE);
     Some(json!({ "role": role, "content": content }))
 }

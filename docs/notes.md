@@ -26,8 +26,8 @@ another Thread's notes are not part of this Thread's world.
 
 ## Injection
 
-Every inference request carries the Thread's open notes as one synthetic
-`developer` message:
+Every inference request carries the Thread's open notes as one synthetic `user`
+message:
 
 ```text
 Sticky notes (1):

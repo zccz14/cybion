@@ -78,18 +78,22 @@ Three properties follow, and each one is enforced rather than assumed:
   checkpoint invariant — the replayed records reach `idx_tail` — holds by
   construction.
 
-`payload.role` is the role the tail replays as, frozen with the text. A range
-that holds a user, assistant, or tool turn reads the tail as a `developer`
-message: standing state, not a request. The first request after a compaction
-replays the checkpoint and this tail and nothing else, and a request with no
-turn at all is one strict upstreams refuse — Gemini's `contents` and Anthropic's
-`messages` must both be non-empty — so in exactly that range the tail is frozen
-as the `user` turn the checkpoint cannot supply. Records written before the role
-was frozen keep the `developer` role.
+`payload.role` is the role the tail replays as, frozen with the text: a `user`
+message, the request's own last turn. It was a `developer` message before, and
+that cost the provider's prompt cache: a provider that folds every
+`system`/`developer` message into one leading system instruction (Gemini) read
+the tail — whose spend line, context figure and clock change on every request —
+*first*, so every request was a fresh prefix and the cache never hit. A `user`
+tail stays where it is written, last, and everything before it keeps matching.
+The first request after a compaction replays the checkpoint and this tail and
+nothing else, and a request with no turn at all is one strict upstreams refuse —
+Gemini's `contents` and Anthropic's `messages` must both be non-empty — which a
+`user` tail supplies either way. Records written before the role was frozen keep
+the `developer` role they carry.
 
 ## What the tail says
 
-Three parts, in this order, in one `developer` message:
+Three parts, in this order, in one `user` message:
 
 1. the open notes, when the Thread has any (`Sticky notes (n)` and the rules);
 2. one spend line, computed on the spot from the Thread's own audits (one
@@ -161,9 +165,9 @@ move, trash, and restore are the page's own routes and never touch it.
 
 Sticky notes are a separate governed-context kind with their own tools
 (`add_notes`, `cross_out_notes`) and their own storage; no Manual tool returns
-or edits them. Every inference request also carries one synthetic `developer`
-message holding the Thread's open notes, frozen into the request tail record
-described below rather than spliced in. See [Sticky notes](notes.md).
+or edits them. Every inference request also carries one synthetic `user` message holding the
+Thread's open notes, frozen into the request tail record described below rather
+than spliced in. See [Sticky notes](notes.md).
 
 Every Worker tool call must include an exact `worker_id` from
 `cybion_list_workers`; a Worker is never chosen implicitly. It must also carry
