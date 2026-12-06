@@ -359,8 +359,13 @@ async fn continue_replays_saved_history_without_a_new_prompt() {
     assert_eq!(result.1, "continued answer");
     let request = server.await.unwrap();
     let input = request["input"].as_array().unwrap();
+    // A Continue adds no prompt: apart from the tail that closes every request as
+    // a user turn of its own, the only user turn is the original one.
+    let (tail, turns) = input.split_last().unwrap();
+    assert_eq!(tail["role"], "user");
+    assert!(tail["content"].as_str().unwrap().contains("[spend]"));
     assert_eq!(
-        input.iter().filter(|item| item["role"] == "user").count(),
+        turns.iter().filter(|item| item["role"] == "user").count(),
         1
     );
     assert!(

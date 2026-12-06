@@ -3621,7 +3621,7 @@ async fn inference_replays_the_open_notes_as_the_frozen_request_tail() {
     assert_eq!(items.len(), 2, "{items:?}");
     assert_eq!(items[0], json!({"role":"user","content":"hello"}));
     // The tail is the last item, so everything before it stays a warm prefix.
-    assert_eq!(items[1]["role"], "developer");
+    assert_eq!(items[1]["role"], "user");
     let block = items[1]["content"].as_str().unwrap();
     assert!(block.contains("Sticky notes (1):"), "{block}");
     assert!(block.contains("alpha item"), "{block}");
@@ -3853,7 +3853,7 @@ async fn a_turn_that_still_owes_a_note_is_sent_back_with_the_runtime_nudge() {
     assert_eq!(text, "done");
     let items = requests[1]["input"].as_array().unwrap();
     let last = items.last().unwrap();
-    assert_eq!(last["role"], "developer");
+    assert_eq!(last["role"], "user");
     let nudge = last["content"].as_str().unwrap();
     assert!(
         nudge.contains(&format!(

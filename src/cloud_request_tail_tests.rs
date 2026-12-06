@@ -63,7 +63,7 @@ fn audit(connection: &Connection, input: i64, output: i64, cached: i64) -> i64 {
     connection.last_insert_rowid()
 }
 
-/// The developer message a compiled request ends with.
+/// The tail message a compiled request ends with.
 fn tail_text(items: &[Value]) -> String {
     items
         .last()
@@ -72,7 +72,7 @@ fn tail_text(items: &[Value]) -> String {
         .to_owned()
 }
 
-/// The developer messages that came from a notes block.
+/// The tail messages that carry a notes block.
 fn notes_lines(items: &[Value]) -> Vec<String> {
     items
         .iter()
@@ -94,7 +94,7 @@ fn a_frozen_tail_replays_as_the_last_item_the_model_reads() {
     let compiled = compile_thread_context(&connection, directory.path(), "th", tail).unwrap();
     assert_eq!(compiled.idx_tail, tail);
     let last = compiled.items.last().unwrap();
-    assert_eq!(last["role"], "developer");
+    assert_eq!(last["role"], "user");
     let text = last["content"].as_str().unwrap();
     assert!(text.contains("完成交付"), "{text}");
     assert!(text.contains("[spend]"), "{text}");
@@ -538,7 +538,7 @@ fn a_fresh_thread_reads_only_the_time() {
 /// The request right after a compaction replays the checkpoint and the tail and
 /// nothing else: no user, assistant, or tool turn. A strict upstream refuses a
 /// request with nothing to answer — Gemini's `contents` and Anthropic's
-/// `messages` must both be non-empty — so the tail stands in as that turn.
+/// `messages` must both be non-empty — and the tail is that turn.
 #[test]
 fn a_checkpoint_only_range_replays_its_tail_as_the_user_turn() {
     let connection = tail_connection();
@@ -563,10 +563,10 @@ fn a_checkpoint_only_range_replays_its_tail_as_the_user_turn() {
     assert!(text.contains("[spend]"), "{text}");
 }
 
-/// A range that still holds the user's message keeps the tail where it belongs:
-/// standing bookkeeping rather than a second request.
+/// A range that still holds the user's message reads the tail as a user turn
+/// too: one role for every request, so the prefix before it keeps matching.
 #[test]
-fn a_range_that_holds_a_conversation_keeps_the_developer_tail() {
+fn a_range_that_holds_a_conversation_reads_the_tail_as_a_user_turn() {
     let connection = tail_connection();
     let directory = tempfile::tempdir().unwrap();
     record(
@@ -583,13 +583,13 @@ fn a_range_that_holds_a_conversation_keeps_the_developer_tail() {
         .unwrap()
         .unwrap();
     let compiled = compile_thread_context(&connection, directory.path(), "th", tail).unwrap();
-    assert_eq!(compiled.items.last().unwrap()["role"], "developer");
+    assert_eq!(compiled.items.last().unwrap()["role"], "user");
 }
 
-/// A tool answer is a turn too: a Thread continuing after a Worker call is not
-/// asking the tail to speak for it.
+/// A tool answer is a turn too, and the tail after it is still a user turn: the
+/// role never depends on what the range happens to hold.
 #[test]
-fn a_tool_answer_alone_still_keeps_the_developer_tail() {
+fn a_tool_answer_alone_still_reads_the_tail_as_a_user_turn() {
     let connection = tail_connection();
     record(
         &connection,
@@ -617,10 +617,11 @@ fn a_tool_answer_alone_still_keeps_the_developer_tail() {
         )
         .unwrap();
     let message = request_tail::message(&serde_json::from_str::<Value>(&payload).unwrap()).unwrap();
-    assert_eq!(message["role"], "developer");
+    assert_eq!(message["role"], "user");
 }
 
-/// Records frozen before the role was written replay as they always did.
+/// Records frozen before the role was written replay as they always did: the
+/// fallback is the role they actually were, not the one new tails use.
 #[test]
 fn a_tail_without_a_frozen_role_keeps_the_developer_role() {
     let payload = json!({"type": "request_tail", "text": "[spend] $0.00", "spend": null});
