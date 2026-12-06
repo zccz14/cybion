@@ -160,6 +160,10 @@ const CONTEXT_MEDIA_ESTIMATE_TOKENS: i64 = 1_600;
 const CHECKPOINT_RETRY_LIMIT: usize = 2;
 const CHECKPOINT_FRAGMENT_BYTES: usize = 24 * 1024;
 const RESPONSES_STREAM_IDLE_TIMEOUT_SECONDS: u64 = 90;
+// 预填充期间上游一帧都不发：Copilot 那条 Gemini 上游实测首包 45–160 秒，慢的时候
+// TTFT 到 240 秒，和「流卡死」在下游看起来一模一样。开头的这段静默按这个预算等，
+// 别拿帧间阈值去量它；超过 240 秒还没有第一个字，宁可判失败重试，也不再无限等。
+const RESPONSES_STREAM_STARTUP_TIMEOUT_SECONDS: u64 = 240;
 // The controller-served delay_seconds value must be positive; the model picks
 // the wait, so it has no upper bound.
 const MIN_WAIT_SECONDS: u64 = 1;
@@ -10058,6 +10062,7 @@ async fn send_responses_request(
             response,
             cancellation,
             Duration::from_secs(RESPONSES_STREAM_IDLE_TIMEOUT_SECONDS),
+            Duration::from_secs(RESPONSES_STREAM_STARTUP_TIMEOUT_SECONDS),
         )
     };
     let parsed = consume_response_events(

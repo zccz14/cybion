@@ -363,9 +363,14 @@ async fn http_stream(
 #[tokio::test]
 async fn transport_handles_utf8_crlf_comments_multiline_and_stops_at_completion() {
     let (response, server) = http_stream(": heartbeat\r\n\r\nevent: ignored-outer-event\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"你好🌟\"}\r\n\r\ndata: invalid-json\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\r\n\r\n", "", true).await;
-    let events = response_stream(response, None, Duration::from_secs(1))
-        .collect::<Vec<_>>()
-        .await;
+    let events = response_stream(
+        response,
+        None,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .collect::<Vec<_>>()
+    .await;
     assert!(events.iter().any(
         |e| matches!(e, Ok(ResponseEvent::OutputTextDelta { delta, .. }) if delta == "你好🌟")
     ));
@@ -379,9 +384,14 @@ async fn transport_handles_utf8_crlf_comments_multiline_and_stops_at_completion(
 #[tokio::test]
 async fn transport_keeps_semantic_errors_until_eof_and_requires_completed() {
     let (response, server) = http_stream("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"quota\"}}}\n\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n", "", false).await;
-    let events = response_stream(response, None, Duration::from_secs(1))
-        .collect::<Vec<_>>()
-        .await;
+    let events = response_stream(
+        response,
+        None,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .collect::<Vec<_>>()
+    .await;
     assert!(
         events
             .iter()
@@ -393,9 +403,14 @@ async fn transport_keeps_semantic_errors_until_eof_and_requires_completed() {
     ));
     server.await.unwrap();
     let (response, server) = http_stream("data: [DONE]\n\n", "", false).await;
-    let events = response_stream(response, None, Duration::from_secs(1))
-        .collect::<Vec<_>>()
-        .await;
+    let events = response_stream(
+        response,
+        None,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .collect::<Vec<_>>()
+    .await;
     assert!(matches!(
         events.last(),
         Some(Err(ResponsesStreamError::Closed))
@@ -403,12 +418,67 @@ async fn transport_keeps_semantic_errors_until_eof_and_requires_completed() {
     server.await.unwrap();
 }
 
+/// 预填充可以比帧间阈值长得多：开头那段静默按启动预算等，不该判成 timeout。
+#[tokio::test]
+async fn a_slow_first_frame_waits_out_the_startup_budget() {
+    let (response, server) = http_stream_delayed(
+        Duration::from_millis(150),
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\n\n".to_string(),
+    )
+    .await;
+    let mut events = response_stream(
+        response,
+        None,
+        Duration::from_millis(20),
+        Duration::from_secs(5),
+    );
+    // 这里只钉「没被判成 timeout」：慢首帧必须被等下去，解出来的具体事件不重要。
+    assert!(!matches!(
+        events.next().await,
+        Some(Err(ResponsesStreamError::Timeout))
+    ));
+    drop(events);
+    server.await.unwrap();
+}
+
+async fn http_stream_delayed(
+    delay: Duration,
+    body: String,
+) -> (Response, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        // 预填充：头发出去了，正文一帧都没有。
+        tokio::time::sleep(delay).await;
+        socket.write_all(body.as_bytes()).await.unwrap();
+        let _ = socket.read(&mut request).await;
+    });
+    (
+        reqwest::get(format!("http://{address}")).await.unwrap(),
+        server,
+    )
+}
+
 #[tokio::test]
 async fn idle_timeout_and_cancellation_drop_the_network_stream() {
     let (response, server) = http_stream("", "", true).await;
-    let events = response_stream(response, None, Duration::from_millis(20))
-        .collect::<Vec<_>>()
-        .await;
+    let events = response_stream(
+        response,
+        None,
+        Duration::from_millis(20),
+        Duration::from_millis(20),
+    )
+    .collect::<Vec<_>>()
+    .await;
     assert!(matches!(
         events.last(),
         Some(Err(ResponsesStreamError::Timeout))
@@ -416,7 +486,12 @@ async fn idle_timeout_and_cancellation_drop_the_network_stream() {
     server.await.unwrap();
     let (response, server) = http_stream("", "", true).await;
     let (tx, rx) = watch::channel(false);
-    let mut stream = response_stream(response, Some(rx), Duration::from_secs(1));
+    let mut stream = response_stream(
+        response,
+        Some(rx),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
     assert!(stream.next().await.is_some());
     tx.send(true).unwrap();
     assert!(matches!(
@@ -432,7 +507,12 @@ async fn supplied_response_regression_replays_all_338_events() {
     let fixture = include_str!("../../tests/fixtures/responses-regression.sse");
     assert_eq!(fixture.matches("\nevent:").count() + 1, 338);
     let (response, server) = http_stream(fixture, "", false).await;
-    let mut events = response_stream(response, None, Duration::from_secs(5));
+    let mut events = response_stream(
+        response,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
     let mut state = ResponseState::default();
     while let Some(event) = events.next().await {
         state.apply(&event.unwrap()).unwrap();
