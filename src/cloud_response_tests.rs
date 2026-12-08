@@ -3014,13 +3014,21 @@ async fn web_search_failures_are_answered_to_the_model() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for (status, body) in [
+        for (status, extra_header, body) in [
             (
                 "400 Bad Request",
+                "",
                 "{\"error\":\"source must be deepseek or openai\"}",
             ),
             (
+                "400 Bad Request",
+                "X-Norm-Request-Id: req-too-long\r\n",
+                "{\"error\":\"query_too_long\",\"message\":\"query must be at most 128 characters\"}",
+            ),
+            ("400 Bad Request", "", "   "),
+            (
                 "503 Service Unavailable",
+                "",
                 "{\"error\":\"provider_pool_empty\"}",
             ),
         ] {
@@ -3029,7 +3037,7 @@ async fn web_search_failures_are_answered_to_the_model() {
             socket
                 .write_all(
                     format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -3042,7 +3050,15 @@ async fn web_search_failures_are_answered_to_the_model() {
     insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     for (call_id, expected) in [
-        ("call-rejected", "web search was rejected (HTTP 400)"),
+        (
+            "call-rejected",
+            "web search was rejected (HTTP 400): source must be deepseek or openai",
+        ),
+        (
+            "call-too-long",
+            "web search was rejected (HTTP 400): query must be at most 128 characters (request req-too-long)",
+        ),
+        ("call-rejected-empty", "web search was rejected (HTTP 400)"),
         (
             "call-unavailable",
             "web search is temporarily unavailable (HTTP 503)",
@@ -3074,10 +3090,72 @@ async fn web_search_failures_are_answered_to_the_model() {
         );
     }
     let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
     assert_eq!(
         requests[0],
         json!({"model":"deepseek-search","query":"rust release"})
+    );
+}
+
+#[tokio::test]
+async fn web_search_empty_sources_is_completed_instead_of_failed() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "web-search-empty-user").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    let input = input_record(&state, &user, &thread).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_json_request(&mut socket).await;
+        let body = json!({
+            "created": 1,
+            "model": "deepseek-search",
+            "queries": ["site:norm.ntnl.io"],
+            "sources": [],
+            "truncated": false
+        })
+        .to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    insert_upstream(&state, &user, "search", &format!("http://{address}")).await;
+    let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
+    let tool = ResponseItem::from_value(json!({
+        "type": "function_call",
+        "id": "fc-search-empty",
+        "call_id": "call-search-empty",
+        "name": "normai_web_search",
+        "arguments": json!({"query": "site:norm.ntnl.io"}).to_string()
+    }))
+    .unwrap();
+    assert!(matches!(
+        start_response_tool(&state, &user, &thread, input, &tool)
+            .await
+            .unwrap(),
+        Some(PendingToolCall::Answered(_))
+    ));
+    server.await.unwrap();
+    let history = history_for(&state, &user, thread.id.clone(), 0)
+        .await
+        .unwrap();
+    let output = history.last().unwrap();
+    assert_eq!(output.kind, "tool_output");
+    assert_eq!(
+        serde_json::from_str::<Value>(output.payload["output"].as_str().unwrap()).unwrap(),
+        json!({
+            "status": "completed",
+            "queries": ["site:norm.ntnl.io"],
+            "sources": []
+        })
     );
 }
 

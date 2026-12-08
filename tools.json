@@ -399,7 +399,7 @@
         "properties": {
           "query": {
             "type": "string",
-            "description": "The search query, written like a search engine query. Split complex questions into several targeted searches."
+            "description": "The search query, written like a short search engine query (at most 128 characters for DeepSeek search). Split complex questions into several targeted searches."
           }
         },
         "required": [

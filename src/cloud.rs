@@ -10634,9 +10634,10 @@ fn upstream_error_detail(body: &str) -> String {
         .and_then(|value| {
             value
                 .pointer("/error/message")
-                .or_else(|| value.pointer("/detail"))
-                .or_else(|| value.get("message"))
                 .and_then(Value::as_str)
+                .or_else(|| value.pointer("/detail").and_then(Value::as_str))
+                .or_else(|| value.get("message").and_then(Value::as_str))
+                .or_else(|| value.get("error").and_then(Value::as_str))
                 .map(str::to_owned)
         })
         .filter(|detail| !detail.trim().is_empty())
@@ -11108,7 +11109,9 @@ async fn web_search_tool_output(
     let status = response.status();
     if !status.is_success() {
         let error = if status.is_client_error() {
-            format!("web search was rejected (HTTP {})", status.as_u16())
+            let request_id = gateway_request_id(response.headers());
+            let body = response.text().await.unwrap_or_default();
+            web_search_rejection(status, request_id.as_deref(), &body)
         } else {
             format!(
                 "web search is temporarily unavailable (HTTP {})",
@@ -11124,8 +11127,7 @@ async fn web_search_tool_output(
     let sources = body
         .get("sources")
         .and_then(Value::as_array)
-        .filter(|sources| !sources.is_empty())
-        .ok_or_else(|| ApiError::unavailable("web search returned no sources"))?;
+        .ok_or_else(|| ApiError::unavailable("web search returned an invalid response"))?;
     let queries = body
         .get("queries")
         .and_then(Value::as_array)
@@ -11136,6 +11138,25 @@ async fn web_search_tool_output(
         "queries": queries,
         "sources": sources,
     }))
+}
+
+/// One client-side refusal from the web-search gateway, carrying the upstream's
+/// own wording so the model can fix the query (for example, shortening an overlong
+/// query) instead of retrying blindly on a bare HTTP 400.
+fn web_search_rejection(status: StatusCode, request_id: Option<&str>, body: &str) -> String {
+    let mut message = format!("web search was rejected (HTTP {})", status.as_u16());
+    let detail = upstream_error_detail(body)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !detail.is_empty() {
+        message.push_str(": ");
+        message.push_str(&truncate_chars(&detail, MAX_TRANSCRIPTION_DETAIL_CHARS));
+    }
+    if let Some(request_id) = request_id.filter(|value| !value.is_empty()) {
+        message.push_str(&format!(" (request {request_id})"));
+    }
+    message
 }
 
 #[derive(Deserialize)]
@@ -15521,7 +15542,7 @@ mod tests {
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "The search query, written like a search engine query. Split complex questions into several targeted searches."
+                                "description": "The search query, written like a short search engine query (at most 128 characters for DeepSeek search). Split complex questions into several targeted searches."
                             }
                         },
                         "required": ["query"],
