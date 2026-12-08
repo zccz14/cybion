@@ -2162,7 +2162,7 @@ FROM reasoning_audits;
 // Usage statistics are served from materialized snapshots: a background
 // patrol folds raw rows into hour buckets and totals, refreshes the
 // stats_view_* snapshot rows for this table's four ranges, and requests only
-// read those snapshots (see docs/usage-statistics.md). The covering indexes
+// read those snapshots (see docs/reference/usage-statistics.md). The covering indexes
 // keep the patrol's byte aggregation index-only; the views never need the
 // payload text.
 const USER_STATS_SCHEMA: &str = r#"
