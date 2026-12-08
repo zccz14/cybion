@@ -365,7 +365,11 @@ pub(super) fn tree(
              )
            )
           WHERE down.depth > 0
-          ORDER BY down.depth,t.updated_at DESC,t.id"
+          ORDER BY CASE
+            WHEN t.status='running' THEN 0
+            WHEN t.blocked!=0 AND t.status!='failed' THEN 1
+            ELSE 2
+          END,down.depth,t.updated_at DESC,t.id"
     ))?;
     let rows = statement.query_map(params![root_id, depth], |row| {
         let input_tokens: i64 = row.get(9)?;

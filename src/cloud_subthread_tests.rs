@@ -725,3 +725,43 @@ async fn a_child_reports_the_title_of_the_thread_above_it() {
         .unwrap();
     assert_eq!(root.parent_title, None);
 }
+
+/// Active and blocked children surface ahead of settled ones so a tall branch
+/// never hides work that is still running or waiting on a person behind old
+/// completed rows (or past the 50-node cap).
+#[test]
+fn running_and_blocked_children_sort_ahead_of_settled_ones() {
+    let connection = connection();
+    thread(&connection, "root", None, None);
+    for (id, status, blocked, updated_at) in [
+        ("settled-newest", "idle", 0, 500i64),
+        ("failed-blocked", "failed", 1, 450),
+        ("blocked-older", "idle", 1, 200),
+        ("running-oldest", "running", 0, 100),
+        ("running-newer", "running", 0, 300),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO threads(id,title,model,status,blocked,parent_thread_id,created_at,updated_at)
+                 VALUES(?,?, 'model', ?, ?, 'root', ?, ?)",
+                params![id, id, status, blocked, updated_at, updated_at],
+            )
+            .unwrap();
+    }
+    let tree = subthreads::tree(&connection, "root", 3).unwrap();
+    let ids = tree
+        .nodes
+        .iter()
+        .map(|node| node.thread_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "running-newer",
+            "running-oldest",
+            "blocked-older",
+            "settled-newest",
+            "failed-blocked",
+        ]
+    );
+}
