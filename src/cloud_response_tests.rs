@@ -4074,3 +4074,113 @@ fn a_turn_on_the_account_endpoint_is_not_a_model_switch() {
     ensure_model_switch_barrier(&mut connection, "switch-thread").unwrap();
     assert_eq!(barriers(&connection), 1, "another model is a switch");
 }
+
+#[tokio::test]
+async fn stream_failure_after_partial_reasoning_feeds_retry_notice_into_next_request_tail() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "stream-retry-tail-user").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        // Attempt 1: stream partial reasoning, then drop before response.completed.
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            requests.push(read_json_request(&mut socket).await);
+            let sse = concat!(
+                "event: response.created\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+                "event: response.output_item.added\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}\n\n",
+                "event: response.reasoning_summary_text.delta\n",
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":0,\"delta\":\"Planning a large rewrite\"}\n\n"
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        // Attempt 2: automatic retry succeeds and captures the updated tail.
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            requests.push(read_json_request(&mut socket).await);
+            let body = json!({
+                "id": "resp_2",
+                "end_turn": true,
+                "output": [{
+                    "type": "message",
+                    "id": "m_2",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "split into smaller chunks"}]
+                }]
+            })
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        requests
+    });
+    let upstream = Upstream {
+        name: "fixture".to_owned(),
+        base_url: format!("http://{address}"),
+        api_key: "fixture".to_owned(),
+    };
+    let input = input_record(&state, &user, &thread).await;
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        request_agent(&state, &user, &thread, &upstream, input, &mut rx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 2);
+
+    let first_items = requests[0]["input"].as_array().unwrap();
+    let second_items = requests[1]["input"].as_array().unwrap();
+    assert_eq!(first_items.len(), 2, "{first_items:?}");
+    assert_eq!(second_items.len(), 2, "{second_items:?}");
+    // Everything before the tail stays byte-for-byte identical so prompt caches survive.
+    assert_eq!(first_items[0], second_items[0]);
+
+    let first_tail = first_items[1]["content"].as_str().unwrap();
+    assert!(
+        !first_tail.contains("[Runtime retry notice"),
+        "{first_tail}"
+    );
+
+    assert_eq!(second_items[1]["role"], "user");
+    let second_tail = second_items[1]["content"].as_str().unwrap();
+    assert!(
+        second_tail.contains("[Runtime retry notice"),
+        "{second_tail}"
+    );
+    assert!(
+        second_tail.contains("stream closed before response.completed"),
+        "{second_tail}"
+    );
+    assert!(
+        second_tail.contains("partial reasoning had already arrived"),
+        "{second_tail}"
+    );
+    assert!(
+        second_tail.contains("split it into smaller incremental steps"),
+        "{second_tail}"
+    );
+}

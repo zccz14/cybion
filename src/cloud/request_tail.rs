@@ -48,6 +48,10 @@ const CONTEXT_PRESSURE_PERCENT: i128 = 80;
 /// a continuation of the old one, and saying so costs one clause.
 const QUIET_SECONDS: i64 = 3_600;
 
+/// How many newest inference audits to inspect when looking for consecutive
+/// stream timeouts or premature closes on the current unprogressed step.
+const STREAM_RETRY_SCAN_LIMIT: i64 = 16;
+
 fn is_tail(kind: &str, payload: &str) -> bool {
     if kind != "activity" {
         return false;
@@ -382,6 +386,222 @@ impl Spend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamFailureKind {
+    Timeout,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartialStage {
+    None,
+    Reasoning,
+    Output,
+}
+
+impl PartialStage {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Output, _) | (_, Self::Output) => Self::Output,
+            (Self::Reasoning, _) | (_, Self::Reasoning) => Self::Reasoning,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
+/// Recent stream-stall or premature-close failures on the exact step this
+/// request is retrying. Fed back in the tail (user role, after the warm prefix)
+/// so a model that keeps stalling while buffering an oversized tool call or
+/// single-turn output can split the work instead of repeating the same failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamRetry {
+    attempts: i64,
+    latest_kind: StreamFailureKind,
+    latest_elapsed_seconds: Option<i64>,
+    partial: PartialStage,
+}
+
+impl StreamRetry {
+    fn notice(&self) -> String {
+        let failure = match self.latest_kind {
+            StreamFailureKind::Timeout => "timed out waiting for the next SSE frame",
+            StreamFailureKind::Closed => {
+                "ended early (upstream SSE stream closed before response.completed)"
+            }
+        };
+        let after = self
+            .latest_elapsed_seconds
+            .map(|seconds| format!(" after {}", duration(seconds)))
+            .unwrap_or_default();
+        let stage = match self.partial {
+            PartialStage::Reasoning => {
+                " after partial reasoning had already arrived and the stream then went silent"
+            }
+            PartialStage::Output => " after partial output had already arrived",
+            PartialStage::None => " before any output arrived",
+        };
+        let lead = if self.attempts == 1 {
+            format!("The previous attempt for this step {failure}{after}{stage}.")
+        } else {
+            format!(
+                "The last {} attempts for this step failed before completing; the latest {failure}{after}{stage}.",
+                self.attempts
+            )
+        };
+        format!(
+            "[Runtime retry notice — not the user; the user has not replied]\n\
+             {lead}\n\
+             This can be a transient upstream stall, or an oversized single output / tool-call argument \
+             (for example writing a large file in one bash call on a model that buffers tool-call JSON until complete, exceeding the stream idle window).\n\
+             If you were about to emit a very large single reply or tool call, split it into smaller incremental steps \
+             (such as writing a file in chunks or sections); otherwise retry normally."
+        )
+    }
+}
+
+fn classify_stream_failure(
+    error: Option<&str>,
+    snapshot: Option<&Value>,
+) -> Option<StreamFailureKind> {
+    if let Some(code) = snapshot
+        .and_then(|value| value.get("error"))
+        .and_then(|value| value.get("code"))
+        .and_then(Value::as_str)
+    {
+        match code {
+            "timeout" => return Some(StreamFailureKind::Timeout),
+            "closed" => return Some(StreamFailureKind::Closed),
+            _ => {}
+        }
+    }
+    let error = error?;
+    if error.contains("idle timeout waiting for SSE") {
+        Some(StreamFailureKind::Timeout)
+    } else if error.contains("stream closed before response.completed") {
+        Some(StreamFailureKind::Closed)
+    } else {
+        None
+    }
+}
+
+fn partial_stage_from_snapshot(snapshot: Option<&Value>) -> PartialStage {
+    let Some(items) = snapshot
+        .and_then(|value| value.get("output"))
+        .and_then(Value::as_array)
+    else {
+        return PartialStage::None;
+    };
+    let mut stage = PartialStage::None;
+    for entry in items {
+        let item_type = entry
+            .get("item")
+            .and_then(|item| item.get("type"))
+            .and_then(Value::as_str);
+        stage = stage.merge(match item_type {
+            Some("reasoning") => PartialStage::Reasoning,
+            _ => PartialStage::Output,
+        });
+    }
+    stage
+}
+
+/// Never fatal: a Thread whose retry history cannot be read loses the notice,
+/// not its request.
+fn stream_retry(connection: &Connection, thread_id: &str) -> Option<StreamRetry> {
+    match read_stream_retry(connection, thread_id) {
+        Ok(retry) => retry,
+        Err(error) => {
+            tracing::warn!(error = %error.message, "could not read a Thread's stream retry history");
+            None
+        }
+    }
+}
+
+fn read_stream_retry(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<StreamRetry>, ApiError> {
+    let progress = connection
+        .query_row(
+            "SELECT id, created_at FROM history_records
+             WHERE thread_id=? AND kind IN ('input','response_output','tool_output','checkpoint')
+             ORDER BY id DESC LIMIT 1",
+            [thread_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let mut query = connection.prepare(
+        "SELECT a.status, a.started_at, a.finished_at, a.idx_tail, a.error, r.snapshot
+         FROM reasoning_audits a
+         LEFT JOIN response_states r ON r.audit_id = a.id AND a.status = 'failed'
+         WHERE a.thread_id=? AND a.request_kind='inference'
+         ORDER BY a.id DESC
+         LIMIT ?",
+    )?;
+    let rows = query
+        .query_map(params![thread_id, STREAM_RETRY_SCAN_LIMIT], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut attempts = 0_i64;
+    let mut latest_kind = None;
+    let mut latest_elapsed_seconds = None;
+    let mut partial = PartialStage::None;
+
+    for (status, started_at, finished_at, idx_tail, error, snapshot_raw) in rows {
+        if status == "completed" {
+            break;
+        }
+        if let Some((progress_id, progress_created_at)) = progress {
+            match idx_tail {
+                Some(tail) if tail < progress_id => break,
+                None if finished_at.unwrap_or(started_at) < progress_created_at => break,
+                _ => {}
+            }
+        }
+        if status != "failed" {
+            continue;
+        }
+        let snapshot = snapshot_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let Some(kind) = classify_stream_failure(error.as_deref(), snapshot.as_ref()) else {
+            continue;
+        };
+        attempts += 1;
+        if latest_kind.is_none() {
+            latest_kind = Some(kind);
+            latest_elapsed_seconds = finished_at.map(|finished| (finished - started_at).max(0));
+        }
+        partial = partial.merge(partial_stage_from_snapshot(snapshot.as_ref()));
+    }
+
+    let Some(latest_kind) = latest_kind else {
+        return Ok(None);
+    };
+    // A single zero-output timeout or drop looks like a slow prefill or
+    // transient upstream hiccup; let the first retry run clean without nudging
+    // the model. Once partial output had already arrived or the same step
+    // stalls repeatedly, feed the observed failure back in the tail.
+    if attempts == 1 && partial == PartialStage::None {
+        return Ok(None);
+    }
+    Ok(Some(StreamRetry {
+        attempts,
+        latest_kind,
+        latest_elapsed_seconds,
+        partial,
+    }))
+}
+
 /// Freezes this request's tail and returns the record id. Called inside the
 /// transaction that compiles the request, after the Manual copies, so the tail
 /// is the last record of the range the model reads.
@@ -422,10 +642,18 @@ pub(super) fn append(
             "read_at": spend.read_at,
         });
     }
+    if let Some(retry) = stream_retry(connection, thread_id) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&retry.notice());
+    }
     if let Some(nudge) = nudge {
         // The nudge closes the tail: the most recent instruction in the request
         // is "the Thread is not done", while the user's message stays the goal.
-        text.push_str("\n\n");
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
         text.push_str(nudge);
     }
     if text.is_empty() {
