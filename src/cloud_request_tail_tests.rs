@@ -629,3 +629,315 @@ fn a_tail_without_a_frozen_role_keeps_the_developer_role() {
     assert_eq!(message["role"], "developer");
     assert_eq!(message["content"], "[spend] $0.00");
 }
+
+fn failed_audit(
+    connection: &Connection,
+    started_at: i64,
+    seconds: i64,
+    idx_tail: i64,
+    error: &str,
+    snapshot: Option<Value>,
+) -> i64 {
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,
+                                          finished_at,idx_tail,error)
+             VALUES('th','inference','model','failed',?,?,?,?)",
+            params![started_at, started_at + seconds, idx_tail, error],
+        )
+        .unwrap();
+    let audit_id = connection.last_insert_rowid();
+    if let Some(snapshot) = snapshot {
+        connection
+            .execute(
+                "INSERT INTO response_states(audit_id,snapshot) VALUES(?,?)",
+                params![audit_id, snapshot.to_string()],
+            )
+            .unwrap();
+    }
+    audit_id
+}
+
+#[test]
+fn first_zero_output_stream_timeout_does_not_inject_retry_notice() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(&connection, "input", json!({"role":"user","content":"go"}));
+    let first_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_000,
+        240,
+        first_tail,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({"output": [], "error": {"code": "timeout"}})),
+    );
+    let second_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled =
+        compile_thread_context(&connection, directory.path(), "th", second_tail).unwrap();
+    let text = tail_text(&compiled.items);
+    assert!(!text.contains("[Runtime retry notice"), "{text}");
+}
+
+#[test]
+fn second_zero_output_stream_timeout_injects_retry_notice_in_user_tail() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(&connection, "input", json!({"role":"user","content":"go"}));
+    let tail_1 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_000,
+        240,
+        tail_1,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({"output": [], "error": {"code": "timeout"}})),
+    );
+    let tail_2 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_250,
+        242,
+        tail_2,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({"output": [], "error": {"code": "timeout"}})),
+    );
+    let tail_3 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail_3).unwrap();
+    let last = compiled.items.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let text = last["content"].as_str().unwrap();
+    assert!(text.contains("[Runtime retry notice"), "{text}");
+    assert!(text.contains("last 2 attempts"), "{text}");
+    assert!(text.contains("4m02s"), "{text}");
+    assert!(text.contains("before any output arrived"), "{text}");
+    assert!(
+        text.contains("split it into smaller incremental steps"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stream_timeout_after_partial_reasoning_injects_retry_notice_on_first_retry() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"write paper"}),
+    );
+    let tail_1 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_000,
+        245,
+        tail_1,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({
+            "output": [{
+                "item": {"id": "rs_1", "type": "reasoning", "status": "in_progress", "summary": [{"type": "summary_text", "text": "planning"}]},
+                "done": false,
+                "record_id": null
+            }],
+            "error": {"code": "timeout"}
+        })),
+    );
+    let tail_2 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail_2).unwrap();
+    let last = compiled.items.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let text = last["content"].as_str().unwrap();
+    assert!(text.contains("[Runtime retry notice"), "{text}");
+    assert!(text.contains("previous attempt"), "{text}");
+    assert!(
+        text.contains("timed out waiting for the next SSE frame"),
+        "{text}"
+    );
+    assert!(text.contains("4m05s"), "{text}");
+    assert!(
+        text.contains("partial reasoning had already arrived"),
+        "{text}"
+    );
+    assert!(
+        text.contains("split it into smaller incremental steps"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stream_closed_after_partial_output_injects_retry_notice() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"generate code"}),
+    );
+    let tail_1 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_000,
+        180,
+        tail_1,
+        "upstream Responses stream: stream closed before response.completed",
+        Some(json!({
+            "output": [{
+                "item": {"id": "fc_1", "type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{\"command\":\"..."},
+                "done": false,
+                "record_id": null
+            }],
+            "error": {"code": "closed"}
+        })),
+    );
+    let tail_2 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail_2).unwrap();
+    let text = tail_text(&compiled.items);
+    assert!(text.contains("[Runtime retry notice"), "{text}");
+    assert!(
+        text.contains("stream closed before response.completed"),
+        "{text}"
+    );
+    assert!(text.contains("3m00s"), "{text}");
+    assert!(
+        text.contains("partial output had already arrived"),
+        "{text}"
+    );
+}
+
+#[test]
+fn non_stream_errors_stay_silent_while_restart_preserves_prior_timeout_notice() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(&connection, "input", json!({"role":"user","content":"go"}));
+    let tail_1 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_000,
+        2,
+        tail_1,
+        "upstream Responses request failed with 429: rate limit",
+        None,
+    );
+    let tail_2 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail_2).unwrap();
+    assert!(!tail_text(&compiled.items).contains("[Runtime retry notice"));
+
+    failed_audit(
+        &connection,
+        1_010,
+        245,
+        tail_2,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({
+            "output": [{"item": {"id": "rs_1", "type": "reasoning"}, "done": false, "record_id": null}],
+            "error": {"code": "timeout"}
+        })),
+    );
+    let tail_3 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_260,
+        40,
+        tail_3,
+        "Request interrupted by a Cybion restart",
+        None,
+    );
+    let tail_4 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail_4).unwrap();
+    let text = tail_text(&compiled.items);
+    assert!(text.contains("[Runtime retry notice"), "{text}");
+    assert!(text.contains("4m05s"), "{text}");
+}
+
+#[test]
+fn stream_retry_notice_survives_continue_and_clears_after_progress_or_completion() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(&connection, "input", json!({"role":"user","content":"go"}));
+    let tail_1 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    failed_audit(
+        &connection,
+        1_000,
+        245,
+        tail_1,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({
+            "output": [{"item": {"id": "rs_1", "type": "reasoning"}, "done": false, "record_id": null}],
+            "error": {"code": "timeout"}
+        })),
+    );
+    // Clicking Continue records an activity, not protocol progress, so the
+    // continued request still informs the model about the previous stall.
+    record(
+        &connection,
+        "activity",
+        json!({"type":"thread_control","action":"continue"}),
+    );
+    let continued_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled =
+        compile_thread_context(&connection, directory.path(), "th", continued_tail).unwrap();
+    assert!(tail_text(&compiled.items).contains("[Runtime retry notice"));
+
+    // Once a new user input lands, the old stall belongs to an earlier step.
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"new task"}),
+    );
+    let new_turn_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled =
+        compile_thread_context(&connection, directory.path(), "th", new_turn_tail).unwrap();
+    assert!(!tail_text(&compiled.items).contains("[Runtime retry notice"));
+
+    // A stall followed by a completed inference also clears the notice.
+    failed_audit(
+        &connection,
+        2_000,
+        245,
+        new_turn_tail,
+        "upstream Responses stream: idle timeout waiting for SSE",
+        Some(json!({
+            "output": [{"item": {"id": "rs_2", "type": "reasoning"}, "done": false, "record_id": null}],
+            "error": {"code": "timeout"}
+        })),
+    );
+    audit_at(&connection, 2_260, 15, 1_000);
+    let after_ok_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled =
+        compile_thread_context(&connection, directory.path(), "th", after_ok_tail).unwrap();
+    assert!(!tail_text(&compiled.items).contains("[Runtime retry notice"));
+}
