@@ -1,436 +1,172 @@
 # Cybion
 
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 **A hosted control surface for AI work that reaches real machines.**
 
-Cybion is the hosted AI execution service at
-[`cybion.ntnl.io`](https://cybion.ntnl.io) — with a mainland-China entry at
-[`cybion.ntnl.top`](https://cybion.ntnl.top) — an operational harness that
-turns OpenAI-compatible models into work on the machines you own. Sign in, pair
-each device as a lightweight Worker, and run Threads that execute real work —
-Bash, Browser Control, and Computer Use on the machine you choose — from
-context you control explicitly and a replayable archive.
+Cybion ([`cybion.ntnl.io`](https://cybion.ntnl.io) · Mainland China: [`cybion.ntnl.top`](https://cybion.ntnl.top)) is an operational AI harness. Model inference, durable history, and context management run in the hosted controller; command execution runs on devices you explicitly enroll. You operate macOS, Linux, and Windows machines — through Bash, Browser Control, and Computer Use — from one web console or one HTTP API, without putting model keys or databases on your machines.
 
-[Open Cybion](https://cybion.ntnl.io) ·
-[Mainland China](https://cybion.ntnl.top) · [Soul](#soul-statements) ·
-[Quick start](#quick-start) ·
-[Context](#context-four-kinds-three-you-control) ·
-[Ultimate Machines](#ultimate-machines) ·
-[Integration API](#integration-api)
-
-## Soul statements
-
-Eleven sentences that decide what Cybion is. Everything else in this README is
-how they are built today.
-
-**1. The brain is in the cloud. The hands are on your devices.**
-
-- **Does:** hold the model key and the whole record on the server, and send
-  each command to a device you paired.
-- **Doesn't:** put a model key on a device, or run your work on a machine
-  nobody enrolled.
-
-**2. A device holds nothing that matters.**
-
-- **Does:** run as one small program with no database and no stored
-  credential, so it can be wiped, replaced, or reinstalled at any time.
-- **Doesn't:** let a device's own state become the record.
-
-**3. "I don't know" is a real answer.**
-
-- **Does:** mark a call whose device disappeared as unknown, and ask for it to
-  be cleaned up.
-- **Doesn't:** report a success or a failure it never saw.
-
-**4. You pay for thinking, not for keeping machines around.**
-
-- **Does:** bill the tokens a model reads and writes.
-- **Doesn't:** bill per device, per seat, or for the time a machine sits idle.
-
-**5. Context is material you own, not memory the model keeps.**
-
-- **Does:** store your Manuals, Notes, and Archive where you can read all of
-  them, and let a Thread load only what a task cites.
-- **Doesn't:** keep working state inside the model or inside an upstream
-  conversation.
-
-**6. Four kinds of context, four lifetimes.**
-
-- **Does:** keep Notes that should clear to zero, Manuals that get revised, an
-  Archive that only grows, and a World that is only ever sampled.
-- **Doesn't:** merge them into one pile, or let a compaction delete what it
-  summarizes.
-
-**7. The World is out there, and it cannot be stored.**
-
-- **Does:** read your machines, your network, and the web as samples taken at
-  one moment, and keep each result as evidence with a time on it.
-- **Doesn't:** build a table, a page, or a model "of the world".
-
-**8. The system never pretends it can undo reality.**
-
-- **Does:** cross a Note out instead of deleting it, append to the Archive
-  instead of rewriting it, and say plainly that revoking access does not undo a
-  command that already ran.
-- **Doesn't:** offer a delete that makes something disappear, or promise a
-  rollback it cannot perform.
-
-**9. Lending a hand is not lending a brain.**
-
-- **Does:** let another user run their own Thread on your device — their model,
-  their context, their key, your machine.
-- **Doesn't:** let them read your Threads, or pass that permission on to a third
-  person.
-
-**10. Seeing, using, and paying are three separate permissions.**
-
-- **Does:** give read-only sharing and Worker grants their own switches and
-  their own revocation.
-- **Doesn't:** let one of them imply another, or bring a revoked grant back to
-  life.
-
-**11. Cybion is a base, not a destination.**
-
-- **Does:** put Threads behind an API key so another product can drive Cybion
-  without our UI, and keep the Archive readable in full so it can be taken
-  away.
-- **Doesn't:** assume you will stay, or treat the web console as the only way
-  in.
-
-**Not finished yet:** Manuals and Notes can only be edited in the console, a job
-handed to another person has no agreed result or deadline, and there is no
-export. They are written here so they do not get quietly dropped.
-
-## Why Cybion
-
-**Explicit context, not hidden memory.** A Thread works from exactly four
-kinds of context — Notes (便签), Manuals (手册), the Archive (档案), and the
-World (世界) — and Cybion stores the first three so a Thread can read them
-whole and you can audit them (see
-[Context](#context-four-kinds-three-you-control)). Durable knowledge is a
-Manual you write — a title, a "use when" description, a body, and a place in a
-tree — created, edited, and trashed from the Manuals page or with
-`write_manual`, and lockable there so a hand-written manual stays out of the
-Thread's reach. Threads find Manuals on demand with `list_manuals` and load
-only what a task cites; source material stays on your devices and network
-services. A Thread that must keep working from a Manual says so with
-`load_manual`, and the controller then delivers its current copy into every
-request — refreshed by itself when the Manual changes and restored after a
-compaction — until the Thread releases it with `unload_manual`. Sticky notes
-are the opposite kind of context: short items a Thread must visibly cross out,
-so "finished" and "dropped" never look alike. Conversations replay from an
-append-only history, the conversation header shows the live context size
-against its budget and the Manuals the Thread keeps loaded, each refreshed by
-the controller as soon as it is edited, and long Threads compact into
-checkpoints instead of overflowing.
-
-**Cloud-hosted inference.** Inference runs in the hosted controller, not on
-your devices. It holds the upstream connection, retries transient model
-failures within a persisted budget, and resumes running Threads after
-restarts. Your machines never carry a model credential. Inference runs on
-[Norm](https://norm.ntnl.io): paste one consumer key in Personal settings and
-every Thread moves onto it.
-
-**One lightweight Worker per device.** A device joins Cybion with a single
-small binary (`./cybion-worker run --background`, a 2–3 MB download) that
-keeps no database and no model credential: it opens one outbound connection
-and executes what the controller sends. It is ≈10–19 MB resident (private
-footprint ~5–7 MB) and stays flat while executing tasks — [see the
-measurements](#device-footprint). Pairing is an in-browser authorization with
-a short code, configuration is written on the device, and upgrades ship
-through the controller's download mirror for networks that cannot reach
-GitHub. Builds cover macOS (Apple Silicon / Intel), Linux (x86_64 / ARM64)
-and Windows, plus Android and
-[iOS](https://github.com/zccz14/cybion-worker-for-ios) apps that are both in
-early development. Bash, Browser Control, and Computer Use run on the machine
-you pick, every call shows which one, and Workers can be shared with other
-Cybion users without exchanging credentials. See
-[Worker onboarding](docs/worker-onboarding.md).
-
-**eXe devices are devices too.** An eXe client needs no Cybion Worker: every
-account holds one Ed25519 key pair whose public half is an address you can see
-and whose private half stays in the cloud, and a device that runs
-`exe trust <address>` becomes one more device in the same list. The Controller
-signs and seals each `bash` call to that address, the eXe relay only moves
-sealed envelopes, and the sealed answer is settled through the same ledger a
-Worker result lands in. One shell verb, no browser, no sharing yet — see
-[eXe devices](docs/exe-devices.md).
-
-**Ultimate Machines that keep watch.** Give Cybion a check command and an
-interval: the machine stays silent while the check returns 0, and when it
-fails, its dedicated Thread is asked to make it pass again. No dashboard to
-watch, no alerts to triage. More below.
-
-## Context: four kinds, three you control
-
-Cybion's premise is that a Thread's working material can be named, and that
-naming it is what makes it governable. Every piece of that material is exactly
-one of four kinds:
-
-| Kind | 中文 | Surface | Lifetime | Stored | Under your control |
-| --- | --- | --- | --- | --- | --- |
-| Note | 便签 | `#/notes`, `add_notes` / `cross_out_notes` | clears to zero | yes, per Thread | yes |
-| Manual | 手册 | `#/manuals`, `write_manual` / `load_manual` | converges | yes, revisions | yes |
-| Archive | 档案 | `#/archive` | only grows | yes, append-only | yes |
-| World | 世界 | none | unbounded | **no** | **no** |
-
-The first three kinds are the context you control explicitly: they are stored
-rather than inferred, they survive compaction, and a Thread reads them whole
-instead of guessing at them. They are ordered by lifetime — a Note should
-reach zero, a Manual converges and then stays put, and the Archive only
-grows.
-
-The fourth is the World: **Universe − Notes − Manuals − Archive**. Everything
-outside those three — your servers and their live state, the network,
-third-party pages, a file that changed under you — is World. It cannot be
-stored whole, cannot be modelled, and changes without asking you. A Thread
-reaches it only by sampling: `bash`, `browser_control`, `computer_use`,
-`view_image`, `normai_web_search`. What comes back is evidence, and evidence
-lands in the Archive; it is never a copy of the World. There is no World page,
-no World tool group, and deliberately no `world_id` anywhere in the product.
-
-The model explains the design. A Manual that says where the World is reachable
-— an SSH host, a NAS, a credential, a server inventory — is a claim, not the
-World itself; a claim can go stale, so it carries a `Use When` condition that
-decides when it is worth reading, and can be locked so it is not rewritten
-carelessly. Notes are short-lived because they are a debt, not knowledge. The
-Archive is append-only because a record that can be edited cannot settle an
-argument about what happened.
-
-The four kinds are also a completeness rule: anything that seems to fit none
-of them is a gap in the model, not an exception — either it is one of the four
-named badly, or the model has to change. There is no fifth kind and no "other"
-bucket. The classifier and naming rules are in the
-[glossary](docs/glossary.md); storage and replay are in
-[context](docs/context.md), and the short-lived kind is in
-[sticky notes](docs/notes.md).
-
-## Ultimate Machines
-
-An Ultimate Machine runs one bash command on a Worker on a fixed interval and
-stays silent while the command returns 0. Its only message is a request to fix
-what the command reports; in the ideal case it never sends anything.
-
-- On failure, the controller appends a repair request to the machine's own
-  Thread: the command, the exit code, the tail of its output, the optional
-  intent, and the success criterion — make the command return 0 again. The
-  Thread is a normal Thread: readable, steerable, and backed by the same
-  history as everything else.
-- Offline Workers notify once per episode through Linkit; a run that never
-  settles is declared lost and retried on the next interval.
-- Create and manage machines on the Machines page (`#/machines`) or from a
-  conversation. Pause, run once immediately, edit or delete at any time; the
-  first run starts right after creation, a finished repair turn re-checks the
-  command at once, pausing also stops the repair Thread's current turn, and
-  deleting keeps the Thread. Machine runs stay out of usage statistics.
-
-```sh
-# An example check — keep the root disk below 90%
-test $(df -Pk / | awk 'NR==2 {print $5}' | tr -d %) -lt 90
-```
-
-The name comes from the Bell Labs joke box whose only function is to switch
-itself off; Cybion's version keeps your services running instead. See
-[Ultimate machines](docs/machines.md).
-
-## Device footprint
-
-The Worker is small, and stays small under load. Measured on three machines
-(macOS 26.5 and Debian 13; October 2026, idle and while executing a task):
-**≈10–19 MB resident** — private footprint ~5–7 MB — from a single
-process that holds no local database and no model credentials.
-
-![Memory footprint: empty vs under load — measured Cybion Worker vs public data](docs/images/worker-footprint.png)
-
-For scale, public numbers from other projects: Codex CLI ~15 MB, OpenCode
-~130 MB, Claude Code ~360–750 MB, ChatGPT Desktop 0.5–3.9 GB. Pi 1.0 on
-Rivet reports 0.82 MB per live session — incremental session memory inside
-one backend process (RSS baseline 223 MB), not a per-process footprint;
-idle sessions hibernate. Machines, versions and methods differ, so treat
-these as magnitude comparisons only. Sources:
-[HN](https://news.ycombinator.com/item?id=46904791),
-[aiya.de5.net](https://aiya.de5.net/t/topic/197),
-[openai/codex#38404](https://github.com/openai/codex/issues/38404),
-[Rivet](https://rivet.dev/changelog/2026-10-01-introducing-pi-1-0-for-rivet/).
-
-"Resident" here is RSS ≈ Activity Monitor's "Real Memory". The virtual
-address space macOS reports for the Worker (466 GB) is reserved address space,
-not memory usage. Task processes spawned while working, and the separate
-Chrome instance that Browser Control launches, are counted separately.
-
-## Quick start
-
-1. **Sign in** at [cybion.ntnl.io](https://cybion.ntnl.io) — or, from
-   mainland China, at [cybion.ntnl.top](https://cybion.ntnl.top): the same
-   workspace through a reverse-proxied entry, with no separate account.
-2. **Connect a device** — open **Workers → Connect a device**, choose the
-   target, download, and start it:
-
-   ```sh
-   ./cybion-worker run --background        # macOS / Linux
-   .\cybion-worker.exe run --background    # Windows PowerShell
-   ```
-
-   Authorize the pairing code in Cybion; the configuration is written on the
-   device automatically, and the guide verifies execution before reporting
-   ready.
-3. **Start a Thread** — for example: "Check what is filling up `/var` on the
-   Linux box and clean it up."
-
-New here? **Using Cybion** (`/#/help`) covers Threads, Manuals, and Worker
-concepts; [First-use guidance](docs/onboarding.md) has the details.
-
-## What you get
-
-| Area | What it does | Docs |
-| --- | --- | --- |
-| Threads | Durable conversations with full execution history; server-side filters and search; archive, restore, and delete; read-only sharing with other Cybion users. | [Threads](docs/threads.md) · [Sharing](docs/thread-sharing.md) · [Recovery](docs/thread-recovery.md) |
-| Manuals | An explicit knowledge tree read on demand; create, edit, and trash from the UI or `write_manual`, and lock from the UI so a Thread cannot rewrite a hand-written manual; ships with a read-only user help manual. | [Manuals](docs/context.md) · [Compaction](docs/context_compacting.md) |
-| Notes | Short items that clear to zero: written by a Thread and visible only there, injected into every request it runs, crossed out by that Thread and torn off only by you. | [Sticky notes](docs/notes.md) |
-| Workers | Bash, Browser Control, and Computer Use on macOS, Linux, and Windows, with Android and iOS apps in early development; pairing, remote upgrades, and worker sharing. | [Onboarding](docs/worker-onboarding.md) · [Sharing](docs/worker-sharing.md) |
-| Ultimate Machines | Scheduled self-checks with automatic repair Threads; Linkit notifications when a device is offline. | [Ultimate machines](docs/machines.md) |
-| Models & tools | One Norm endpoint per account, pasted in as a consumer key, with its own model catalog; web search, image generation, and audio transcription tools; per-thread model, reasoning effort, context budget, and speech-to-text model. | [Service overview](docs/introduction.md) · [Audio input](docs/audio-input.md) |
-| Integration API | Per-user API keys that drive the whole console API (everything but managing keys), with `external_ref` mapping for integrations and short-lived Thread identity tokens the Thread presents to the service that created it. | [Integration API](#integration-api) · [Thread identity](docs/thread-identity.md) |
-| Isolation & audit | One SQLite database per user with owner-only permissions; append-only history; usage statistics; system resource monitor for the root user. | [History](docs/history.md) · [Usage](docs/usage-statistics.md) · [Boundary](docs/product-boundary.md) |
-
-## How it fits together
+[Quick start (1–3 min)](#quick-start) · [How it works](#how-cybion-works) · [Trust & boundaries](#trust-boundaries-and-footprint) · [Integration API](#integration-api) · [Documentation](#documentation)
 
 ```mermaid
 flowchart LR
-  B["Browser and API keys"] <--> C["Hosted controller<br/>threads · inference · history · per-user SQLite"]
-  C <--> U["Model upstream<br/>Norm (norm.ntnl.io)"]
-  C <--> W["Workers on your devices<br/>bash · browser control · computer use"]
+  U["Web Console & API Keys<br/>cybion.ntnl.io / .top"] <--> C["Hosted Controller<br/>Threads · Manuals · Notes · Archive<br/>per-user SQLite"]
+  C <--> N["Model Gateway<br/>Norm (norm.ntnl.io)"]
+  C <--> D["Enrolled Devices<br/>Cybion Worker / eXe<br/>bash · browser · desktop · view_image"]
 ```
 
-Each user's state lives in an isolated SQLite database, and Workers reach the
-controller over a single outbound connection — no listening ports, no model
-credentials, no local database on the device. Binary media (pasted and
-generated images) lives outside the database in a content-addressed object
-store under `~/.cybion/objects/`, and records reference it; see
-[docs/objects.md](docs/objects.md).
+## How Cybion works
+
+Cybion separates **thinking** (in the cloud), **acting** (on your machines), and **working material** (stored where you can inspect and govern it).
+
+### Core concepts
+
+| Concept | What it is |
+| --- | --- |
+| **Thread** | An independent, durable task session with its own model settings, append-only history, execution state, and optional child branches. Survives controller restarts. |
+| **Device (`Worker` / `eXe`)** | A machine you explicitly enroll. Runs **Cybion Worker** (a 2–3 MB single binary over one outbound connection) or an **[eXe](https://exe.ntnl.io)** client (end-to-end encrypted via `exe trust`). Both execute `bash`, `browser_control`, `computer_use`, and `view_image`. |
+| **Norm** | The single model gateway per account (`norm.ntnl.io/v1`). Paste one Norm consumer key in **Personal settings** and every Thread runs through it — no model keys ever touch your devices. |
+| **Ultimate Machine** | A scheduled check command on an owned device. Stays silent while the command exits `0`; when it fails, its dedicated repair Thread is triggered to make it exit `0` again. |
+
+### Context: four kinds, three you control
+
+Instead of hidden "AI memory", every piece of material a Thread works from belongs to exactly one of four named kinds, ordered by lifetime:
+
+| Kind | 中文 | Surface | Lifetime | Stored | You control it |
+| --- | --- | --- | --- | --- | --- |
+| **Note** | 便签 | `#/notes`, `add_notes` / `cross_out_notes` | Clears to zero | Yes, per Thread | Yes |
+| **Manual** | 手册 | `#/manuals`, `write_manual` / `load_manual` | Converges | Yes, versioned tree | Yes |
+| **Archive** | 档案 | `#/archive` | Only grows | Yes, append-only | Yes |
+| **World** | 世界 | None (sampled via tools) | Unbounded | **No** | **No** |
+
+- **Notes** are short-lived obligations owned by one Thread. While notes remain open, Cybion keeps continuing the Thread until they are crossed out or the Thread blocks for user input. Crossing out stamps completion rather than erasing the record.
+- **Manuals** are durable instructions and pointers you maintain in a tree (`title`, `Use When` condition, Markdown body). A Thread loads only what a task cites with `load_manual`; the controller automatically re-delivers the latest copy when edited or after compaction. Lock any Manual in the UI to prevent Threads from modifying it.
+- **Archive** is the immutable, append-only protocol log (`history_records`). Long Threads compact into checkpoints before hitting the context window ceiling without deleting source records.
+- **World** is everything outside those three (`Universe − Notes − Manuals − Archive`): live servers, local files, web pages. A Thread samples it through tools and stores the returned evidence in the Archive.
+
+Full naming and classification rules live in the [Glossary](docs/concepts/glossary.md).
+
+## Typical workflows
+
+**1. Operate multiple machines from one Thread**
+- **Input:** *"Check why disk usage spiked on Linux US and clean old build artifacts without touching live data."*
+- **Execution:** The Thread lists enrolled devices (`cybion_list_workers`), loads your `Project Locations` Manual, runs `bash` explicitly targeted at `Linux US`, and reports the evidence.
+- **Result:** Every command, stdout/stderr, and target device ID is recorded in the Archive.
+
+**2. Zero-noise self-healing with Ultimate Machines**
+- **Setup:** Configure a check command and interval on `#/machines` (or ask a Thread to create one):
+  ```sh
+  test $(df -Pk / | awk 'NR==2 {print $5}' | tr -d %) -lt 90
+  ```
+- **Execution:** While the check exits `0`, Cybion stays silent and consumes **zero tokens**. On non-zero exit, the controller appends the command, exit code, output tail, and intent to the machine's dedicated Thread (`终极机器 · <name>`).
+- **Result:** The Thread diagnoses and fixes the cause; once its turn finishes, the machine immediately re-checks to verify exit `0`. Offline devices notify once per episode via Linkit. See [Ultimate machines](docs/guides/machines.md).
+
+**3. Drive Cybion from an external service (API + Thread identity)**
+- **Setup:** Your ticket or CI system calls `POST /api/threads`, attaches structured background via `POST /api/threads/{id}/context`, and starts work via `POST /api/threads/{id}/inputs`.
+- **Execution:** When the Thread needs to call back into your service, it calls `create_thread_token` to mint a 60-second EdDSA JWT proving its own Thread ID (`sub`), verified against `/.well-known/jwks.json`.
+- **Result:** Your service never embeds a long-lived API secret into prompts or chat history. See [Integration API](docs/guides/api.md).
+
+## Trust, boundaries, and footprint
+
+Giving an AI execution access to real machines is a high-stakes decision. Cybion's safety model is explicit boundaries rather than hidden heuristics:
+
+| Question | How Cybion handles it |
+| --- | --- |
+| **Where do model keys live?** | Only in your isolated per-user SQLite database on the controller (`~/.cybion/users/<uid>.sqlite3`, owner-only permissions). Never sent back to the browser and never placed on a Worker device. |
+| **Does a device expose an inbound port?** | No. A Cybion Worker opens one outbound HTTPS/SSE connection; an eXe device communicates through sealed end-to-end encrypted envelopes with trust configured only on the device (`exe trust`). |
+| **Is Worker sandboxed?** | **No.** A Worker runs as the OS user you launch it under and executes real commands. Every tool call names the exact `worker_id` and target machine. |
+| **What if a device drops mid-command?** | Cybion never guesses success or failure. Unconfirmed timeouts or restarted Workers settle as `execution_outcome: unknown` and instruct the model to inspect and clean up. |
+| **How does billing work?** | You pay Norm for model tokens read and written. Cybion does not bill per device, per seat, or for idle Workers; healthy Ultimate Machine checks consume zero tokens. |
+| **What happens when I share a Thread or Worker?** | Seeing (read-only Thread sharing), using (Worker grants), and paying (Norm key) are three separate switches. Lending a Worker lets the recipient run *their* Thread with *their* model key on your machine; they cannot read your Threads or re-share the grant. Revocation takes effect immediately (without pretending to undo commands already run). |
+
+### Device footprint
+
+A Cybion Worker is a 2–3 MB single binary with no local database and no model credentials. Measured on macOS 26.5 and Debian 13 (October 2026, idle and executing tasks): **≈10–19 MB resident** (private footprint ~5–7 MB), staying flat under load.
+
+![Memory footprint: empty vs under load — measured Cybion Worker vs public data](docs/images/worker-footprint.png)
+
+<details>
+<summary>Measurement notes and public reference numbers</summary>
+
+Public reference points for scale (different machines, versions, and methods — order-of-magnitude comparison only): Codex CLI ~15 MB, OpenCode ~130 MB, Claude Code ~360–750 MB, ChatGPT Desktop 0.5–3.9 GB, Pi 1.0 on Rivet 0.82 MB incremental per live session (223 MB backend RSS baseline). Sources: [HN](https://news.ycombinator.com/item?id=46904791), [aiya.de5.net](https://aiya.de5.net/t/topic/197), [openai/codex#38404](https://github.com/openai/codex/issues/38404), [Rivet](https://rivet.dev/changelog/2026-10-01-introducing-pi-1-0-for-rivet/).
+
+"Resident" is RSS (≈ Activity Monitor "Real Memory"). macOS virtual address space (466 GB) is reserved address space, not memory usage. Child processes spawned by tasks and Chrome launched by Browser Control are counted separately.
+
+</details>
+
+### Design commitments and current limitations
+
+Cybion is governed by eleven explicit commitments — *"The brain is in the cloud, the hands are on your devices"*, *"A device holds nothing that matters"*, *"'I don't know' is a real answer"*, *"The system never pretends it can undo reality"*, *"Lending a hand is not lending a brain"*, and *"Cybion is a base, not a destination"*. Read the full [Soul statements](docs/concepts/soul.md) and [Product boundary](docs/concepts/product-boundary.md).
+
+**Not finished yet:**
+- Manuals and Notes are edited in the console or by Thread tools; one-click full Archive export is not packaged yet (records remain readable in full via API).
+- Shared Worker jobs do not yet carry a formal deliverable or deadline contract.
+- Android and iOS Worker apps are in early development (the iOS app is not yet in the controller download mirror).
+
+## Quick start
+
+Choose the shortest path for what you want to verify first:
+
+### Path A: Try Threads in the browser (1 minute, no device required)
+
+1. **Sign in** at [`cybion.ntnl.io`](https://cybion.ntnl.io) (or [`cybion.ntnl.top`](https://cybion.ntnl.top) from mainland China — same account, reverse-proxied entry).
+2. **Connect Norm** — open **Configuration → Personal settings**, paste a consumer key created on [`norm.ntnl.io`](https://norm.ntnl.io) (under Downstream tokens), and save.
+3. **Start a Thread** — open **Threads**, send your first message, and optionally add a Manual under `#/manuals` (for example, your project locations).
+
+### Path B: Connect a device (3 minutes)
+
+Once Path A is complete, enroll any macOS, Linux, or Windows machine using either option:
+
+- **Option 1 — Cybion Worker (recommended for most setups):**
+  Open **Work → Workers → Connect a device**, download the binary for your platform (served from the controller mirror for networks without GitHub access), and start it:
+  ```sh
+  ./cybion-worker run --background        # macOS / Linux
+  .\cybion-worker.exe run --background    # Windows PowerShell
+  ```
+  Authorize the 12-character pairing code in Cybion. Configuration writes automatically on the device, and the guide verifies command execution before marking it ready. See [Worker onboarding](docs/guides/worker-onboarding.md).
+
+- **Option 2 — eXe device (end-to-end encrypted, no Worker binary needed):**
+  Run `exe trust <your Cybion eXe address>` on the device, then paste the device address from `exe status` into **Workers**. See [eXe devices](docs/guides/exe-devices.md).
+
+Then start a Thread referencing that machine — for example: *"Check what is filling up `/var` on Linux US."* In-app guidance is always available at `/#/help` (see [First-use guidance](docs/guides/onboarding.md)).
 
 ## Integration API
 
-Create an API key in the Cybion UI. The key is scoped to one Auth Mini user and
-is shown only once. Both web entries serve the same API: from mainland China,
-put `https://cybion.ntnl.top` where the commands below use
-`https://cybion.ntnl.io`.
-
-A key is a full credential for its account, not a narrow one: it authenticates
-every route the web console authenticates, so an integration can drive Threads,
-Manuals, Notes, Workers, Ultimate Machines and sharing through `/api/...` exactly
-as the browser does. The one surface it cannot reach is managing keys — listing,
-minting and revoking a key needs a live browser session — so a leaked key can
-never outlive its own revocation. One integration route also stays session-only
-because it hands your Auth Mini identity to another service: Linkit bot setup.
-Treat a key like a password for the whole account.
+Create a per-user API key in **Configuration → API keys**. A key drives the entire console API (Threads, Manuals, Notes, Devices, Ultimate Machines, and sharing) — except managing API keys and Linkit bot setup, which stay browser-session-only.
 
 ```sh
 export CYBION_API_KEY='cyb_<user-id>_<secret>'
-curl -X POST https://cybion.ntnl.io/api/threads \
-  -H "Authorization: Bearer $CYBION_API_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"Summarize the release","model":"deepseek-flash"}'
+
+# Create a Thread, attach folded background context, then start a turn
+THREAD_ID=$(curl -sS -X POST https://cybion.ntnl.io/api/threads   -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json'   -d '{"title":"Summarize the release","model":"deepseek-flash"}' | jq -r '.id')
+
+curl -sS -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/context"   -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json'   -d '{"content":"Ticket #12 · checkout times out · reporter CZ"}'
+
+curl -sS -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/inputs"   -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json'   -d '{"input":"Check why checkout hangs after pressing pay."}'
 ```
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/api/threads` | Create a thread. |
-| `GET` | `/api/threads/{id}` | Read thread metadata and request state. |
-| `GET` | `/api/threads/{id}/history` | Read every durable record in index order. |
-| `POST` | `/api/threads/{id}/inputs` | Append input and start inference. |
-| `POST` | `/api/threads/{id}/context` | Append integration context as a folded developer message; starts no turn. |
+When a Thread calls back into your service, it mints a 60-second EdDSA JWT via `create_thread_token` (`sub` = Thread ID), verifiable against `https://cybion.ntnl.io/.well-known/jwks.json`.
 
-`POST /api/threads` also accepts `initial_manual_ids`, the Manuals the Thread
-must hold from its very first request: every one of them is bound before the
-first input compiles. Omitted, the Thread starts with the account default from
-Configuration → Personal settings. See
-[Initial Manuals](docs/context.md#initial-manuals).
-
-`POST /api/threads/{id}/inputs` accepts
-`{"input":"...","images":["data:image/png;base64,..."]}` and returns the new
-`record_idx`; `images` is optional, and each entry must be a png/jpeg/webp/gif
-base64 data URL. Poll the thread and history endpoints for the result.
-
-`POST /api/threads/{id}/context` accepts `{"content":"..."}` and appends
-background the integration already holds. The conversation shows it folded,
-the model reads it as a developer message, and it starts no turn — so the
-supported shape of an integration is create the Thread empty, append its
-context, then send the first human message as input:
-
-```sh
-curl -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/context" \
-  -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"content":"Ticket #12 · checkout times out · reporter CZ"}'
-curl -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/inputs" \
-  -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"input":"The checkout page hangs after I press pay."}'
-```
-
-### Thread identity
-
-A Thread can prove which Thread it is. `create_thread_token` signs a
-sixty-second EdDSA JWT whose `sub` is the calling Thread, and publishes the
-public keys at `/.well-known/jwks.json` — so the service that created the Thread
-verifies the token itself, without holding a Cybion secret and without putting
-one in the conversation:
-
-```ts
-const { payload } = await jwtVerify(token, jwks, {
-  issuer: 'https://cybion.ntnl.io',
-  algorithms: ['EdDSA'],
-});
-// payload.sub is the Thread id you recorded when you created it
-```
-
-The token says *which* Thread is calling and nothing else; what that Thread may
-do stays in the verifier's own tables. The tool takes no arguments, so a model
-cannot name another Thread, and a token found in an archive later is expired.
-See [Thread identity](docs/thread-identity.md).
+See the full endpoint table, presets, attachments, and JWKS verification example in [Integration API](docs/guides/api.md) and [Thread identity](docs/reference/thread-identity.md).
 
 ## Documentation
 
-- [First-use guidance](docs/onboarding.md) — Threads, Manuals, and Workers.
-- [Glossary](docs/glossary.md) — Context and its four kinds, plus the
-  naming rules.
-- [Threads](docs/threads.md), [thread statuses](docs/thread-status.md),
-  [usage and drafts](docs/thread-usage-and-drafts.md),
-  [recovery](docs/thread-recovery.md), [sharing](docs/thread-sharing.md).
-- [Manuals](docs/context.md) and [context compaction](docs/context_compacting.md).
-- [Sticky notes](docs/notes.md) — the zero-target kind of context.
-- [Math rendering](docs/math.md) — how formulas reach every Markdown surface through the shared renderer.
-- [Worker onboarding](docs/worker-onboarding.md) and [worker sharing](docs/worker-sharing.md).
-- [Ultimate machines](docs/machines.md).
-- [Thread identity](docs/thread-identity.md) — the token a Thread presents to the
-  service that created it, and what a verifier must check.
-- [History table](docs/history.md) and [usage statistics](docs/usage-statistics.md).
-- [Service overview](docs/introduction.md) and [Responses parity notes](docs/responses-codex-parity.md).
-- [Product boundary](docs/product-boundary.md) — detailed behavior, delivery,
-  and storage semantics (the former README fine print).
+Full index: [docs/README.md](docs/README.md)
 
-In the app: **Using Cybion** (`/#/help`), **History** (`/#/archive`),
-**Machines** (`/#/machines`).
+| Layer | Purpose | Key docs |
+| --- | --- | --- |
+| **Guides** | Step-by-step setup and operations | [First-use guidance](docs/guides/onboarding.md) · [Worker onboarding](docs/guides/worker-onboarding.md) · [eXe devices](docs/guides/exe-devices.md) · [Ultimate machines](docs/guides/machines.md) · [Integration API](docs/guides/api.md) · [Thread sharing](docs/guides/thread-sharing.md) · [Worker sharing](docs/guides/worker-sharing.md) |
+| **Concepts** | Mental model, commitments, and boundaries | [Soul statements](docs/concepts/soul.md) · [Glossary](docs/concepts/glossary.md) · [Hosted service overview](docs/concepts/introduction.md) · [Product boundary](docs/concepts/product-boundary.md) |
+| **Reference** | Replay, storage, status, accounting, and parity specs | [Threads](docs/reference/threads.md) · [Context replay](docs/reference/context.md) · [Compaction](docs/reference/context_compacting.md) · [Notes](docs/reference/notes.md) · [History](docs/reference/history.md) · [Recovery](docs/reference/thread-recovery.md) · [Usage statistics](docs/reference/usage-statistics.md) · [Thread identity](docs/reference/thread-identity.md) |
+| **Design & Product** | UI design system and product positioning | [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md) |
 
 ## Viewer clients
 
-The hosted web app at [`cybion.ntnl.io`](https://cybion.ntnl.io) — or its
-mainland-China entry, [`cybion.ntnl.top`](https://cybion.ntnl.top) — is the
-control surface, and a modern browser runs it directly. Some platforms cannot
-use the browser they have — an Android WebView too old for the session check, or
-a desktop where the user wants an app icon and a real window. [`clients/`](clients/)
-packages the web app into small native **viewer** shells that render it and
-nothing else:
-
-- [`clients/android/`](clients/android/) — a minimal Java `WebView` activity.
-- [`clients/macos/`](clients/macos/) — a minimal Swift `WKWebView` app bundle.
-
-A shell holds no model, no Worker, and no credentials: execution still happens
-on a paired [Worker](docs/worker-onboarding.md). Both shells inject a shared
-[Ed25519 shim](clients/shell/ed25519-polyfill.js) before any page script so the
-session check passes where `crypto.subtle` lacks Ed25519. See
-[clients/README.md](clients/README.md) and
-[clients/docs/compatibility.md](clients/docs/compatibility.md).
+The web console at `cybion.ntnl.io` / `cybion.ntnl.top` runs directly in modern browsers. For platforms that need a native window or lack `Ed25519` in `crypto.subtle`, [`clients/`](clients/) packages minimal native viewer shells ([`clients/android/`](clients/android/) and [`clients/macos/`](clients/macos/)) with a shared [Ed25519 shim](clients/shell/ed25519-polyfill.js). Viewer shells hold no model, Worker, or credentials. See [clients/README.md](clients/README.md).
 
 ## Development and release
+
+This repository contains the hosted controller (Rust) and the web console (React); the release binary embeds `web/dist` and targets Linux `x86_64`.
 
 ```sh
 pnpm --dir web install --frozen-lockfile
@@ -441,24 +177,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-This repository holds the hosted controller (Rust) and the web console
-(React); the release binary embeds `web/dist` and targets Linux x86_64.
-Production state is under `/root/.cybion`; the current schema uses `users/`,
-and databases from the earlier hosted layout are intentionally not migrated.
-New user databases are created on first use. CI runs the full check set
-(browser e2e, parity, smoke and shell tests, cargo) — see
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-
-Related repositories: [`cybion-worker`](https://github.com/zccz14/cybion-worker)
-for desktop and headless Workers,
-[`cybion-worker-for-android`](https://github.com/zccz14/cybion-worker-for-android)
-for the Android app, and
-[`cybion-worker-for-ios`](https://github.com/zccz14/cybion-worker-for-ios) for
-the iPhone app — a Rust core with an in-process command engine, installed from
-Xcode or an unsigned IPA rather than the App Store. The iOS app is not part of
-the controller's download mirror yet.
-
-Pushing a `v*` tag publishes the binary and invokes the AWS Systems Manager
-deployment job. The repository variables are `AWS_DEPLOY_ROLE_ARN`,
-`AWS_REGION`, and `EC2_INSTANCE_ID`. Release history is on
-[GitHub Releases](https://github.com/zccz14/cybion/releases).
+- Production state lives under `/root/.cybion/users/`; binary media lives in content-addressed storage under `~/.cybion/objects/` (see [Object store](docs/reference/objects.md)).
+- CI runs frontend checks, Playwright e2e, parity checks, smoke tests, and Rust checks — see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- Pushing a `v*` tag builds the release binary and deploys via AWS Systems Manager (`AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `EC2_INSTANCE_ID`). Releases: [GitHub Releases](https://github.com/zccz14/cybion/releases).
+- Related repositories: [`cybion-worker`](https://github.com/zccz14/cybion-worker) (desktop/headless Worker), [`cybion-worker-for-android`](https://github.com/zccz14/cybion-worker-for-android), [`cybion-worker-for-ios`](https://github.com/zccz14/cybion-worker-for-ios).

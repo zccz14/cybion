@@ -107,16 +107,16 @@ conversation controls do. Machine identity is always visible near the action.
 - **Work** contains Threads, Workers, and Ultimate Machines. Device management
   and scheduled machine checks belong to the user's work, alongside
   conversations.
-- **Governed contexts** contains the three kinds of context, ordered by lifetime:
+- **Context** contains the three stored kinds of context, ordered by lifetime:
   Notes (`#/notes`, cleared to zero), the Manual (`#/manuals`, the knowledge tree
   read on demand), and the Archive (`#/archive`, the append-only record).
 - **Audit** contains usage statistics, reasoning requests, and Worker calls. Usage statistics combines token accounting, request
   outcomes, Worker call duration and traffic; see
-  [usage statistics](docs/usage-statistics.md).
+  [usage statistics](docs/reference/usage-statistics.md).
 - **Administration**, visible only to administrators, contains Users, System
   resources, and **System configuration** (`#/admin/configuration`). Users
   reports every running Thread by the party that owes its next step — kernel,
-  inference or device — see [administrator users](docs/admin-users.md).
+  inference or device — see [administrator users](docs/reference/admin-users.md).
 - **Configuration** contains **Personal settings** (`#/configuration`), API keys,
   and Tools. Personal settings contains new-thread defaults, the Norm card
   (the account's only endpoint: one pasted consumer key, and stopping is the
@@ -132,7 +132,7 @@ every global setting write.
 
 ## Thread execution status
 
-Use the shared [Thread status vocabulary](docs/thread-status.md): amber segmented
+Use the shared [Thread status vocabulary](docs/reference/thread-status.md): amber segmented
 loader for running, amber inward arrows for compaction, green check for completed,
 red warning triangle for failed, muted square for stopped, and muted dashed message
 square for ready. Every list row shows a status label. Selection is neutral and
@@ -147,7 +147,7 @@ Every Thread row shows cumulative reported Tokens and input-weighted cache rate
 in secondary text, alongside its existing title and status. The conversation
 header exposes exact totals and an expandable input/output/cache breakdown.
 Unknown cache data is `—`, distinct from a measured `0%`.
-See [accounting and persistence](docs/thread-usage-and-drafts.md).
+See [accounting and persistence](docs/reference/thread-usage-and-drafts.md).
 
 Composer text is independent for every account, Thread, and the new-thread page.
 Restore it from this browser on navigation/reload. Only server-acknowledged input
@@ -163,7 +163,7 @@ join the pasted thumbnails, audio joins the voice clips, and a text file becomes
 a removable chip that is sent inside the message as a named, fenced block. A
 file the composer cannot send is named with its reason rather than dropped
 silently, and a message past the Controller's input ceiling explains itself
-before sending. See [attachments](docs/attachments.md).
+before sending. See [attachments](docs/reference/attachments.md).
 Explain local persistence visibly and warn if browser storage cannot save it.
 Existing drafts take precedence over automatic prefills. Draft persistence does
 not imply cross-device synchronization or automatic submission.
@@ -188,4 +188,4 @@ Shared conversations keep the existing history renderer, status, usage, image
 previews and live updates, but replace all execution controls with a persistent
 read-only/owner notice. Viewer display preferences never write owner settings.
 Revocation removes cached content and stops polling; temporary failures offer
-retry without pretending access was revoked. See [Thread sharing](docs/thread-sharing.md).
+retry without pretending access was revoked. See [Thread sharing](docs/guides/thread-sharing.md).

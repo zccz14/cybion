@@ -3,7 +3,7 @@
 //! Request handling never scans raw history: a background patrol folds raw
 //! rows into hour buckets, totals and day activity, then materializes the
 //! per-range snapshot rows (`stats_view_*`) that `/api/insights` reads.
-//! See `docs/usage-statistics.md` for the full architecture.
+//! See `docs/reference/usage-statistics.md` for the full architecture.
 
 use super::*;
 use chrono::{TimeZone, Utc};
