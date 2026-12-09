@@ -11,8 +11,8 @@
  * The second point is the one that keeps changing: a component that renders a
  * form but leaves the reading, diffing and saving to the caller has not
  * encapsulated anything — it has published its internals as a to-do list. So
- * every surface that needs data ships a hook that does that work (`useThreadDefaultsForm`,
- * `useNewThreadSettings`, `useThreadSettingsPanel`) and the host only passes the
+ * every surface that needs data ships a hook that does that work (`useNewThreadSettings`,
+ * `useThreadSettingsPanel`) and the host only passes the
  * value around.
  *
  * `tests/public-api.test.ts` freezes this list.
@@ -43,18 +43,18 @@ export { useComposerFiles } from "./hooks/use-composer-files"
 export { useComposerImages } from "./hooks/use-composer-images"
 export type { ComposerFile, SkippedFile, SkippedFileReason } from "./lib/composer-files"
 
-// The settings surface: three components, three hooks, and the value they all
+// The settings surface: three components, two hooks, and the value they all
 // pass around. The host never converts, diffs or assembles a payload itself.
 export { ThreadSettingsFields } from "./components/thread-settings-fields"
 export { ThreadSettingsPopover } from "./components/thread-settings-popover"
 export { ThreadSettingsButton } from "./components/thread-settings-button"
-export { useThreadDefaultsForm, useNewThreadSettings, useThreadSettingsPanel } from "./hooks/use-thread-settings-form"
-export type { ThreadDefaultsForm, NewThreadSettings, ThreadSettingsPanel } from "./hooks/use-thread-settings-form"
+export { useNewThreadSettings, useThreadSettingsPanel } from "./hooks/use-thread-settings-form"
+export type { NewThreadSettings, ThreadSettingsPanel } from "./hooks/use-thread-settings-form"
 export type { ReasoningEffort, ThreadSettings } from "./lib/thread-settings"
 export { REASONING_EFFORTS } from "./lib/thread-settings"
 
 // The wire shapes the props and hooks carry.
-export type { Language, Thread, ThreadDefaults } from "./api"
+export type { Language, Thread, ThreadPreset } from "./api"
 export type { HistoryRecord, ThreadHistoryWindow } from "./lib/thread-history"
 export type { ManualSummary, Worker } from "./components/history-message"
 export type { ThreadDisplayStatus } from "./lib/thread-status"

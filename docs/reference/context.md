@@ -309,11 +309,11 @@ against (see below), one chip per bound Manual, not one per delivery.
 
 ## Initial Manuals
 
-A Thread can also be told which Manuals it must hold from the start. The
-account default lives in `thread_defaults.initial_manual_ids` and is edited
-under Configuration → Personal settings; each Thread carries the list it was
-created with in `threads.initial_manual_ids`, and the thread settings popover
-overrides it for one Thread. Creating a Thread copies the effective list into
+A Thread can also be told which Manuals it must hold from the start. Presets
+(including the built-in `default` preset under Thread presets) hold
+`initial_manual_ids`; creating a Thread copies the chosen preset's list onto
+`threads.initial_manual_ids`, and the thread settings popover edits that
+Thread's own list directly. Creating a Thread copies the list into
 `thread_manual_loads` before the first input compiles, which is the whole
 promise: the first request of the Thread already carries every copy as a
 developer message, and no turn is spent calling `load_manual`. The list is
@@ -456,10 +456,10 @@ appended only after a transaction verifies that the source tail is still the
 latest protocol record. The retry then starts at the new checkpoint record.
 
 A thread also compacts before inference when its estimated replayed context
-exceeds the effective context budget (`threads.context_budget_tokens`, falling
-back to the user's `thread_defaults.context_budget_tokens`, default 200,000
-tokens). The estimate combines the latest measured inference input with appended
-record bytes. `0` disables proactive compaction for that thread or user; the
+exceeds `threads.context_budget_tokens` (copied from the chosen preset at
+creation, built-in `default` preset value 200,000 tokens). The estimate combines
+the latest measured inference input with appended record bytes. `0` disables
+proactive compaction for that thread; the
 context-overflow path above still applies.
 
 ## Audit

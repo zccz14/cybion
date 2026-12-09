@@ -75,11 +75,10 @@ import "@zccz14/cybion-components/styles.css"
 
 | 组件 | Props |
 | --- | --- |
-| `ThreadSettingsFields` | `value: ThreadSettings` · `onChange: (value: ThreadSettings) => void` · `mode?: "override" \| "defaults"` · `idPrefix?: string` · `disabled?: boolean` |
+| `ThreadSettingsFields` | `value: ThreadSettings` · `onChange: (value: ThreadSettings) => void` · `idPrefix?: string` · `disabled?: boolean` |
 | `ThreadSettingsPopover` | `value: ThreadSettings` · `onChange: (value: ThreadSettings) => void` · `disabled?: boolean` |
 | `ThreadSettingsButton` | `threadId: string` · `value?: Thread` · `disabled?: boolean` · `className?: string` · `defaultOpen?: boolean` |
 
-`mode="override"` 用于线程（每项可「跟随默认」），`mode="defaults"` 用于账号默认（值本身就是默认）。
 
 ## 钩子
 
@@ -87,7 +86,6 @@ import "@zccz14/cybion-components/styles.css"
 
 | 钩子 | 返回 |
 | --- | --- |
-| `useThreadDefaultsForm({ queryKey? })` | `value: ThreadSettings \| null` · `onChange` · `changed` · `canSave` · `save()` · `pending` · `error: Error \| null` · `saved` · `loading` · `retry()` |
 | `useNewThreadSettings({ queryKey? })` | `value: ThreadSettings \| null` · `onChange` · `model`（`model`/`upstream_id`/`reasoning_effort`/`service_tier_fast`）· `payload`（其余七项，随第一条消息发出）· `loading` · `error` · `retry()` |
 | `useThreadSettingsPanel(threadId, { value?, enabled? })` | `value: ThreadSettings \| null` · `onChange`（只 PATCH 变化的字段）· `pending` · `thread` |
 | `useComposerDraft(identity, threadId \| null)` | `input` · `setInput` · `seed` · `clearSubmitted` · `storageError` |
@@ -95,7 +93,7 @@ import "@zccz14/cybion-components/styles.css"
 | `useComposerAttach({ images, audio, files })` | `(files: File[]) => void`，按类型分流 |
 | `useNowSeconds()` | 定时刷新的当前秒数（相对时间用） |
 
-`ThreadSettings` 的十一项与 `/api/thread-defaults`、Thread 行同名：`model`、`upstream_id`、`reasoning_effort`、`service_tier_fast`、`context_budget_tokens`、`minimal_mode`、`image_generation_model`、`audio_transcription_model`、`max_loaded_manuals`、`initial_manual_ids`、`budget_usd_nanos`。七项可为 `null`，含义是「跟随账号默认」。
+`ThreadSettings` 的十一项与 `/api/thread-presets`、Thread 行同名：`model`、`reasoning_effort`、`service_tier_fast`、`context_budget_tokens`、`minimal_mode`、`image_generation_model`、`audio_transcription_model`、`search_model`、`max_loaded_manuals`、`initial_manual_ids`、`budget_usd_nanos`。全部为具体值（仅 `audio_transcription_model` 为 `null` 表示关闭语音识别，`image_generation_model` 为 `""` 表示关闭图像生成，`budget_usd_nanos` 为 `0` 表示不限花费）。
 
 ## 主题
 

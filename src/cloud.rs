@@ -185,7 +185,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 69;
+const USER_SCHEMA_VERSION: i64 = 70;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -724,15 +724,9 @@ fn externalize_input_audio(
     Ok(stored)
 }
 
-/// The speech-to-text model a call runs with: the per-thread override wins,
-/// otherwise the account default. Null at both levels keeps audio input off.
-fn effective_audio_transcription_model(
-    thread: Option<&ThreadView>,
-    defaults: &ThreadDefaults,
-) -> Option<String> {
-    thread
-        .and_then(|thread| thread.audio_transcription_model.clone())
-        .or_else(|| defaults.audio_transcription_model.clone())
+/// The speech-to-text model a Thread runs with; `None` keeps audio input off.
+fn effective_audio_transcription_model(thread: &ThreadView) -> Option<String> {
+    thread.audio_transcription_model.clone()
 }
 
 /// Posts one multipart transcription request to the Thread's upstream and
@@ -842,18 +836,14 @@ fn truncate_chars(value: &str, limit: usize) -> String {
 async fn prepare_input_audio(
     state: &AppState,
     user: &User,
-    thread: Option<&ThreadView>,
+    audio_model: Option<String>,
     item: &mut Value,
 ) -> Result<(), ApiError> {
-    let defaults = user_db(state, user, false, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await?;
     let stored = externalize_input_audio(state.data_dir.as_path(), item)?;
     if stored.is_empty() {
         return Ok(());
     }
-    let Some(model) = effective_audio_transcription_model(thread, &defaults) else {
+    let Some(model) = audio_model else {
         return Err(ApiError::bad_request(
             "audio input needs a speech-to-text model: pick one from GET {upstream}/models?kind=sst in the settings first",
         ));
@@ -1005,16 +995,12 @@ async fn audio_transcription_tool_output(
             "normai_audio_transcription audio_ref must be a stored object reference",
         ));
     }
-    let defaults = user_db(state, user, false, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await?;
     let model = arguments
         .model
         .clone()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .or_else(|| effective_audio_transcription_model(Some(thread), &defaults));
+        .or_else(|| effective_audio_transcription_model(thread));
     let Some(model) = model else {
         return Ok(json!({"error":"audio input is disabled for this thread"}));
     };
@@ -1084,14 +1070,12 @@ fn app(state: AppState) -> Router {
         .merge(thread_sharing::routes())
         .merge(machines::routes())
         .route("/api/me", get(me))
-        .route(
-            "/api/thread-defaults",
-            get(read_thread_defaults).put(update_thread_defaults),
-        )
         .route("/api/thread-presets", get(list_thread_presets))
         .route(
             "/api/thread-presets/{name}",
-            put(update_thread_preset).delete(delete_thread_preset),
+            get(read_thread_preset)
+                .put(update_thread_preset)
+                .delete(delete_thread_preset),
         )
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/start", post(start_thread))
@@ -1791,19 +1775,6 @@ CREATE TABLE IF NOT EXISTS thread_presets (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS thread_defaults (
-  id INTEGER PRIMARY KEY CHECK(id=1),
-  model TEXT NOT NULL,
-  reasoning_effort TEXT NOT NULL CHECK(reasoning_effort IN ('none','low','medium','high','xhigh','max')),
-  service_tier_fast INTEGER NOT NULL CHECK(service_tier_fast IN (0,1)),
-  context_budget_tokens INTEGER NOT NULL DEFAULT 200000,
-  minimal_mode INTEGER NOT NULL DEFAULT 0,
-  image_generation_model TEXT NOT NULL DEFAULT '',
-  max_loaded_manuals INTEGER NOT NULL DEFAULT 12,
-  audio_transcription_model TEXT,
-  initial_manual_ids TEXT NOT NULL DEFAULT '[]',
-  budget_usd_nanos INTEGER NOT NULL DEFAULT 0
-);
 CREATE TABLE IF NOT EXISTS history_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -2449,6 +2420,11 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
             .execute_batch(RETIRE_UPSTREAM_ID)
             .map_err(ApiError::internal)?;
     }
+    // Schema 70 unifies account defaults into the built-in `default` preset:
+    // copy any stored `thread_defaults` row into `thread_presets('default')`,
+    // materialize NULL setting columns on existing Threads as snapshots, and
+    // drop `thread_defaults`. Probed on table existence so fresh databases skip it.
+    retire_thread_defaults(&transaction)?;
 
     transaction.execute_batch(USER_COST_PENDING_INDEXES)?;
     // Schema 58 briefly carried a materialized per-Thread spend table. The spend
@@ -2504,11 +2480,93 @@ fn migrate_thread_blocked(transaction: &rusqlite::Transaction<'_>) -> Result<(),
 /// database already carries both columns from `THREAD_SCHEMA`/`USER_SCHEMA`, so
 /// the upgrade checks before it alters. Retire this upgrade once every user
 /// database is audited at schema 57+; retain the column test.
+fn table_exists(transaction: &rusqlite::Transaction<'_>, table: &str) -> Result<bool, ApiError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+/// Schema 70: fold `thread_defaults` into `thread_presets('default')`, freeze
+/// any NULL setting columns on existing Threads to that snapshot (child Thread
+/// budgets stay 0 so they never inherit the root default), and drop
+/// `thread_defaults`.
+fn retire_thread_defaults(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
+    if !table_exists(transaction, "thread_defaults")? {
+        return Ok(());
+    }
+    let stored: Option<ThreadSettings> = transaction
+        .query_row(
+            "SELECT model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,initial_manual_ids,budget_usd_nanos,search_model
+             FROM thread_defaults WHERE id=1",
+            [],
+            |row| {
+                let raw_search: Option<String> = row.get(10)?;
+                Ok(ThreadSettings {
+                    model: row.get(0)?,
+                    reasoning_effort: row.get(1)?,
+                    service_tier_fast: row.get::<_, i64>(2)? != 0,
+                    context_budget_tokens: row.get(3)?,
+                    minimal_mode: row.get::<_, i64>(4)? != 0,
+                    image_generation_model: row.get(5)?,
+                    max_loaded_manuals: row.get(6)?,
+                    audio_transcription_model: row.get(7)?,
+                    initial_manual_ids: manual_loads::parse_initial_ids(
+                        row.get::<_, Option<String>>(8)?.as_deref(),
+                    ),
+                    budget_usd_nanos: row.get(9)?,
+                    search_model: raw_search
+                        .as_deref()
+                        .map(normalize_search_model)
+                        .unwrap_or(DEFAULT_SEARCH_MODEL)
+                        .to_owned(),
+                })
+            },
+        )
+        .optional()?;
+    let defaults = stored.clone().unwrap_or_default();
+    if let Some(settings) = stored {
+        let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
+        let timestamp = now();
+        transaction.execute(
+            "INSERT OR IGNORE INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
+            params![DEFAULT_PRESET_NAME, encoded, DEFAULT_PRESET_USE_WHEN, timestamp],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE threads
+            SET context_budget_tokens = COALESCE(context_budget_tokens, ?1),
+                minimal_mode = COALESCE(minimal_mode, ?2),
+                image_generation_model = COALESCE(image_generation_model, ?3),
+                max_loaded_manuals = COALESCE(max_loaded_manuals, ?4),
+                audio_transcription_model = CASE WHEN audio_transcription_model = '' THEN NULL ELSE COALESCE(audio_transcription_model, ?5) END,
+                search_model = COALESCE(search_model, ?6),
+                initial_manual_ids = COALESCE(initial_manual_ids, ?7),
+                budget_usd_nanos = COALESCE(budget_usd_nanos, CASE WHEN parent_thread_id IS NULL THEN ?8 ELSE 0 END)",
+        params![
+            defaults.context_budget_tokens,
+            defaults.minimal_mode as i64,
+            defaults.image_generation_model,
+            defaults.max_loaded_manuals,
+            defaults.audio_transcription_model,
+            defaults.search_model,
+            manual_loads::encode_initial_ids(&defaults.initial_manual_ids),
+            defaults.budget_usd_nanos,
+        ],
+    )?;
+    transaction.execute_batch("DROP TABLE thread_defaults;")?;
+    Ok(())
+}
+
 fn migrate_initial_manual_ids(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
     for (table, definition) in [
         ("threads", "TEXT"),
         ("thread_defaults", "TEXT NOT NULL DEFAULT '[]'"),
     ] {
+        if !table_exists(transaction, table)? {
+            continue;
+        }
         let exists: bool = transaction.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='initial_manual_ids')"),
             [],
@@ -2523,15 +2581,14 @@ fn migrate_initial_manual_ids(transaction: &rusqlite::Transaction<'_>) -> Result
     Ok(())
 }
 
-/// Threads and the User default gain `budget_usd_nanos`: the settled USD a
-/// Thread may reach before the kernel stops it and blocks it on its user. A
-/// fresh database already carries both columns from
-/// `THREAD_SCHEMA`/`USER_SCHEMA`, so the upgrade checks before it alters.
 fn migrate_thread_budget(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
     for (table, definition) in [
         ("threads", "INTEGER"),
         ("thread_defaults", "INTEGER NOT NULL DEFAULT 0"),
     ] {
+        if !table_exists(transaction, table)? {
+            continue;
+        }
         let exists: bool = transaction.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='budget_usd_nanos')"),
             [],
@@ -2617,6 +2674,9 @@ fn migrate_thread_preset_name(transaction: &rusqlite::Transaction<'_>) -> Result
 /// 归一到型号名。停在 68 的库由这一步走完；从此 `search_model` 是唯一的名字。
 fn migrate_search_model(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
     for table in ["threads", "thread_defaults"] {
+        if !table_exists(transaction, table)? {
+            continue;
+        }
         let has_model: bool = transaction.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='search_model')"
@@ -2658,6 +2718,9 @@ fn migrate_search_model(transaction: &rusqlite::Transaction<'_>) -> Result<(), A
 // below 66 are no longer supported; keep the upgrade/data-preservation test.
 fn migrate_search_source(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
     for table in ["threads", "thread_defaults"] {
+        if !table_exists(transaction, table)? {
+            continue;
+        }
         let exists: bool = transaction.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='search_source')"),
             [],
@@ -3018,6 +3081,9 @@ fn migrate_user_schema_through_53(
         ("worker_calls", "exe_call_id", "TEXT"),
         ("worker_calls", "exe_envelope", "TEXT"),
     ] {
+        if !table_exists(transaction, table)? {
+            continue;
+        }
         let exists: bool = transaction.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)"),
             [name],
@@ -3243,25 +3309,18 @@ struct ThreadView {
     model: String,
     reasoning_effort: String,
     service_tier_fast: bool,
-    /// Per-thread proactive compaction budget in tokens; `None` follows the
-    /// user default and `0` disables proactive compaction.
-    context_budget_tokens: Option<i64>,
-    /// Per-thread minimal mode override; `None` follows the user default.
-    minimal_mode: Option<bool>,
-    /// Per-thread image generation model override; `None` follows the user
-    /// default and an empty string disables image generation for the Thread.
-    image_generation_model: Option<String>,
-    /// Per-thread cap on the Manuals this Thread keeps loaded; `None` follows
-    /// the user default.
-    max_loaded_manuals: Option<i64>,
-    /// Settled USD spend this Thread may reach, in nanodollars, before the
-    /// kernel stops it and blocks it on its user. `None` follows the user
-    /// default and `0` means no limit.
-    budget_usd_nanos: Option<i64>,
-    /// The Thread that created this one. `None` marks a root Thread: it is the
-    /// only one whose budget falls back to the User default, and the one a
-    /// person started rather than another Thread. Deleting it takes its whole
-    /// branch with it, which is why the API asks before it does.
+    /// Proactive compaction budget in tokens; `0` disables proactive compaction.
+    context_budget_tokens: i64,
+    /// Whether this Thread collapses turns in minimal mode.
+    minimal_mode: bool,
+    /// Image generation model; empty string disables image generation.
+    image_generation_model: String,
+    /// Cap on the Manuals this Thread keeps loaded at once.
+    max_loaded_manuals: i64,
+    /// Settled USD spend this Thread may reach, in nanodollars; `0` means no limit.
+    budget_usd_nanos: i64,
+    /// The Thread that created this one. `None` marks a root Thread. Deleting
+    /// it takes its whole branch with it, which is why the API asks before it does.
     parent_thread_id: Option<String>,
     /// Title of the Thread that created this one; `None` for a root Thread. A
     /// child opened from its own URL shows the way back by name.
@@ -3269,14 +3328,13 @@ struct ThreadView {
     /// How many Threads this one created, for the branch badge in the console.
     branches: i64,
     /// The Manuals this Thread started with, bound into `thread_manual_loads`
-    /// before its first input. `None` follows the user default list.
-    initial_manual_ids: Option<Vec<String>>,
-    /// Per-thread speech-to-text model override; `None` follows the user
-    /// default and null at both levels keeps audio input disabled.
+    /// before its first input.
+    initial_manual_ids: Vec<String>,
+    /// Speech-to-text model; `None` disables audio input.
     audio_transcription_model: Option<String>,
-    /// Web-search model this Thread asks for; null follows the account
-    /// default, and both being unset means [`DEFAULT_SEARCH_MODEL`].
-    search_model: Option<String>,
+    /// Web-search model this Thread asks its upstream for (`deepseek-search` /
+    /// `openai-search`).
+    search_model: String,
     /// When the thread was archived; `None` keeps it in the thread list.
     archived_at: Option<i64>,
     /// Input tokens of the most recent inference request, for the context display.
@@ -3637,21 +3695,20 @@ struct StartThreadInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct ThreadDefaults {
+struct ThreadSettings {
     model: String,
     reasoning_effort: String,
     service_tier_fast: bool,
     #[serde(default = "default_context_budget_tokens")]
     context_budget_tokens: i64,
-    /// Whether threads without an override start in minimal mode.
+    /// Whether threads created from this preset start in minimal mode.
     #[serde(default)]
     minimal_mode: bool,
-    /// Image generation model for threads without an override; empty disables
-    /// image generation.
+    /// Image generation model; empty disables image generation.
     #[serde(default)]
     image_generation_model: String,
-    /// Loaded Manuals a Thread may keep at once when it carries no override of
-    /// its own. A load past the cap is refused, never truncated.
+    /// Loaded Manuals a Thread may keep at once. A load past the cap is refused,
+    /// never truncated.
     #[serde(default = "default_max_loaded_manuals")]
     max_loaded_manuals: i64,
     /// Manuals a new Thread starts with: every one of them is bound before the
@@ -3659,19 +3716,20 @@ struct ThreadDefaults {
     /// Empty starts new Threads with none.
     #[serde(default)]
     initial_manual_ids: Vec<String>,
-    /// Speech-to-text model for threads without an override; null keeps audio
-    /// input disabled until an `sst` model is picked.
+    /// Speech-to-text model; null keeps audio input disabled until an `sst`
+    /// model is picked.
     #[serde(default)]
     audio_transcription_model: Option<String>,
-    /// Web-search model threads without an override ask for; null falls back
-    /// to [`DEFAULT_SEARCH_MODEL`]. `search_source` is the key this struct
-    /// used to carry, and presets saved before the rename still say it — with
-    /// `deny_unknown_fields` on this struct, dropping the alias makes every
-    /// stored preset unreadable.
-    #[serde(default, alias = "search_source")]
-    search_model: Option<String>,
-    /// Settled USD spend a Thread may reach when it carries no override of its
-    /// own, in nanodollars. `0` keeps the limit off.
+    /// Web-search model (`deepseek-search` / `openai-search`). `search_source`
+    /// is the legacy key presets saved before the rename still carry, and `null`
+    /// or omitted falls back to [`DEFAULT_SEARCH_MODEL`].
+    #[serde(
+        default = "default_search_model",
+        alias = "search_source",
+        deserialize_with = "deserialize_search_model_or_default"
+    )]
+    search_model: String,
+    /// Settled USD spend a Thread may reach, in nanodollars. `0` keeps the limit off.
     #[serde(default)]
     budget_usd_nanos: i64,
 }
@@ -3684,7 +3742,24 @@ fn default_max_loaded_manuals() -> i64 {
     manual_loads::DEFAULT_MAX_LOADED_MANUALS
 }
 
-impl Default for ThreadDefaults {
+fn default_search_model() -> String {
+    DEFAULT_SEARCH_MODEL.to_owned()
+}
+
+fn deserialize_search_model_or_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref().map(str::trim) {
+        None | Some("") => default_search_model(),
+        Some("deepseek") | Some("deepseek-search") => "deepseek-search".to_owned(),
+        Some("openai") | Some("openai-search") => "openai-search".to_owned(),
+        Some(other) => other.to_owned(),
+    })
+}
+
+impl Default for ThreadSettings {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_owned(),
@@ -3696,7 +3771,7 @@ impl Default for ThreadDefaults {
             max_loaded_manuals: manual_loads::DEFAULT_MAX_LOADED_MANUALS,
             initial_manual_ids: Vec::new(),
             audio_transcription_model: None,
-            search_model: None,
+            search_model: default_search_model(),
             budget_usd_nanos: 0,
         }
     }
@@ -3713,58 +3788,30 @@ struct UpdateThreadInput {
     reasoning_effort: Option<String>,
     #[serde(default)]
     service_tier_fast: Option<bool>,
-    // `null` clears the override back to the user default; a number sets it.
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    context_budget_tokens: Option<Option<i64>>,
-    // `null` clears the override back to the user default; true/false sets it.
-    #[serde(default, deserialize_with = "deserialize_double_option_bool")]
-    minimal_mode: Option<Option<bool>>,
-    // `null` clears the override back to the user default; an empty string
-    // disables image generation for the thread; a model name enables it.
-    #[serde(default, deserialize_with = "deserialize_double_option_string")]
-    image_generation_model: Option<Option<String>>,
-    // `null` clears the override back to the user default; a number sets the
-    // cap on Manuals this Thread keeps loaded.
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    max_loaded_manuals: Option<Option<i64>>,
-    // `null` clears the override back to the user default; an empty string
-    // disables audio input for the thread; a model name enables it.
+    #[serde(default)]
+    context_budget_tokens: Option<i64>,
+    #[serde(default)]
+    minimal_mode: Option<bool>,
+    /// Empty string disables image generation; a model name enables it.
+    #[serde(default)]
+    image_generation_model: Option<String>,
+    #[serde(default)]
+    max_loaded_manuals: Option<i64>,
+    /// `null` or an empty string disables audio input; a model name enables it.
     #[serde(default, deserialize_with = "deserialize_double_option_string")]
     audio_transcription_model: Option<Option<String>>,
-    // `null` clears the override back to the user default; `deepseek-search` or
-    // `openai-search` picks the search model this Thread asks its upstream for.
-    #[serde(
-        default,
-        alias = "search_source",
-        deserialize_with = "deserialize_double_option_string"
-    )]
-    search_model: Option<Option<String>>,
-    // `null` clears the override back to the user default; a number sets the
-    // settled USD spend this Thread may reach, in nanodollars.
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    budget_usd_nanos: Option<Option<i64>>,
-    // `null` clears the override back to the user default list; an array
-    // replaces it. Either way the Thread's bindings follow the difference.
-    #[serde(default, deserialize_with = "deserialize_double_option_list")]
-    initial_manual_ids: Option<Option<Vec<String>>>,
+    /// `deepseek-search` or `openai-search` (legacy `deepseek`/`openai` also accepted).
+    #[serde(default, alias = "search_source")]
+    search_model: Option<String>,
+    #[serde(default)]
+    budget_usd_nanos: Option<i64>,
+    /// Replaces the Thread's initial Manual list and reconciles its bindings.
+    #[serde(default)]
+    initial_manual_ids: Option<Vec<String>>,
     /// `true` archives the thread and hides it from the thread list; `false`
     /// restores it. Omitted keeps the current state.
     #[serde(default)]
     archived: Option<bool>,
-}
-
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<i64>::deserialize(deserializer)?))
-}
-
-fn deserialize_double_option_bool<'de, D>(deserializer: D) -> Result<Option<Option<bool>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<bool>::deserialize(deserializer)?))
 }
 
 fn deserialize_double_option_string<'de, D>(
@@ -3774,15 +3821,6 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Some(Option::<String>::deserialize(deserializer)?))
-}
-
-fn deserialize_double_option_list<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<Vec<String>>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<Vec<String>>::deserialize(deserializer)?))
 }
 
 #[derive(Deserialize)]
@@ -4031,13 +4069,28 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
     let output_tokens: i64 = row.get(10)?;
     let cached_tokens: i64 = row.get(11)?;
     let missing_cache_requests: i64 = row.get(12)?;
-    let max_loaded_manuals: Option<i64> = row.get(21)?;
-    let audio_transcription_model: Option<String> = row.get(22)?;
+    let context_budget_tokens: i64 = row
+        .get::<_, Option<i64>>(13)?
+        .unwrap_or(DEFAULT_CONTEXT_BUDGET_TOKENS);
+    let minimal_mode: bool = row.get::<_, Option<bool>>(15)?.unwrap_or(false);
+    let image_generation_model: String = row.get::<_, Option<String>>(20)?.unwrap_or_default();
+    let max_loaded_manuals: i64 = row
+        .get::<_, Option<i64>>(21)?
+        .unwrap_or(manual_loads::DEFAULT_MAX_LOADED_MANUALS);
+    let audio_transcription_model: Option<String> = row
+        .get::<_, Option<String>>(22)?
+        .filter(|value| !value.trim().is_empty());
     let initial_manual_ids: Option<String> = row.get(23)?;
     let cost_usd_nanos: i64 = row.get(24)?;
     let cost_settled_requests: i64 = row.get(25)?;
-    let budget_usd_nanos: Option<i64> = row.get(27)?;
+    let budget_usd_nanos: i64 = row.get::<_, Option<i64>>(27)?.unwrap_or(0);
     let parent_thread_id: Option<String> = row.get(28)?;
+    let raw_search_model: Option<String> = row.get(31)?;
+    let search_model = raw_search_model
+        .as_deref()
+        .map(normalize_search_model)
+        .unwrap_or(DEFAULT_SEARCH_MODEL)
+        .to_owned();
     Ok(ThreadView {
         id: row.get(0)?,
         purpose: row.get(16)?,
@@ -4052,19 +4105,17 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
         updated_at: row.get(7)?,
         display_status: row.get(8)?,
         running_summary: row.get(26)?,
-        context_budget_tokens: row.get(13)?,
+        context_budget_tokens,
         context_tokens: row.get(14)?,
-        minimal_mode: row.get(15)?,
-        image_generation_model: row.get(20)?,
+        minimal_mode,
+        image_generation_model,
         max_loaded_manuals,
         budget_usd_nanos,
         parent_thread_id,
         branches: row.get(29)?,
         parent_title: row.get(30)?,
-        search_model: row.get(31)?,
-        initial_manual_ids: initial_manual_ids
-            .as_deref()
-            .map(|raw| manual_loads::parse_initial_ids(Some(raw))),
+        search_model,
+        initial_manual_ids: manual_loads::parse_initial_ids(initial_manual_ids.as_deref()),
         audio_transcription_model,
         archived_at: row.get(17)?,
         usage: ThreadUsage {
@@ -4310,12 +4361,8 @@ fn search_model(value: String) -> Result<String, ApiError> {
 }
 
 /// The web-search model a Thread's calls ask its upstream for.
-fn effective_search_model(thread: Option<&ThreadView>, defaults: &ThreadDefaults) -> String {
-    let chosen = thread
-        .and_then(|thread| thread.search_model.clone())
-        .or_else(|| defaults.search_model.clone())
-        .unwrap_or_else(|| DEFAULT_SEARCH_MODEL.to_owned());
-    normalize_search_model(&chosen).to_owned()
+fn effective_search_model(thread: &ThreadView) -> String {
+    normalize_search_model(&thread.search_model).to_owned()
 }
 
 fn reasoning_effort(value: String) -> Result<String, ApiError> {
@@ -4348,51 +4395,27 @@ fn budget_usd_nanos(value: i64) -> Result<i64, ApiError> {
     Ok(value)
 }
 
-fn load_thread_defaults(connection: &Connection) -> Result<ThreadDefaults, ApiError> {
-    Ok(connection
+/// Loads the built-in `default` preset from `thread_presets`, falling back to
+/// the compiled-in defaults when the account has never customized it.
+fn load_default_preset(connection: &Connection) -> Result<ThreadSettings, ApiError> {
+    let stored: Option<String> = connection
         .query_row(
-            "SELECT model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,initial_manual_ids,budget_usd_nanos,search_model
-             FROM thread_defaults WHERE id=1",
-            [],
-            |row| {
-                Ok(ThreadDefaults {
-                    model: row.get(0)?,
-                    reasoning_effort: row.get(1)?,
-                    service_tier_fast: row.get::<_, i64>(2)? != 0,
-                    context_budget_tokens: row.get(3)?,
-                    minimal_mode: row.get::<_, i64>(4)? != 0,
-                    image_generation_model: row.get(5)?,
-                    max_loaded_manuals: row.get(6)?,
-                    audio_transcription_model: row.get(7)?,
-                    initial_manual_ids: manual_loads::parse_initial_ids(
-                        row.get::<_, Option<String>>(8)?.as_deref(),
-                    ),
-                    budget_usd_nanos: row.get(9)?,
-                    search_model: row.get(10)?,
-                })
-            },
+            "SELECT settings FROM thread_presets WHERE name=?1",
+            [DEFAULT_PRESET_NAME],
+            |row| row.get(0),
         )
-        .optional()?
-        .unwrap_or_default())
+        .optional()?;
+    match stored {
+        Some(raw) => decode_stored_settings(&raw),
+        None => Ok(ThreadSettings::default()),
+    }
 }
 
-async fn read_thread_defaults(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-) -> Result<Json<ThreadDefaults>, ApiError> {
-    user_db(&state, &identity.user, true, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await
-    .map(Json)
-}
-
-/// Every field of a settings snapshot, validated once. The account default and a
-/// preset are the same shape, so they must accept exactly the same values: one
-/// function is what keeps them from drifting apart.
-fn validate_thread_defaults(input: ThreadDefaults) -> Result<ThreadDefaults, ApiError> {
-    let defaults = ThreadDefaults {
-        search_model: input.search_model.map(search_model).transpose()?,
+/// Every field of a settings snapshot, validated once. Every preset — built-in
+/// `default` or named — shares this exact schema and validator.
+fn validate_preset_settings(input: ThreadSettings) -> Result<ThreadSettings, ApiError> {
+    let settings = ThreadSettings {
+        search_model: search_model(input.search_model)?,
         model: model_id(input.model)?,
         reasoning_effort: reasoning_effort(input.reasoning_effort)?,
         service_tier_fast: input.service_tier_fast,
@@ -4407,10 +4430,10 @@ fn validate_thread_defaults(input: ThreadDefaults) -> Result<ThreadDefaults, Api
     // Every Manual the list names is bound when a Thread is created, so the
     // list has to fit the cap those bindings will count against.
     manual_loads::initial_ids_within_cap(
-        &defaults.initial_manual_ids,
-        defaults.max_loaded_manuals,
+        &settings.initial_manual_ids,
+        settings.max_loaded_manuals,
     )?;
-    Ok(defaults)
+    Ok(settings)
 }
 
 /// A preset name travels in a URL and in a tool call, so it stays a slug.
@@ -4444,12 +4467,12 @@ const LEGACY_SETTINGS_KEYS: &[&str] = &["search_source"];
 
 /// 读一条库里的设置：先按今天的字段筛，再严格解。筛不掉的部分是历史噪音，
 /// 不是这条记录的错，所以它不会让整张预设列表变成 500。
-fn decode_stored_defaults(stored: &str) -> Result<ThreadDefaults, ApiError> {
+fn decode_stored_settings(stored: &str) -> Result<ThreadSettings, ApiError> {
     let value: Value = serde_json::from_str(stored).map_err(|_| unreadable_preset())?;
     let Value::Object(mut fields) = value else {
         return Err(unreadable_preset());
     };
-    let schema = serde_json::to_value(ThreadDefaults::default()).map_err(ApiError::internal)?;
+    let schema = serde_json::to_value(ThreadSettings::default()).map_err(ApiError::internal)?;
     let known = schema.as_object().ok_or_else(unreadable_preset)?;
     fields.retain(|key, _| known.contains_key(key) || LEGACY_SETTINGS_KEYS.contains(&key.as_str()));
     serde_json::from_value(Value::Object(fields)).map_err(|_| unreadable_preset())
@@ -4458,7 +4481,10 @@ fn decode_stored_defaults(stored: &str) -> Result<ThreadDefaults, ApiError> {
 /// The settings a preset holds. A name the account does not have is a mistake,
 /// so the error carries the names it does have: that list is how a caller that
 /// only knows preset names from a Manual discovers the real ones.
-fn load_thread_preset(connection: &Connection, name: &str) -> Result<ThreadDefaults, ApiError> {
+fn load_thread_preset(connection: &Connection, name: &str) -> Result<ThreadSettings, ApiError> {
+    if name == DEFAULT_PRESET_NAME {
+        return load_default_preset(connection);
+    }
     let stored: Option<String> = connection
         .query_row(
             "SELECT settings FROM thread_presets WHERE name=?1",
@@ -4467,22 +4493,23 @@ fn load_thread_preset(connection: &Connection, name: &str) -> Result<ThreadDefau
         )
         .optional()?;
     let Some(stored) = stored else {
-        let mut statement = connection.prepare("SELECT name FROM thread_presets ORDER BY name")?;
+        let mut statement =
+            connection.prepare("SELECT name FROM thread_presets WHERE name<>?1 ORDER BY name")?;
         let names = statement
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map([DEFAULT_PRESET_NAME], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         return Err(ApiError::not_found(if names.is_empty() {
-            "Thread preset not found; this account has none".to_owned()
+            "Thread preset not found; available: default".to_owned()
         } else {
-            format!("Thread preset not found; available: {}", names.join(", "))
+            format!(
+                "Thread preset not found; available: default, {}",
+                names.join(", ")
+            )
         }));
     };
-    decode_stored_defaults(&stored)
+    decode_stored_settings(&stored)
 }
 
-/// Where a new Thread's settings come from: the preset it names, otherwise the
-/// account default. This is the only place that answers it, so creation cannot
-/// read one source and report another.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThreadPresetInput {
@@ -4491,7 +4518,7 @@ struct ThreadPresetInput {
     #[serde(default)]
     name: Option<String>,
     use_when: String,
-    settings: ThreadDefaults,
+    settings: ThreadSettings,
 }
 
 /// The condition that says when to reach for this preset. Written like a Manual's
@@ -4552,20 +4579,18 @@ async fn list_thread_presets_output(state: &AppState, user: &User) -> Result<Val
 fn settings_for_new_thread(
     connection: &Connection,
     preset: Option<&str>,
-) -> Result<ThreadDefaults, ApiError> {
+) -> Result<ThreadSettings, ApiError> {
     match preset {
-        // 指名内置那条等于没指名：它本来就是默认。
-        Some(DEFAULT_PRESET_NAME) | None => load_thread_defaults(connection),
+        Some(DEFAULT_PRESET_NAME) | None => load_default_preset(connection),
         Some(name) => load_thread_preset(connection, name),
     }
 }
 
-/// 账户默认配置在内置名下露面：它就是「没有指名预设的线程会拿到什么」。
-/// 放进同一张取单里，改它、读它、把它当预设用，都只有一条路。
+/// 内置默认预设的名字：任何没有指名预设的新线程，都从 `default` 这条预设拷贝快照。
 const DEFAULT_PRESET_NAME: &str = "default";
-/// 内置那条的 `use_when`：模型读预设取单时会看到它，所以它照条件写。
+/// 内置默认预设的 `use_when`：模型读预设列表时会看到它。
 const DEFAULT_PRESET_USE_WHEN: &str =
-    "The account default: every Thread that names no preset starts here.";
+    "The default preset: every Thread that names no preset starts from this snapshot.";
 
 /// One saved settings snapshot, with how many Threads were started from it.
 #[derive(Clone, Debug, Serialize)]
@@ -4573,34 +4598,61 @@ struct ThreadPresetView {
     name: String,
     /// When to reach for this preset. A model reads this before its settings.
     use_when: String,
-    settings: ThreadDefaults,
+    settings: ThreadSettings,
     thread_count: i64,
-    /// true = 内置的账户默认配置（`default`）：能改，不能删、不能改名。
+    /// true = 内置默认预设（`default`）：能改，不能删、不能改名。
     builtin: bool,
 }
 
-/// 内置那条：设置就是账户默认，计数是「没有指名预设的线程」有多少条。
 fn default_preset_view(connection: &Connection) -> Result<ThreadPresetView, ApiError> {
     Ok(ThreadPresetView {
         name: DEFAULT_PRESET_NAME.to_owned(),
         use_when: DEFAULT_PRESET_USE_WHEN.to_owned(),
-        settings: load_thread_defaults(connection)?,
+        settings: load_default_preset(connection)?,
         thread_count: connection.query_row(
-            "SELECT COUNT(*) FROM threads WHERE preset_name IS NULL",
-            [],
+            "SELECT COUNT(*) FROM threads WHERE preset_name IS NULL OR preset_name=?1",
+            [DEFAULT_PRESET_NAME],
             |row| row.get(0),
         )?,
         builtin: true,
     })
 }
 
+fn read_thread_preset_view(
+    connection: &Connection,
+    name: &str,
+) -> Result<ThreadPresetView, ApiError> {
+    if name == DEFAULT_PRESET_NAME {
+        return default_preset_view(connection);
+    }
+    let row: Option<(String, String, i64)> = connection
+        .query_row(
+            "SELECT p.use_when,p.settings,(SELECT COUNT(*) FROM threads t WHERE t.preset_name=p.name)
+               FROM thread_presets p WHERE p.name=?1",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((use_when, settings, thread_count)) = row else {
+        let _ = load_thread_preset(connection, name)?;
+        unreachable!();
+    };
+    Ok(ThreadPresetView {
+        name: name.to_owned(),
+        use_when,
+        settings: decode_stored_settings(&settings)?,
+        thread_count,
+        builtin: false,
+    })
+}
+
 fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>, ApiError> {
     let mut statement = connection.prepare(
         "SELECT p.name,p.use_when,p.settings,(SELECT COUNT(*) FROM threads t WHERE t.preset_name=p.name)
-           FROM thread_presets p ORDER BY p.name",
+           FROM thread_presets p WHERE p.name<>?1 ORDER BY p.name",
     )?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([DEFAULT_PRESET_NAME], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -4616,7 +4668,7 @@ fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>,
                 Ok(ThreadPresetView {
                     name,
                     use_when,
-                    settings: decode_stored_defaults(&settings)?,
+                    settings: decode_stored_settings(&settings)?,
                     thread_count,
                     builtin: false,
                 })
@@ -4637,6 +4689,19 @@ async fn list_thread_presets(
     .map(Json)
 }
 
+async fn read_thread_preset(
+    State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<Caller>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<ThreadPresetView>, ApiError> {
+    let name = thread_preset_name(&name)?;
+    user_db(&state, &identity.user, true, move |connection| {
+        read_thread_preset_view(connection, &name)
+    })
+    .await
+    .map(Json)
+}
+
 async fn update_thread_preset(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
@@ -4649,71 +4714,81 @@ async fn update_thread_preset(
         None => current.clone(),
     };
     let use_when = thread_preset_use_when(&input.use_when)?;
-    let settings = validate_thread_defaults(input.settings)?;
-    // `default` 不是一张快照，它就是账户默认本身：改它等于改默认配置，改名与
-    // 使用说明对它没有意义。
+    let settings = validate_preset_settings(input.settings)?;
     if current == DEFAULT_PRESET_NAME {
+        if target != DEFAULT_PRESET_NAME {
+            return Err(ApiError::bad_request(
+                "the default preset cannot be renamed",
+            ));
+        }
         user_db(&state, &identity.user, true, move |connection| {
-            write_thread_defaults(connection, &settings)?;
+            let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
+            let timestamp = now();
+            connection.execute(
+                "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)
+                 ON CONFLICT(name) DO UPDATE SET settings=excluded.settings,use_when=excluded.use_when,updated_at=excluded.updated_at",
+                params![DEFAULT_PRESET_NAME, &encoded, DEFAULT_PRESET_USE_WHEN, timestamp],
+            )?;
             default_preset_view(connection).map(Json)
         })
         .await
     } else {
+        if target == DEFAULT_PRESET_NAME {
+            return Err(ApiError::bad_request(
+                "another preset already uses this name",
+            ));
+        }
         user_db(&state, &identity.user, true, move |connection| {
-        let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1)",
-            [&current],
-            |row| row.get(0),
-        )?;
-        if exists {
-            let taken: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1 AND name<>?2)",
-                [&target, &current],
+            let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1)",
+                [&current],
                 |row| row.get(0),
             )?;
-            if taken {
-                return Err(ApiError::bad_request("another preset already uses this name"));
+            if exists {
+                let taken: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1 AND name<>?2)",
+                    [&target, &current],
+                    |row| row.get(0),
+                )?;
+                if taken {
+                    return Err(ApiError::bad_request(
+                        "another preset already uses this name",
+                    ));
+                }
+                connection.execute(
+                    "UPDATE thread_presets SET name=?2,settings=?3,use_when=?4,updated_at=?5 WHERE name=?1",
+                    params![&current, &target, &encoded, &use_when, now()],
+                )?;
+            } else {
+                if target != current {
+                    return Err(ApiError::not_found("Thread preset not found"));
+                }
+                connection.execute(
+                    "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
+                    params![&current, &encoded, &use_when, now()],
+                )?;
             }
-            connection.execute(
-                "UPDATE thread_presets SET name=?2,settings=?3,use_when=?4,updated_at=?5 WHERE name=?1",
-                params![&current, &target, &encoded, &use_when, now()],
-            )?;
-        } else {
-            // Nothing to rename: creating under the name in the path is the only
-            // thing this request can mean.
             if target != current {
-                return Err(ApiError::not_found("Thread preset not found"));
+                connection.execute(
+                    "UPDATE threads SET preset_name=?2 WHERE preset_name=?1",
+                    params![&current, &target],
+                )?;
             }
-            connection.execute(
-                "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
-                params![&current, &encoded, &use_when, now()],
-            )?;
-        }
-        // A Thread keeps the name only as a label for counting and display, so a
-        // rename carries that label along: "used 12 times" must not read 0 just
-        // because the preset was renamed. Nothing else on the Thread moves — the
-        // settings it was created with are its own and stay exactly as they were.
-        if target != current {
-            connection.execute(
-                "UPDATE threads SET preset_name=?2 WHERE preset_name=?1",
-                params![&current, &target],
-            )?;
-        }
-        Ok(ThreadPresetView {
-            thread_count: connection.query_row(
-                "SELECT COUNT(*) FROM threads WHERE preset_name=?1",
-                [&target],
-                |row| row.get(0),
-            )?,
-            name: target,
-            use_when,
-            settings,
-            builtin: false,
+            Ok(ThreadPresetView {
+                thread_count: connection.query_row(
+                    "SELECT COUNT(*) FROM threads WHERE preset_name=?1",
+                    [&target],
+                    |row| row.get(0),
+                )?,
+                name: target,
+                use_when,
+                settings,
+                builtin: false,
+            })
         })
-    })
-    .await
-    .map(Json)
+        .await
+        .map(Json)
     }
 }
 
@@ -4725,7 +4800,7 @@ async fn delete_thread_preset(
     let name = thread_preset_name(&name)?;
     if name == DEFAULT_PRESET_NAME {
         return Err(ApiError::bad_request(
-            "the default preset is the account default; edit it instead of deleting it",
+            "the default preset is built-in; edit it instead of deleting it",
         ));
     }
     user_db(&state, &identity.user, true, move |connection| {
@@ -4734,45 +4809,6 @@ async fn delete_thread_preset(
             return Err(ApiError::not_found("Thread preset not found"));
         }
         Ok(json!({ "deleted": true }))
-    })
-    .await
-    .map(Json)
-}
-
-/// 账户默认只有一张，写它的 SQL 也只有这一份：预设页里那条 `default` 走的是同一个函数。
-fn write_thread_defaults(
-    connection: &Connection,
-    defaults: &ThreadDefaults,
-) -> Result<(), ApiError> {
-    connection.execute(
-        "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_model,initial_manual_ids,budget_usd_nanos) VALUES(1,?,?,?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(id) DO UPDATE SET model=excluded.model,reasoning_effort=excluded.reasoning_effort,service_tier_fast=excluded.service_tier_fast,context_budget_tokens=excluded.context_budget_tokens,minimal_mode=excluded.minimal_mode,image_generation_model=excluded.image_generation_model,max_loaded_manuals=excluded.max_loaded_manuals,audio_transcription_model=excluded.audio_transcription_model,search_model=excluded.search_model,initial_manual_ids=excluded.initial_manual_ids,budget_usd_nanos=excluded.budget_usd_nanos",
-        params![
-            defaults.model,
-            defaults.reasoning_effort,
-            defaults.service_tier_fast,
-            defaults.context_budget_tokens,
-            defaults.minimal_mode,
-            defaults.image_generation_model,
-            defaults.max_loaded_manuals,
-            defaults.audio_transcription_model,
-            defaults.search_model,
-            manual_loads::encode_initial_ids(&defaults.initial_manual_ids),
-            defaults.budget_usd_nanos
-        ],
-    )?;
-    Ok(())
-}
-
-async fn update_thread_defaults(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-    Json(input): Json<ThreadDefaults>,
-) -> Result<Json<ThreadDefaults>, ApiError> {
-    let defaults = validate_thread_defaults(input)?;
-    user_db(&state, &identity.user, true, move |connection| {
-        write_thread_defaults(connection, &defaults)?;
-        Ok(defaults)
     })
     .await
     .map(Json)
@@ -5101,71 +5137,58 @@ async fn create_thread_for(
         .image_generation_model
         .map(image_generation_model)
         .transpose()?;
-    let audio_transcription_model = optional_model(input.audio_transcription_model);
-    let search_model = input.search_model.map(search_model).transpose()?;
+    let audio_override = input.audio_transcription_model;
+    let search_model_override = input.search_model.map(search_model).transpose()?;
     let preset = input
         .preset
         .map(|value| thread_preset_name(&value))
         .transpose()?;
     user_db(state, user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let defaults = settings_for_new_thread(&transaction, preset.as_deref())?;
+        let base = settings_for_new_thread(&transaction, preset.as_deref())?;
         let initial_manual_ids =
-            initial_manual_ids.unwrap_or_else(|| defaults.initial_manual_ids.clone());
-        // The list is a promise the creation keeps: every named Manual is bound
-        // here, so the first input already compiles with the copies in front of
-        // the model. Fitting the cap is what makes that promise affordable.
-        let budget_usd_nanos = input.budget_usd_nanos.map(budget_usd_nanos).transpose()?;
+            initial_manual_ids.unwrap_or_else(|| base.initial_manual_ids.clone());
+        let explicit_budget = input.budget_usd_nanos.map(budget_usd_nanos).transpose()?;
         let (created_by, api_key_id, parent_thread_id) = origin.resolve(&transaction)?;
-        // A child is created under its parent's ceilings: the depth bounds how
-        // far a branch may grow, and its slice must fit what the parent has not
-        // already promised or spent. Both are read in this same write
-        // transaction, so two children created at once cannot overcommit.
+        let named_preset = preset.is_some();
+        // Every Thread keeps a full concrete snapshot from its preset (`default`
+        // or named). Only a child Thread without a named preset inherits its
+        // parent's model and starts with budget 0 unless explicitly given a slice.
         let mut model = model;
-        let mut reasoning_effort = reasoning_effort;
-        let mut service_tier_fast = service_tier_fast;
-        let mut context_budget_tokens = context_budget_tokens;
-        let mut minimal_mode = input.minimal_mode;
-        let mut image_generation_model = image_generation_model;
-        let mut max_loaded_manuals = max_loaded_manuals;
-        let mut audio_transcription_model = audio_transcription_model;
-        let mut search_model = search_model;
-        let mut budget_usd_nanos = budget_usd_nanos;
-        // A preset is a snapshot, not a reference: it pins what it held onto this
-        // Thread, so neither a later edit to the preset nor one to the account
-        // default can reach back through it. Pinning `model` is also what lets a
-        // child start on the preset's model instead of inheriting its parent's,
-        // and pinning the rest is what makes the settings panel show the values
-        // the Thread will actually run with.
-        if preset.is_some() {
-            model = Some(model.unwrap_or_else(|| defaults.model.clone()));
-            reasoning_effort =
-                Some(reasoning_effort.unwrap_or_else(|| defaults.reasoning_effort.clone()));
-            service_tier_fast = Some(service_tier_fast.unwrap_or(defaults.service_tier_fast));
-            context_budget_tokens =
-                Some(context_budget_tokens.unwrap_or(defaults.context_budget_tokens));
-            minimal_mode = Some(minimal_mode.unwrap_or(defaults.minimal_mode));
-            image_generation_model = Some(
-                image_generation_model.unwrap_or_else(|| defaults.image_generation_model.clone()),
-            );
-            max_loaded_manuals = Some(max_loaded_manuals.unwrap_or(defaults.max_loaded_manuals));
-            audio_transcription_model =
-                audio_transcription_model.or_else(|| defaults.audio_transcription_model.clone());
-            search_model = search_model.or_else(|| defaults.search_model.clone());
-            budget_usd_nanos = Some(budget_usd_nanos.unwrap_or(defaults.budget_usd_nanos));
+        if named_preset {
+            model = Some(model.unwrap_or_else(|| base.model.clone()));
         }
+        let budget_usd_nanos = if parent_thread_id.is_some() {
+            if named_preset {
+                explicit_budget.unwrap_or(base.budget_usd_nanos)
+            } else {
+                explicit_budget.unwrap_or(0)
+            }
+        } else {
+            explicit_budget.unwrap_or(base.budget_usd_nanos)
+        };
         if let Some(parent_thread_id) = parent_thread_id.as_deref() {
             let parent = load_thread(&transaction, parent_thread_id)?;
-            subthreads::check_child(&transaction, &parent, budget_usd_nanos, &defaults)?;
-            // A child inherits its parent's model and endpoint half by half.
-            // They are plumbing the parent already answered, so naming a model
-            // alone changes the model and keeps the endpoint, and a caller that
-            // names neither gets the pair its parent runs on.
+            subthreads::check_child(&transaction, &parent, (budget_usd_nanos > 0).then_some(budget_usd_nanos))?;
             model = Some(model.unwrap_or_else(|| parent.model.clone()));
             resolve_child_upstream(&transaction)?;
         }
-        let loaded_manual_cap = max_loaded_manuals.unwrap_or(defaults.max_loaded_manuals);
-        manual_loads::initial_ids_within_cap(&initial_manual_ids, loaded_manual_cap)?;
+        let reasoning_effort = reasoning_effort.unwrap_or(base.reasoning_effort);
+        let service_tier_fast = service_tier_fast.unwrap_or(base.service_tier_fast);
+        let context_budget_tokens = context_budget_tokens.unwrap_or(base.context_budget_tokens);
+        let minimal_mode = input.minimal_mode.unwrap_or(base.minimal_mode);
+        let image_generation_model =
+            image_generation_model.unwrap_or(base.image_generation_model);
+        let max_loaded_manuals = max_loaded_manuals.unwrap_or(base.max_loaded_manuals);
+        let audio_transcription_model = match audio_override {
+            Some(value) => optional_model(Some(value)),
+            None => base.audio_transcription_model,
+        };
+        let search_model = match search_model_override {
+            Some(value) => value,
+            None => search_model(base.search_model)?,
+        };
+        manual_loads::initial_ids_within_cap(&initial_manual_ids, max_loaded_manuals)?;
         resolve_thread_upstream(&transaction)?;
         let thread = ThreadView {
             id: Uuid::now_v7().to_string(),
@@ -5173,20 +5196,18 @@ async fn create_thread_for(
             created_by: created_by.to_owned(),
             external_ref,
             title,
-            model: model.unwrap_or(defaults.model),
-            reasoning_effort: reasoning_effort.unwrap_or(defaults.reasoning_effort),
-            service_tier_fast: service_tier_fast.unwrap_or(defaults.service_tier_fast),
+            model: model.unwrap_or(base.model),
+            reasoning_effort,
+            service_tier_fast,
             context_budget_tokens,
             minimal_mode,
             image_generation_model,
             max_loaded_manuals,
             budget_usd_nanos,
             parent_thread_id: parent_thread_id.clone(),
-            // A freshly created Thread is handed back as it was written; the
-            // read model fills the parent's title on the next load.
             parent_title: None,
             branches: 0,
-            initial_manual_ids: Some(initial_manual_ids.clone()),
+            initial_manual_ids: initial_manual_ids.clone(),
             audio_transcription_model,
             search_model,
             archived_at: None,
@@ -5212,7 +5233,7 @@ async fn create_thread_for(
                 thread.external_ref,
                 manual_loads::encode_initial_ids(&initial_manual_ids),
                 thread.context_budget_tokens,
-                thread.minimal_mode.map(|value| value as i64),
+                thread.minimal_mode as i64,
                 thread.image_generation_model,
                 thread.max_loaded_manuals,
                 thread.audio_transcription_model,
@@ -5781,7 +5802,22 @@ async fn start_thread(
     Json(input): Json<StartThreadInput>,
 ) -> Result<Json<RequestView>, ApiError> {
     let mut message = input_message(input.input, input.images, input.audios)?;
-    prepare_input_audio(&state, &identity.user, None, &mut message).await?;
+    let audio_model = match input.audio_transcription_model.clone() {
+        Some(value) => optional_model(Some(value)),
+        None => {
+            let preset_name = input
+                .preset
+                .as_deref()
+                .map(thread_preset_name)
+                .transpose()?;
+            user_db(&state, &identity.user, false, move |connection| {
+                Ok(settings_for_new_thread(connection, preset_name.as_deref())?
+                    .audio_transcription_model)
+            })
+            .await?
+        }
+    };
+    prepare_input_audio(&state, &identity.user, audio_model, &mut message).await?;
     let model = model_id(input.model)?;
     let reasoning_effort = reasoning_effort(input.reasoning_effort)?;
     let thread = create_thread_for(
@@ -5860,39 +5896,29 @@ async fn update_thread(
     let reasoning_effort = input.reasoning_effort.map(reasoning_effort).transpose()?;
     let context_budget = input
         .context_budget_tokens
-        .map(|value| value.map(context_budget_tokens).transpose())
+        .map(context_budget_tokens)
         .transpose()?;
     let image_generation_model = input
         .image_generation_model
-        .map(|value| value.map(image_generation_model).transpose())
+        .map(image_generation_model)
         .transpose()?;
     let audio_transcription_model = input.audio_transcription_model.clone().map(optional_model);
-    let search_model = input
-        .search_model
-        .clone()
-        .map(|value| value.map(search_model).transpose())
-        .transpose()?;
-    let budget_usd_nanos = input
-        .budget_usd_nanos
-        .map(|value| value.map(budget_usd_nanos).transpose())
-        .transpose()?;
+    let search_model = input.search_model.map(search_model).transpose()?;
+    let budget_usd_nanos = input.budget_usd_nanos.map(budget_usd_nanos).transpose()?;
     let max_loaded_manuals = input
         .max_loaded_manuals
-        .map(|value| value.map(manual_loads::max_loaded_manuals).transpose())
+        .map(manual_loads::max_loaded_manuals)
         .transpose()?;
     let initial_manual_ids = input
         .initial_manual_ids
-        .map(|value| {
-            value
-                .map(|ids| manual_loads::initial_manual_ids(&ids))
-                .transpose()
-        })
+        .as_deref()
+        .map(manual_loads::initial_manual_ids)
         .transpose()?;
     if title.is_none()
         && model.is_none()
         && reasoning_effort.is_none()
         && input.service_tier_fast.is_none()
-        && input.context_budget_tokens.is_none()
+        && context_budget.is_none()
         && input.minimal_mode.is_none()
         && image_generation_model.is_none()
         && max_loaded_manuals.is_none()
@@ -5905,50 +5931,35 @@ async fn update_thread(
         return Err(ApiError::bad_request("thread update is empty"));
     }
     let updated_at = now();
-    let stored_initial = initial_manual_ids.as_ref().map(|value| {
-        value
-            .as_ref()
-            .map(|ids| manual_loads::encode_initial_ids(ids))
-    });
+    let stored_initial = initial_manual_ids
+        .as_deref()
+        .map(manual_loads::encode_initial_ids);
     let thread = user_db(&state, &identity.user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         load_thread(&transaction, &id)?;
-        // The list in force before and after this write: the bindings follow
-        // the difference, so the Thread holds what its settings promise.
         let reconcile = match initial_manual_ids.as_ref() {
-            Some(value) => {
+            Some(ids) => {
                 let before = manual_loads::effective_initial_ids(&transaction, &id)?;
-                let after = match value {
-                    Some(ids) => ids.clone(),
-                    None => manual_loads::default_initial_ids(&transaction)?,
-                };
-                Some((before, after))
+                Some((before, ids.clone()))
             }
             None => None,
         };
         let changed = transaction.execute(
-            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=CASE WHEN ? THEN ? ELSE context_budget_tokens END,minimal_mode=CASE WHEN ? THEN ? ELSE minimal_mode END,image_generation_model=CASE WHEN ? THEN ? ELSE image_generation_model END,max_loaded_manuals=CASE WHEN ? THEN ? ELSE max_loaded_manuals END,initial_manual_ids=CASE WHEN ? THEN ? ELSE initial_manual_ids END,audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_model=CASE WHEN ? THEN ? ELSE search_model END,budget_usd_nanos=CASE WHEN ? THEN ? ELSE budget_usd_nanos END,archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
+            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=COALESCE(?,context_budget_tokens),minimal_mode=COALESCE(?,minimal_mode),image_generation_model=COALESCE(?,image_generation_model),max_loaded_manuals=COALESCE(?,max_loaded_manuals),initial_manual_ids=COALESCE(?,initial_manual_ids),audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_model=COALESCE(?,search_model),budget_usd_nanos=COALESCE(?,budget_usd_nanos),archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
             params![
                 title,
                 model,
-                    reasoning_effort,
+                reasoning_effort,
                 input.service_tier_fast.map(|value| value as i64),
-                context_budget.is_some(),
-                context_budget.flatten(),
-                input.minimal_mode.is_some(),
-                input.minimal_mode.flatten(),
-                image_generation_model.is_some(),
-                image_generation_model.flatten(),
-                max_loaded_manuals.is_some(),
-                max_loaded_manuals.flatten(),
-                initial_manual_ids.is_some(),
-                stored_initial.flatten(),
+                context_budget,
+                input.minimal_mode.map(|value| value as i64),
+                image_generation_model,
+                max_loaded_manuals,
+                stored_initial,
                 audio_transcription_model.is_some(),
                 audio_transcription_model.flatten(),
-                search_model.is_some(),
-                search_model.flatten(),
-                budget_usd_nanos.is_some(),
-                budget_usd_nanos.flatten(),
+                search_model,
+                budget_usd_nanos,
                 input.archived.is_some(),
                 input.archived.map(|archived| archived.then_some(updated_at)),
                 updated_at,
@@ -6414,7 +6425,13 @@ async fn thread_input(
         move |connection| load_thread(connection, &id)
     })
     .await?;
-    prepare_input_audio(&state, &identity.user, Some(&thread), &mut input).await?;
+    prepare_input_audio(
+        &state,
+        &identity.user,
+        thread.audio_transcription_model.clone(),
+        &mut input,
+    )
+    .await?;
     Ok(Json(
         enqueue_request(state, identity.user, id, input).await?,
     ))
@@ -7187,7 +7204,7 @@ async fn process_request(
         )),
         Err(error) => Err((
             ThreadView {
-                search_model: None,
+                search_model: DEFAULT_SEARCH_MODEL.to_owned(),
                 parent_thread_id: None,
                 parent_title: None,
                 branches: 0,
@@ -7199,12 +7216,12 @@ async fn process_request(
                 model: DEFAULT_MODEL.to_owned(),
                 reasoning_effort: "medium".to_owned(),
                 service_tier_fast: false,
-                context_budget_tokens: None,
-                minimal_mode: None,
-                image_generation_model: None,
-                max_loaded_manuals: None,
-                budget_usd_nanos: None,
-                initial_manual_ids: None,
+                context_budget_tokens: DEFAULT_CONTEXT_BUDGET_TOKENS,
+                minimal_mode: false,
+                image_generation_model: String::new(),
+                max_loaded_manuals: manual_loads::DEFAULT_MAX_LOADED_MANUALS,
+                budget_usd_nanos: 0,
+                initial_manual_ids: Vec::new(),
                 audio_transcription_model: None,
                 archived_at: None,
                 context_tokens: None,
@@ -8562,11 +8579,6 @@ async fn request_agent(
     // or through a call a restart left unanswered. It is spent by the next
     // compile, which is the only place the source range is known to be current.
     let mut pending_compaction = false;
-    let defaults = user_db(state, user, false, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await
-    .map_err(|error| (thread.clone(), Box::new(error)))?;
     loop {
         state
             .set_phase(user, &thread.id, source_record_idx, Phase::Kernel)
@@ -8598,8 +8610,7 @@ async fn request_agent(
         // never outlive the Thread that paid for it.
         let exceeded = user_db(state, user, false, {
             let id = thread.id.clone();
-            let default_budget = defaults.budget_usd_nanos;
-            move |connection| subthreads::exhausted(connection, &id, default_budget)
+            move |connection| subthreads::exhausted(connection, &id)
         })
         .await
         .map_err(|error| (thread.clone(), Box::new(error)))?;
@@ -8658,9 +8669,7 @@ async fn request_agent(
             .map_err(|e| (thread.clone(), Box::new(e)))?;
             continue;
         }
-        let budget = thread
-            .context_budget_tokens
-            .unwrap_or(defaults.context_budget_tokens);
+        let budget = thread.context_budget_tokens;
         if budget > 0 && proactive_compactions < PROACTIVE_COMPACTION_RETRY_LIMIT {
             let estimate = user_db(state, user, false, {
                 let thread_id = thread.id.clone();
@@ -8697,7 +8706,7 @@ async fn request_agent(
         .await
         .map_err(|error| (thread.clone(), Box::new(error)))?;
         let has_workers = !workers.is_empty();
-        let surface = RequestSurface::of(thread, &defaults, has_workers);
+        let surface = RequestSurface::of(thread, has_workers);
         // Neither the notes block nor the continuation nudge is spliced here:
         // the request tail record carries both, frozen by
         // `recovery::current_context` before this range compiled.
@@ -9022,29 +9031,25 @@ struct RequestSurface {
 impl RequestSurface {
     /// The surface a Thread's own turns are sent with. Compaction replays those
     /// turns, so it goes out with this same surface.
-    fn of(thread: &ThreadView, defaults: &ThreadDefaults, has_workers: bool) -> Self {
+    fn of(thread: &ThreadView, has_workers: bool) -> Self {
         Self {
             reasoning_effort: Some(thread.reasoning_effort.clone()),
             service_tier_fast: thread.service_tier_fast,
             worker_tools: has_workers,
             manual_tools: true,
             web_search: true,
-            image_generation: effective_image_generation_model(thread, defaults).is_some(),
-            audio_transcription: effective_audio_transcription_model(Some(thread), defaults)
-                .is_some(),
+            image_generation: effective_image_generation_model(thread).is_some(),
+            audio_transcription: effective_audio_transcription_model(thread).is_some(),
         }
     }
 
     /// Resolves a Thread's surface outside a turn's compiled context.
     async fn resolve(state: &AppState, user: &User, thread: &ThreadView) -> Result<Self, ApiError> {
-        let (defaults, has_workers) = user_db(state, user, false, |connection| {
-            Ok((
-                load_thread_defaults(connection)?,
-                !registered_workers(connection)?.is_empty(),
-            ))
+        let has_workers = user_db(state, user, false, |connection| {
+            Ok(!registered_workers(connection)?.is_empty())
         })
         .await?;
-        Ok(Self::of(thread, &defaults, has_workers))
+        Ok(Self::of(thread, has_workers))
     }
 }
 
@@ -11084,11 +11089,7 @@ async fn web_search_tool_output(
     // Which source the search runs on is a Thread setting: the caller's own
     // channels may not all serve every source, so the choice travels with the
     // Thread instead of being pinned here.
-    let defaults = user_db(state, user, false, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await?;
-    let model = effective_search_model(Some(thread), &defaults);
+    let model = effective_search_model(thread);
     let response = state
         .client
         .post(format!(
@@ -11166,18 +11167,10 @@ struct ImageGenerationArguments {
     reference_images: Option<Vec<usize>>,
 }
 
-/// The image generation model a Thread turn runs with: the per-thread override
-/// wins, otherwise the account default. An empty choice disables the feature
-/// and keeps the image tool out of the request.
-fn effective_image_generation_model(
-    thread: &ThreadView,
-    defaults: &ThreadDefaults,
-) -> Option<String> {
-    let value = thread
-        .image_generation_model
-        .as_deref()
-        .unwrap_or(defaults.image_generation_model.as_str());
-    (!value.is_empty()).then(|| value.to_owned())
+/// The image generation model a Thread runs with; an empty string disables
+/// image generation and keeps the image tool out of the request.
+fn effective_image_generation_model(thread: &ThreadView) -> Option<String> {
+    (!thread.image_generation_model.is_empty()).then(|| thread.image_generation_model.clone())
 }
 
 /// Executes one intercepted `normai_image_generation` call: the controller asks the
@@ -11205,11 +11198,7 @@ async fn image_generation_tool_output(
             "normai_image_generation prompt must not be empty",
         ));
     }
-    let defaults = user_db(state, user, false, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await?;
-    let Some(model) = effective_image_generation_model(thread, &defaults) else {
+    let Some(model) = effective_image_generation_model(thread) else {
         return Ok((
             json!({ "error": "image generation is disabled for this thread" }),
             None,
@@ -14617,39 +14606,31 @@ mod tests {
         connection
             .execute_batch(
                 "ALTER TABLE threads DROP COLUMN audio_transcription_model;
-                 ALTER TABLE thread_defaults DROP COLUMN audio_transcription_model;
                  PRAGMA user_version = 51;",
             )
             .unwrap();
         drop(connection);
 
         let connection = open_user(&path, true).unwrap();
-        for (table, column) in [
-            ("threads", "audio_transcription_model"),
-            ("thread_defaults", "audio_transcription_model"),
-        ] {
-            let present: bool = connection
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)"
-                    ),
-                    [column],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(
-                present,
-                "the schema version must admit every pending column migration: {table}.{column}"
-            );
-        }
+        let present: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='audio_transcription_model')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            present,
+            "the schema version must admit every pending column migration: threads.audio_transcription_model"
+        );
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, USER_SCHEMA_VERSION);
     }
 
-    /// 57 shipped `initial_manual_ids`; a database left at 56 must gain both
-    /// columns before any Thread query names them.
+    /// 57 shipped `initial_manual_ids`; a database left at 56 must gain the
+    /// column before any Thread query names it.
     #[test]
     fn a_previous_version_database_receives_the_initial_manual_columns() {
         let root = tempfile::tempdir().unwrap();
@@ -14658,31 +14639,23 @@ mod tests {
         connection
             .execute_batch(
                 "ALTER TABLE threads DROP COLUMN initial_manual_ids;
-                 ALTER TABLE thread_defaults DROP COLUMN initial_manual_ids;
                  PRAGMA user_version = 56;",
             )
             .unwrap();
         drop(connection);
 
         let connection = open_user(&path, true).unwrap();
-        for (table, column) in [
-            ("threads", "initial_manual_ids"),
-            ("thread_defaults", "initial_manual_ids"),
-        ] {
-            let present: bool = connection
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)"
-                    ),
-                    [column],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(
-                present,
-                "the schema version must admit every pending column migration: {table}.{column}"
-            );
-        }
+        let present: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='initial_manual_ids')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            present,
+            "the schema version must admit every pending column migration: threads.initial_manual_ids"
+        );
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();

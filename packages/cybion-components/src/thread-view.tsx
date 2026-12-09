@@ -5,7 +5,7 @@ import {
 
 import { Markdown } from "@zccz14/ux"
 
-import type { Language, Thread, ThreadDefaults, RequestAck } from "./api"
+import type { Language, Thread, RequestAck } from "./api"
 import { useCybion } from "./provider"
 import { HistoryMessage, type ManualSummary, type Worker } from "./components/history-message"
 import { ThreadHistory } from "./components/thread-history"
@@ -157,9 +157,6 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
     refetchInterval: 1500,
     enabled: Boolean(threadId) && !halted,
   })
-  // A source already carries the settings a reader may see, so the account defaults are
-  // never read for it: they belong to the viewer, not to the Thread being read.
-  const defaults = useQuery({ queryKey: ["thread-defaults"], queryFn: ({ signal }) => transport.request<ThreadDefaults>("/api/thread-defaults", { signal }), enabled: !source })
   // The conversation opens on the window that starts at the most recent user input instead of
   // the whole thread; older pages load on demand, each one a whole turn that starts at the
   // previous input record, until `has_older` clears.
@@ -343,11 +340,9 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   if (denied) return <ThreadDenied language={language} headerLeading={headerLeading} className={className} onRetry={() => { setDenied(false); setHalted(false) }} />
   if (thread.isError || !thread.data) return <ThreadUnavailable error={thread.error} headerLeading={headerLeading} className={className} onRetry={() => void thread.refetch()} />
   const current = thread.data
-  // A Thread states its own budget or follows the owner's default; a summary from a source
-  // may state neither, and inventing the reader's default would misreport the Thread.
-  const contextBudget = current.context_budget_tokens ?? defaults.data?.context_budget_tokens
+  const contextBudget = current.context_budget_tokens ?? undefined
   const contextTokens = current.context_tokens ?? null
-  const minimal = minimalOverride ?? current.minimal_mode ?? defaults.data?.minimal_mode ?? false
+  const minimal = minimalOverride ?? current.minimal_mode ?? false
   // A summary carries `archived_at` only when its owner's Thread is archived; absent
   // means "not stated", which must not render as archived.
   const archived = (current.archived_at ?? null) !== null

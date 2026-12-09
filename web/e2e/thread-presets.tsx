@@ -20,12 +20,19 @@ const manualChoices = [
 const defaults = {
   model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false,
   context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "",
-  audio_transcription_model: null, max_loaded_manuals: 12, budget_usd_nanos: 0,
+  audio_transcription_model: null, search_model: "deepseek-search", max_loaded_manuals: 12, budget_usd_nanos: 0,
   initial_manual_ids: [manualChoices[0].manual_id],
 }
 
-// 三个真实形态的预设：一个研究、一个工程、一个探索。
+// 内置 default 预设 + 三个具名预设。
 const presets = [
+  {
+    name: "default",
+    use_when: "The default preset: every Thread that names no preset copies this snapshot.",
+    settings: { ...defaults },
+    thread_count: 5,
+    builtin: true,
+  },
   {
     name: "researcher",
     use_when: "需要读多份手册做跨源取证、且要最强推理时",
@@ -60,8 +67,7 @@ const fetch: typeof globalThis.fetch = async (input, init) => {
     }
     return new Response(JSON.stringify(presets), { headers: { "Content-Type": "application/json" } })
   }
-  const body = path === "/api/thread-defaults" ? defaults
-    : path === "/api/manual-summaries" ? { manuals: manualChoices }
+  const body = path === "/api/manual-summaries" ? { manuals: manualChoices }
     : url.searchParams.get("kind") === "image" ? { upstreams: [] }
     : url.searchParams.get("kind") === "sst" ? { upstreams: [] }
     : { upstreams: catalogs }

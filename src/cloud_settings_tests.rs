@@ -111,13 +111,26 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
             "{path} must stay deleted"
         );
     }
-    let settings_url = format!("{base}/api/thread-defaults");
-    let defaults = json!({"model":"gpt-6-astra","reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000,"minimal_mode":false,"image_generation_model":"gpt-image-2","audio_transcription_model":null,"search_model":null,"max_loaded_manuals":12,"initial_manual_ids":[],"budget_usd_nanos":0});
     for method in [reqwest::Method::GET, reqwest::Method::PUT] {
         assert_eq!(
             client
-                .request(method, &settings_url)
-                .json(&defaults)
+                .request(method, format!("{base}/api/thread-defaults"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let preset_url = format!("{base}/api/thread-presets/default");
+    let defaults = json!({"model":"gpt-6-astra","reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000,"minimal_mode":false,"image_generation_model":"gpt-image-2","audio_transcription_model":null,"search_model":"deepseek-search","max_loaded_manuals":12,"initial_manual_ids":[],"budget_usd_nanos":0});
+    let preset_body = json!({"use_when": DEFAULT_PRESET_USE_WHEN, "settings": defaults});
+    for method in [reqwest::Method::GET, reqwest::Method::PUT] {
+        assert_eq!(
+            client
+                .request(method, &preset_url)
+                .json(&preset_body)
                 .send()
                 .await
                 .unwrap()
@@ -126,9 +139,9 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         );
     }
     let saved: Value = client
-        .put(&settings_url)
+        .put(&preset_url)
         .bearer_auth(&token)
-        .json(&defaults)
+        .json(&preset_body)
         .send()
         .await
         .unwrap()
@@ -137,9 +150,11 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(saved, defaults);
+    assert_eq!(saved["name"], "default");
+    assert_eq!(saved["builtin"], true);
+    assert_eq!(saved["settings"], defaults);
     let loaded: Value = client
-        .get(&settings_url)
+        .get(&preset_url)
         .bearer_auth(&token)
         .send()
         .await
@@ -149,12 +164,14 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(loaded, defaults);
+    assert_eq!(loaded["settings"], defaults);
     assert_eq!(
         client
-            .put(&settings_url)
+            .put(&preset_url)
             .bearer_auth(&token)
-            .json(&json!({"model":"gpt-6-astra"}))
+            .json(
+                &json!({"use_when": DEFAULT_PRESET_USE_WHEN, "settings": {"model":"gpt-6-astra"}})
+            )
             .send()
             .await
             .unwrap()
@@ -320,10 +337,13 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
         unchanged_features,
         json!({"thread_id_header":true,"session_id_header":false})
     );
-    let other_defaults = json!({"model":"gpt-6-astra","reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000});
+    let other_defaults = json!({
+        "use_when": DEFAULT_PRESET_USE_WHEN,
+        "settings": {"model":"gpt-6-astra","reasoning_effort":"max","service_tier_fast":true,"context_budget_tokens":150000}
+    });
     assert_eq!(
         client
-            .put(&settings_url)
+            .put(&preset_url)
             .bearer_auth(&other_token)
             .json(&other_defaults)
             .send()
@@ -334,6 +354,37 @@ async fn authenticated_http_settings_round_trip_drives_thread_creation() {
     );
     server.abort();
     issuer_task.abort();
+}
+
+async fn read_default_preset_settings(state: &AppState, user: &User) -> ThreadSettings {
+    read_thread_preset(
+        State(state.clone()),
+        browser_identity_for(user),
+        AxumPath(DEFAULT_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings
+}
+
+async fn update_default_preset_settings(
+    state: &AppState,
+    user: &User,
+    settings: ThreadSettings,
+) -> Result<ThreadSettings, ApiError> {
+    update_thread_preset(
+        State(state.clone()),
+        browser_identity_for(user),
+        AxumPath(DEFAULT_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: DEFAULT_PRESET_USE_WHEN.to_owned(),
+            settings,
+        }),
+    )
+    .await
+    .map(|response| response.0.settings)
 }
 
 fn browser_identity_for(user: &User) -> axum::Extension<Caller> {
@@ -480,8 +531,8 @@ async fn available_models_come_from_each_configured_endpoint_catalog() {
     assert!(head.contains("authorization: bearer sk-custom"));
     assert!(head.contains("session-id: "));
 
-    let defaults = ThreadDefaults {
-        search_model: None,
+    let defaults = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "meta-llama/Llama-3.1-8B-Instruct".to_owned(),
@@ -494,14 +545,9 @@ async fn available_models_come_from_each_configured_endpoint_catalog() {
         initial_manual_ids: Vec::new(),
     };
     assert_eq!(
-        update_thread_defaults(
-            State(state),
-            browser_identity_for(&user),
-            Json(defaults.clone())
-        )
-        .await
-        .unwrap()
-        .0,
+        update_default_preset_settings(&state, &user, defaults.clone())
+            .await
+            .unwrap(),
         defaults
     );
 }
@@ -585,11 +631,8 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "defaults-owner").unwrap();
     let other = user_for_subject(&state, "other-owner").unwrap();
-    let initial = read_thread_defaults(State(state.clone()), browser_identity_for(&user))
-        .await
-        .unwrap()
-        .0;
-    assert_eq!(initial, ThreadDefaults::default());
+    let initial = read_default_preset_settings(&state, &user).await;
+    assert_eq!(initial, ThreadSettings::default());
     insert_upstream(&state, &user, "defaults", "http://127.0.0.1:9/v1").await;
     let old_thread = create_thread(
         State(state.clone()),
@@ -599,8 +642,8 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     .await
     .unwrap()
     .0;
-    let defaults = ThreadDefaults {
-        search_model: None,
+    let defaults = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
@@ -612,29 +655,12 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         max_loaded_manuals: 12,
         initial_manual_ids: Vec::new(),
     };
-    let saved = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(defaults.clone()),
-    )
-    .await
-    .unwrap()
-    .0;
+    let saved = update_default_preset_settings(&state, &user, defaults.clone())
+        .await
+        .unwrap();
     assert_eq!(saved, defaults);
-    assert_eq!(
-        read_thread_defaults(State(state.clone()), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        defaults
-    );
-    assert_eq!(
-        read_thread_defaults(State(state.clone()), browser_identity_for(&other))
-            .await
-            .unwrap()
-            .0,
-        initial
-    );
+    assert_eq!(read_default_preset_settings(&state, &user).await, defaults);
+    assert_eq!(read_default_preset_settings(&state, &other).await, initial);
     let new_thread = create_thread(
         State(state.clone()),
         browser_identity_for(&user),
@@ -686,8 +712,8 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     // `old_thread` keeps whatever id it was created with: nothing resolves
     // through it, because the endpoint belongs to the account.
 
-    let reset = ThreadDefaults {
-        search_model: None,
+    let reset = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: initial.model.clone(),
@@ -699,13 +725,9 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
         max_loaded_manuals: 12,
         initial_manual_ids: Vec::new(),
     };
-    let _ = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(reset),
-    )
-    .await
-    .unwrap();
+    let _ = update_default_preset_settings(&state, &user, reset)
+        .await
+        .unwrap();
     let next = create_thread_for(
         &state,
         &user,
@@ -723,8 +745,11 @@ async fn thread_defaults_persist_per_user_and_only_apply_to_new_threads() {
     let connection = open_user(&user.path, false).unwrap();
     assert_eq!(
         connection
-            .query_row("SELECT COUNT(*) FROM thread_defaults", [], |row| row
-                .get::<_, i64>(0))
+            .query_row(
+                "SELECT COUNT(*) FROM thread_presets WHERE name='default'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
             .unwrap(),
         1
     );
@@ -735,8 +760,8 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "validation-owner").unwrap();
     insert_upstream(&state, &user, "validation", "http://127.0.0.1:9/v1").await;
-    let saved = ThreadDefaults {
-        search_model: None,
+    let saved = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
@@ -748,23 +773,19 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
         max_loaded_manuals: 12,
         initial_manual_ids: Vec::new(),
     };
-    let _ = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(saved.clone()),
-    )
-    .await
-    .unwrap();
+    let _ = update_default_preset_settings(&state, &user, saved.clone())
+        .await
+        .unwrap();
     for (model, effort) in [
         ("", "high"),
         ("bad model", "high"),
         ("gpt-6-astra", "invalid"),
     ] {
-        let error = update_thread_defaults(
-            State(state.clone()),
-            browser_identity_for(&user),
-            Json(ThreadDefaults {
-                search_model: None,
+        let error = update_default_preset_settings(
+            &state,
+            &user,
+            ThreadSettings {
+                search_model: DEFAULT_SEARCH_MODEL.to_owned(),
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: model.to_owned(),
@@ -775,17 +796,17 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
                 image_generation_model: String::new(),
                 max_loaded_manuals: 12,
                 initial_manual_ids: Vec::new(),
-            }),
+            },
         )
         .await
         .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
-    let error = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(ThreadDefaults {
-            search_model: None,
+    let error = update_default_preset_settings(
+        &state,
+        &user,
+        ThreadSettings {
+            search_model: DEFAULT_SEARCH_MODEL.to_owned(),
             budget_usd_nanos: 0,
             audio_transcription_model: None,
             model: "gpt-6-astra".to_owned(),
@@ -796,32 +817,26 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
             image_generation_model: "not a model".to_owned(),
             max_loaded_manuals: 12,
             initial_manual_ids: Vec::new(),
-        }),
+        },
     )
     .await
     .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        read_thread_defaults(State(state.clone()), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        saved
-    );
+    assert_eq!(read_default_preset_settings(&state, &user).await, saved);
     for input in [
         json!({"model":"gpt-6-astra"}),
         json!({"model":"gpt-6-astra","reasoning_effort":"high","service_tier_fast":"false"}),
         json!({"model":"gpt-6-astra","reasoning_effort":"high","service_tier_fast":false,"user_id":"another-user"}),
         json!({"model":"gpt-6-astra","reasoning_effort":"high","service_tier_fast":false,"web_search":true}),
     ] {
-        assert!(serde_json::from_value::<ThreadDefaults>(input).is_err());
+        assert!(serde_json::from_value::<ThreadSettings>(input).is_err());
     }
     for budget in [-1_i64, MAX_CONTEXT_BUDGET_TOKENS + 1] {
-        let error = update_thread_defaults(
-            State(state.clone()),
-            browser_identity_for(&user),
-            Json(ThreadDefaults {
-                search_model: None,
+        let error = update_default_preset_settings(
+            &state,
+            &user,
+            ThreadSettings {
+                search_model: DEFAULT_SEARCH_MODEL.to_owned(),
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: "gpt-6-astra".to_owned(),
@@ -832,7 +847,7 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
                 image_generation_model: String::new(),
                 max_loaded_manuals: 12,
                 initial_manual_ids: Vec::new(),
-            }),
+            },
         )
         .await
         .unwrap_err();
@@ -841,11 +856,11 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
     // The cap on loaded Manuals is a request-size bound, so an unset or absurd
     // value is refused at the settings boundary instead of clamped.
     for cap in [0_i64, manual_loads::MAX_CONFIGURED_LOADED_MANUALS + 1] {
-        let error = update_thread_defaults(
-            State(state.clone()),
-            browser_identity_for(&user),
-            Json(ThreadDefaults {
-                search_model: None,
+        let error = update_default_preset_settings(
+            &state,
+            &user,
+            ThreadSettings {
+                search_model: DEFAULT_SEARCH_MODEL.to_owned(),
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: "gpt-6-astra".to_owned(),
@@ -856,19 +871,13 @@ async fn thread_defaults_reject_invalid_values_without_overwriting_saved_setting
                 image_generation_model: String::new(),
                 max_loaded_manuals: cap,
                 initial_manual_ids: Vec::new(),
-            }),
+            },
         )
         .await
         .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
-    assert_eq!(
-        read_thread_defaults(State(state), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        saved
-    );
+    assert_eq!(read_default_preset_settings(&state, &user).await, saved);
 }
 
 #[test]
@@ -905,7 +914,7 @@ fn legacy_thread_schema_upgrade_keeps_threads_and_defaults() {
         assert_eq!(thread.title, "Keep me");
         assert_eq!(thread.reasoning_effort, "high");
         assert!(thread.service_tier_fast);
-        assert_eq!(thread.minimal_mode, None);
+        assert!(!thread.minimal_mode);
         assert_eq!(thread.archived_at, None);
         assert_eq!(thread.created_by, "web");
         assert_eq!(thread.external_ref, None);
@@ -918,9 +927,9 @@ fn legacy_thread_schema_upgrade_keeps_threads_and_defaults() {
             .unwrap();
         assert_eq!(api_key_id, None);
         assert_eq!(
-            load_thread_defaults(&connection).unwrap(),
-            ThreadDefaults {
-                search_model: None,
+            load_default_preset(&connection).unwrap(),
+            ThreadSettings {
+                search_model: DEFAULT_SEARCH_MODEL.to_owned(),
                 budget_usd_nanos: 0,
                 audio_transcription_model: None,
                 model: "gpt-6-astra".to_owned(),
@@ -956,8 +965,7 @@ fn max_reasoning_upgrade_preserves_existing_history_and_foreign_keys() {
         .unwrap();
     connection.execute_batch(USER_SCHEMA).unwrap();
     connection.execute_batch(
-        "DROP TABLE thread_defaults;
-         INSERT INTO threads VALUES('existing-thread','Keep me','gpt-6-astra','high',1,'running',1,2);
+        "INSERT INTO threads VALUES('existing-thread','Keep me','gpt-6-astra','high',1,'running',1,2);
          INSERT INTO history_records(id,thread_id,role,content,kind,payload,created_at) VALUES(11,'existing-thread','user','Keep my history','input','{\"role\":\"user\",\"content\":\"Keep my history\"}',1);
          INSERT INTO workers(id,label,token_hash,created_at) VALUES('worker-1','Worker','worker-hash',1);
          INSERT INTO api_keys(id,label,prefix,secret_hash,created_at) VALUES('key-1','Key','prefix','key-hash',1);
@@ -999,8 +1007,8 @@ fn max_reasoning_upgrade_preserves_existing_history_and_foreign_keys() {
             .unwrap();
         assert_eq!(payload, r#"{"role":"user","content":"Keep my history"}"#);
         assert_eq!(
-            load_thread_defaults(&connection).unwrap(),
-            ThreadDefaults::default()
+            load_default_preset(&connection).unwrap(),
+            ThreadSettings::default()
         );
         assert_eq!(
             connection
@@ -1057,12 +1065,8 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
     )
     .await
     .unwrap();
-    assert_eq!(thread.minimal_mode, None);
-    for (override_value, expected) in [
-        (Some(true), Some(true)),
-        (None, None),
-        (Some(false), Some(false)),
-    ] {
+    assert!(!thread.minimal_mode);
+    for value in [true, false] {
         let patched = update_thread(
             State(state.clone()),
             browser_identity_for(&user),
@@ -1076,7 +1080,7 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
                 reasoning_effort: None,
                 service_tier_fast: None,
                 context_budget_tokens: None,
-                minimal_mode: Some(override_value),
+                minimal_mode: Some(value),
                 image_generation_model: None,
                 max_loaded_manuals: None,
                 archived: None,
@@ -1086,10 +1090,10 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
         .await
         .unwrap()
         .0;
-        assert_eq!(patched.minimal_mode, expected);
+        assert_eq!(patched.minimal_mode, value);
     }
-    let defaults = ThreadDefaults {
-        search_model: None,
+    let defaults = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
@@ -1101,22 +1105,11 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
         max_loaded_manuals: 12,
         initial_manual_ids: Vec::new(),
     };
-    let saved = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(defaults.clone()),
-    )
-    .await
-    .unwrap()
-    .0;
+    let saved = update_default_preset_settings(&state, &user, defaults.clone())
+        .await
+        .unwrap();
     assert!(saved.minimal_mode);
-    assert_eq!(
-        read_thread_defaults(State(state), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        defaults
-    );
+    assert_eq!(read_default_preset_settings(&state, &user).await, defaults);
 }
 
 #[tokio::test]
@@ -1132,25 +1125,14 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
     )
     .await
     .unwrap();
-    // Both levels start empty: image generation is disabled until a model is
-    // chosen, and an unset Thread override follows the account default.
-    assert_eq!(thread.image_generation_model, None);
+    assert_eq!(thread.image_generation_model, "");
     assert_eq!(
-        read_thread_defaults(State(state.clone()), browser_identity_for(&user))
+        read_default_preset_settings(&state, &user)
             .await
-            .unwrap()
-            .0
             .image_generation_model,
         ""
     );
-    for (override_value, expected) in [
-        (
-            Some(Some("gpt-image-2".to_owned())),
-            Some("gpt-image-2".to_owned()),
-        ),
-        (Some(Some(String::new())), Some(String::new())),
-        (Some(None), None),
-    ] {
+    for value in ["gpt-image-2".to_owned(), String::new()] {
         let patched = update_thread(
             State(state.clone()),
             browser_identity_for(&user),
@@ -1165,7 +1147,7 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
                 service_tier_fast: None,
                 context_budget_tokens: None,
                 minimal_mode: None,
-                image_generation_model: override_value,
+                image_generation_model: Some(value.clone()),
                 max_loaded_manuals: None,
                 archived: None,
                 initial_manual_ids: None,
@@ -1174,7 +1156,7 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
         .await
         .unwrap()
         .0;
-        assert_eq!(patched.image_generation_model, expected);
+        assert_eq!(patched.image_generation_model, value);
     }
     let error = update_thread(
         State(state.clone()),
@@ -1190,7 +1172,7 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
             service_tier_fast: None,
             context_budget_tokens: None,
             minimal_mode: None,
-            image_generation_model: Some(Some("not a model".to_owned())),
+            image_generation_model: Some("not a model".to_owned()),
             max_loaded_manuals: None,
             archived: None,
             initial_manual_ids: None,
@@ -1199,8 +1181,8 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
     .await
     .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    let defaults = ThreadDefaults {
-        search_model: None,
+    let defaults = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
@@ -1212,22 +1194,11 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
         max_loaded_manuals: 12,
         initial_manual_ids: Vec::new(),
     };
-    let saved = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(defaults.clone()),
-    )
-    .await
-    .unwrap()
-    .0;
+    let saved = update_default_preset_settings(&state, &user, defaults.clone())
+        .await
+        .unwrap();
     assert_eq!(saved.image_generation_model, "gpt-image-2");
-    assert_eq!(
-        read_thread_defaults(State(state), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        defaults
-    );
+    assert_eq!(read_default_preset_settings(&state, &user).await, defaults);
 }
 
 #[tokio::test]
@@ -1243,18 +1214,18 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
     )
     .await
     .unwrap();
-    // Both levels start at the built-in cap: twelve, not the old eight.
-    assert_eq!(thread.max_loaded_manuals, None);
     assert_eq!(
-        read_thread_defaults(State(state.clone()), browser_identity_for(&user))
+        thread.max_loaded_manuals,
+        manual_loads::DEFAULT_MAX_LOADED_MANUALS
+    );
+    assert_eq!(
+        read_default_preset_settings(&state, &user)
             .await
-            .unwrap()
-            .0
             .max_loaded_manuals,
         manual_loads::DEFAULT_MAX_LOADED_MANUALS
     );
     assert_eq!(manual_loads::DEFAULT_MAX_LOADED_MANUALS, 12);
-    for (override_value, expected) in [(Some(Some(3_i64)), Some(3)), (Some(None), None)] {
+    for value in [3_i64, 12_i64] {
         let patched = update_thread(
             State(state.clone()),
             browser_identity_for(&user),
@@ -1270,7 +1241,7 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
                 context_budget_tokens: None,
                 minimal_mode: None,
                 image_generation_model: None,
-                max_loaded_manuals: override_value,
+                max_loaded_manuals: Some(value),
                 archived: None,
                 initial_manual_ids: None,
             }),
@@ -1278,7 +1249,7 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
         .await
         .unwrap()
         .0;
-        assert_eq!(patched.max_loaded_manuals, expected);
+        assert_eq!(patched.max_loaded_manuals, value);
     }
     for cap in [0_i64, manual_loads::MAX_CONFIGURED_LOADED_MANUALS + 1] {
         let error = update_thread(
@@ -1296,7 +1267,7 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
                 context_budget_tokens: None,
                 minimal_mode: None,
                 image_generation_model: None,
-                max_loaded_manuals: Some(Some(cap)),
+                max_loaded_manuals: Some(cap),
                 archived: None,
                 initial_manual_ids: None,
             }),
@@ -1305,8 +1276,8 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
         .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
-    let defaults = ThreadDefaults {
-        search_model: None,
+    let defaults = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 0,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
@@ -1318,22 +1289,11 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
         max_loaded_manuals: 20,
         initial_manual_ids: Vec::new(),
     };
-    let saved = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(defaults.clone()),
-    )
-    .await
-    .unwrap()
-    .0;
+    let saved = update_default_preset_settings(&state, &user, defaults.clone())
+        .await
+        .unwrap();
     assert_eq!(saved.max_loaded_manuals, 20);
-    assert_eq!(
-        read_thread_defaults(State(state), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        defaults
-    );
+    assert_eq!(read_default_preset_settings(&state, &user).await, defaults);
 }
 
 #[tokio::test]
@@ -1341,8 +1301,6 @@ async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "create-settings-owner").unwrap();
     insert_upstream(&state, &user, "create-settings", "http://127.0.0.1:9/v1").await;
-    // Omitted: every setting follows the account default, exactly like a Thread
-    // that never set an override.
     let plain = create_thread_for(
         &state,
         &user,
@@ -1351,14 +1309,16 @@ async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
     )
     .await
     .unwrap();
-    assert_eq!(plain.context_budget_tokens, None);
-    assert_eq!(plain.minimal_mode, None);
-    assert_eq!(plain.image_generation_model, None);
-    assert_eq!(plain.max_loaded_manuals, None);
+    assert_eq!(plain.context_budget_tokens, DEFAULT_CONTEXT_BUDGET_TOKENS);
+    assert!(!plain.minimal_mode);
+    assert_eq!(plain.image_generation_model, "");
+    assert_eq!(
+        plain.max_loaded_manuals,
+        manual_loads::DEFAULT_MAX_LOADED_MANUALS
+    );
     assert_eq!(plain.audio_transcription_model, None);
+    assert_eq!(plain.search_model, DEFAULT_SEARCH_MODEL);
 
-    // Named at creation: the first message carries what the panel showed, and
-    // the Thread reads them back.
     let pinned = create_thread_for(
         &state,
         &user,
@@ -1374,13 +1334,10 @@ async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
     )
     .await
     .unwrap();
-    assert_eq!(pinned.context_budget_tokens, Some(150_000));
-    assert_eq!(pinned.minimal_mode, Some(true));
-    assert_eq!(
-        pinned.image_generation_model.as_deref(),
-        Some("gpt-image-2")
-    );
-    assert_eq!(pinned.max_loaded_manuals, Some(4));
+    assert_eq!(pinned.context_budget_tokens, 150_000);
+    assert!(pinned.minimal_mode);
+    assert_eq!(pinned.image_generation_model, "gpt-image-2");
+    assert_eq!(pinned.max_loaded_manuals, 4);
     assert_eq!(
         pinned.audio_transcription_model.as_deref(),
         Some("whisper-1")
@@ -1388,10 +1345,10 @@ async fn creating_a_thread_pins_the_same_settings_the_panel_edits() {
     let read = read_thread_for(&state, &user, thread_id(&pinned.id).unwrap())
         .await
         .unwrap();
-    assert_eq!(read.context_budget_tokens, Some(150_000));
-    assert_eq!(read.minimal_mode, Some(true));
-    assert_eq!(read.image_generation_model.as_deref(), Some("gpt-image-2"));
-    assert_eq!(read.max_loaded_manuals, Some(4));
+    assert_eq!(read.context_budget_tokens, 150_000);
+    assert!(read.minimal_mode);
+    assert_eq!(read.image_generation_model, "gpt-image-2");
+    assert_eq!(read.max_loaded_manuals, 4);
     assert_eq!(read.audio_transcription_model.as_deref(), Some("whisper-1"));
 }
 
@@ -1408,22 +1365,14 @@ async fn a_thread_keeps_its_own_speech_to_text_model() {
     )
     .await
     .unwrap();
-    // The account default names one model; the Thread names another.
-    user_db(&state, &user, true, {
-        let defaults = ThreadDefaults {
-            budget_usd_nanos: 0,
+    let _ = update_default_preset_settings(
+        &state,
+        &user,
+        ThreadSettings {
             audio_transcription_model: Some("account-default-stt".to_owned()),
-            ..ThreadDefaults::default()
-        };
-        move |connection| {
-            connection.execute(
-                "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model) VALUES(1,'test-model','medium',0,200000,0,'',12,?)
-                 ON CONFLICT(id) DO UPDATE SET audio_transcription_model=excluded.audio_transcription_model",
-                params![defaults.audio_transcription_model],
-            )?;
-            Ok(())
-        }
-    })
+            ..ThreadSettings::default()
+        },
+    )
     .await
     .unwrap();
     let patched = update_thread(
@@ -1446,14 +1395,8 @@ async fn a_thread_keeps_its_own_speech_to_text_model() {
         read.audio_transcription_model.as_deref(),
         Some("thread-stt")
     );
-    // And the Thread's own choice is what a transcription would run with.
-    let defaults = user_db(&state, &user, false, |connection| {
-        load_thread_defaults(connection)
-    })
-    .await
-    .unwrap();
     assert_eq!(
-        effective_audio_transcription_model(Some(&read), &defaults).as_deref(),
+        effective_audio_transcription_model(&read).as_deref(),
         Some("thread-stt")
     );
 }
@@ -1466,8 +1409,8 @@ async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "preset-owner").unwrap();
     insert_upstream(&state, &user, "presets", "http://127.0.0.1:9/v1").await;
-    let settings = ThreadDefaults {
-        search_model: None,
+    let settings = ThreadSettings {
+        search_model: DEFAULT_SEARCH_MODEL.to_owned(),
         budget_usd_nanos: 2_000_000_000,
         audio_transcription_model: None,
         model: "gpt-6-astra".to_owned(),
@@ -1497,14 +1440,9 @@ async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
     assert_eq!(saved.settings, settings);
     assert_eq!(saved.thread_count, 0);
 
-    // The account default stays untouched: a preset is a second source, not a
-    // rewrite of the first.
     assert_eq!(
-        read_thread_defaults(State(state.clone()), browser_identity_for(&user))
-            .await
-            .unwrap()
-            .0,
-        ThreadDefaults::default()
+        read_default_preset_settings(&state, &user).await,
+        ThreadSettings::default()
     );
 
     let thread = create_thread(
@@ -1518,8 +1456,8 @@ async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
     assert_eq!(thread.model, "gpt-6-astra");
     assert_eq!(thread.reasoning_effort, "max");
     assert!(thread.service_tier_fast);
-    assert_eq!(thread.budget_usd_nanos, Some(2_000_000_000));
-    assert_eq!(thread.max_loaded_manuals, Some(8));
+    assert_eq!(thread.budget_usd_nanos, 2_000_000_000);
+    assert_eq!(thread.max_loaded_manuals, 8);
 
     // The Thread kept the name, which is what the list counts.
     let recorded: Option<String> = user_db(&state, &user, false, move |connection| {
@@ -1553,7 +1491,7 @@ async fn a_thread_started_from_a_preset_runs_on_what_the_preset_held() {
     )
     .await
     .unwrap_err();
-    assert!(missing.message.contains("available: researcher"));
+    assert!(missing.message.contains("available: default, researcher"));
 
     let bad_name = update_thread_preset(
         State(state.clone()),
@@ -1686,10 +1624,10 @@ async fn renaming_a_preset_moves_the_label_and_leaves_the_thread_alone() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "rename-owner").unwrap();
     insert_upstream(&state, &user, "rename", "http://127.0.0.1:9/v1").await;
-    let settings = ThreadDefaults {
+    let settings = ThreadSettings {
         model: "gpt-6-astra".to_owned(),
         reasoning_effort: "max".to_owned(),
-        ..ThreadDefaults::default()
+        ..ThreadSettings::default()
     };
     let create = |name: &str, use_when: &str| ThreadPresetInput {
         name: Some(name.to_owned()),
@@ -1740,7 +1678,7 @@ async fn renaming_a_preset_moves_the_label_and_leaves_the_thread_alone() {
 }
 
 /// 搜索是一个型号：旧写法（`deepseek` / `openai`）归一，别的名字在这里就被拒，
-/// 没点名时跟随账户默认，都没有就落到 DeepSeek。
+/// 默认落到 DeepSeek。
 #[test]
 fn search_model_normalizes_legacy_values_and_falls_back_to_deepseek() {
     assert_eq!(
@@ -1754,16 +1692,10 @@ fn search_model_normalizes_legacy_values_and_falls_back_to_deepseek() {
     );
     assert!(search_model("qwen".to_owned()).is_err());
 
-    let defaults = ThreadDefaults::default();
-    assert_eq!(effective_search_model(None, &defaults), "deepseek-search");
-    let configured = ThreadDefaults {
-        search_model: Some("openai".to_owned()),
-        ..defaults
-    };
-    assert_eq!(effective_search_model(None, &configured), "openai-search");
+    assert_eq!(ThreadSettings::default().search_model, "deepseek-search");
 }
 
-/// 改名之前存下来的预置（`search_source` 那一版）必须还能读：`ThreadDefaults` 是
+/// 改名之前存下来的预置（`search_source` 那一版）必须还能读：`ThreadSettings` 是
 /// `deny_unknown_fields` 的，少一个别名，所有老预置都会变成「unreadable」500。
 #[test]
 fn presets_saved_before_the_rename_still_decode() {
@@ -1773,21 +1705,11 @@ fn presets_saved_before_the_rename_still_decode() {
         "max_loaded_manuals":12,"initial_manual_ids":[],"audio_transcription_model":null,
         "search_source":"openai","budget_usd_nanos":0
     }"#;
-    let decoded: ThreadDefaults = serde_json::from_str(legacy).expect("老预置要能读出来");
-    assert_eq!(decoded.search_model.as_deref(), Some("openai"));
-    assert_eq!(
-        effective_search_model(
-            None,
-            &ThreadDefaults {
-                search_model: decoded.search_model,
-                ..ThreadDefaults::default()
-            }
-        ),
-        "openai-search"
-    );
+    let decoded: ThreadSettings = serde_json::from_str(legacy).expect("老预置要能读出来");
+    assert_eq!(decoded.search_model, "openai-search");
 
     // 改名之后写进去的 key 同样是新名字，两个方向都不含糊。
-    let current = serde_json::to_string(&ThreadDefaults::default()).unwrap();
+    let current = serde_json::to_string(&ThreadSettings::default()).unwrap();
     assert!(current.contains("\"search_model\""));
     assert!(!current.contains("\"search_source\""));
 }
@@ -1797,7 +1719,7 @@ fn presets_saved_before_the_rename_still_decode() {
 #[test]
 fn presets_saved_with_a_dropped_field_still_decode() {
     let legacy = r#"{"model":"gpt-6.2-astra","upstream_id":"01a0fc24-2f21-7671-bdbe-8e071d8be2a1","reasoning_effort":"max","service_tier_fast":false,"context_budget_tokens":400000,"minimal_mode":false,"image_generation_model":"gpt-image-2.5-sunburst","max_loaded_manuals":12,"initial_manual_ids":["2b7b2b90-00a7-4c92-8b10-bee31b246e3a"],"audio_transcription_model":"qwen-audio-3.0-asr-flash","budget_usd_nanos":0}"#;
-    let decoded = decode_stored_defaults(legacy).expect("带已经删掉的键也要读得出来");
+    let decoded = decode_stored_settings(legacy).expect("带已经删掉的键也要读得出来");
     assert_eq!(decoded.model, "gpt-6.2-astra");
     assert_eq!(decoded.reasoning_effort, "max");
     assert_eq!(decoded.context_budget_tokens, 400_000);
@@ -1810,21 +1732,16 @@ fn presets_saved_with_a_dropped_field_still_decode() {
         decoded.audio_transcription_model.as_deref(),
         Some("qwen-audio-3.0-asr-flash")
     );
-    // 写回去只有今天的字段：用户改一次，库里的老键就跟着消退。
+    assert_eq!(decoded.search_model, "deepseek-search");
     let rewritten = serde_json::to_string(&decoded).unwrap();
     assert!(!rewritten.contains("upstream_id"));
 
-    // 严格留给写入侧：请求里拼错的字段仍然是错，不是被悄悄丢掉。
-    assert!(serde_json::from_str::<ThreadDefaults>(legacy).is_err());
+    assert!(serde_json::from_str::<ThreadSettings>(legacy).is_err());
 
-    // 改过名的旧键仍旧说话：忽略的是删掉的字段，不是旧名字。
     let renamed = r#"{"model":"deepseek-flash","search_source":"openai","reasoning_effort":"medium","service_tier_fast":false,"audio_transcription_model":null}"#;
     assert_eq!(
-        decode_stored_defaults(renamed)
-            .unwrap()
-            .search_model
-            .as_deref(),
-        Some("openai")
+        decode_stored_settings(renamed).unwrap().search_model,
+        "openai-search"
     );
 }
 
@@ -1849,7 +1766,6 @@ async fn a_preset_saved_before_a_field_was_dropped_still_lists() {
         .await
         .expect("一条旧预置不该让预设列表读不到")
         .0;
-    // 内置那条排最前，旧预置照它保存的样子列出来。
     assert_eq!(listed[0].name, "default");
     assert!(listed[0].builtin);
     let researcher = listed
@@ -1863,15 +1779,15 @@ async fn a_preset_saved_before_a_field_was_dropped_still_lists() {
     assert!(!researcher.builtin);
 }
 
-/// 预设与账户默认共走 `validate_thread_defaults`：保存 `search_model` 不能被静默置空，
-/// 旧写法（`openai` / `deepseek`）要归一，非法值要直接拒掉，以此预设起线程时要带到线程行上。
+/// 所有预设（含内置 `default`）共走 `validate_preset_settings`：保存 `search_model`
+/// 不能被静默置空，旧写法（`openai` / `deepseek`）要归一，非法值要直接拒掉，
+/// 以此预设起线程时要带到线程行上。
 #[tokio::test]
 async fn thread_presets_and_defaults_persist_and_validate_search_model() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "preset-search-model-owner").unwrap();
     insert_upstream(&state, &user, "presets", "http://127.0.0.1:9/v1").await;
 
-    // 具名预设保存搜索模型（包括旧写法归一）后，读回来仍然是该型号。
     let saved = update_thread_preset(
         State(state.clone()),
         browser_identity_for(&user),
@@ -1879,19 +1795,16 @@ async fn thread_presets_and_defaults_persist_and_validate_search_model() {
         Json(ThreadPresetInput {
             name: None,
             use_when: "需要调用 OpenAI 搜索核查资料时".to_owned(),
-            settings: ThreadDefaults {
-                search_model: Some("openai".to_owned()),
-                ..ThreadDefaults::default()
+            settings: ThreadSettings {
+                search_model: "openai".to_owned(),
+                ..ThreadSettings::default()
             },
         }),
     )
     .await
     .unwrap()
     .0;
-    assert_eq!(
-        saved.settings.search_model.as_deref(),
-        Some("openai-search")
-    );
+    assert_eq!(saved.settings.search_model, "openai-search");
 
     let listed = list_thread_presets(State(state.clone()), browser_identity_for(&user))
         .await
@@ -1901,12 +1814,8 @@ async fn thread_presets_and_defaults_persist_and_validate_search_model() {
         .iter()
         .find(|preset| preset.name == "researcher")
         .unwrap();
-    assert_eq!(
-        researcher.settings.search_model.as_deref(),
-        Some("openai-search")
-    );
+    assert_eq!(researcher.settings.search_model, "openai-search");
 
-    // 以该预设创建的线程应直接钉住预设里的搜索模型。
     let thread = create_thread(
         State(state.clone()),
         browser_identity_for(&user),
@@ -1915,54 +1824,38 @@ async fn thread_presets_and_defaults_persist_and_validate_search_model() {
     .await
     .unwrap()
     .0;
-    assert_eq!(thread.search_model.as_deref(), Some("openai-search"));
+    assert_eq!(thread.search_model, "openai-search");
 
-    // 通过内置 `default` 预设修改账户默认的搜索模型，同样要持久化并可从 `/api/thread-defaults` 读回。
-    let default_saved = update_thread_preset(
-        State(state.clone()),
-        browser_identity_for(&user),
-        AxumPath("default".to_owned()),
-        Json(ThreadPresetInput {
-            name: None,
-            use_when: "The account default: every Thread that names no preset starts here."
-                .to_owned(),
-            settings: ThreadDefaults {
-                search_model: Some("openai-search".to_owned()),
-                ..ThreadDefaults::default()
-            },
-        }),
+    let default_saved = update_default_preset_settings(
+        &state,
+        &user,
+        ThreadSettings {
+            search_model: "openai-search".to_owned(),
+            ..ThreadSettings::default()
+        },
     )
     .await
-    .unwrap()
-    .0;
+    .unwrap();
+    assert_eq!(default_saved.search_model, "openai-search");
     assert_eq!(
-        default_saved.settings.search_model.as_deref(),
-        Some("openai-search")
+        read_default_preset_settings(&state, &user)
+            .await
+            .search_model,
+        "openai-search"
     );
-    let defaults = read_thread_defaults(State(state.clone()), browser_identity_for(&user))
-        .await
-        .unwrap()
-        .0;
-    assert_eq!(defaults.search_model.as_deref(), Some("openai-search"));
 
-    // 直接调 `PUT /api/thread-defaults` 切回 deepseek-search 同样生效。
-    let updated_defaults = update_thread_defaults(
-        State(state.clone()),
-        browser_identity_for(&user),
-        Json(ThreadDefaults {
-            search_model: Some("deepseek-search".to_owned()),
-            ..ThreadDefaults::default()
-        }),
+    let updated_defaults = update_default_preset_settings(
+        &state,
+        &user,
+        ThreadSettings {
+            search_model: "deepseek-search".to_owned(),
+            ..ThreadSettings::default()
+        },
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        updated_defaults.search_model.as_deref(),
-        Some("deepseek-search")
-    );
+    .unwrap();
+    assert_eq!(updated_defaults.search_model, "deepseek-search");
 
-    // 不认识的搜索模型直接 400 拒绝，不能静默存成空。
     let rejected = update_thread_preset(
         State(state.clone()),
         browser_identity_for(&user),
@@ -1970,9 +1863,9 @@ async fn thread_presets_and_defaults_persist_and_validate_search_model() {
         Json(ThreadPresetInput {
             name: None,
             use_when: "非法搜索模型测试".to_owned(),
-            settings: ThreadDefaults {
-                search_model: Some("qwen".to_owned()),
-                ..ThreadDefaults::default()
+            settings: ThreadSettings {
+                search_model: "qwen".to_owned(),
+                ..ThreadSettings::default()
             },
         }),
     )

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 
-test("the popover groups models by upstream and edits reasoning effort and fast mode", async ({ page }) => {
+test("the popover groups models by upstream and edits all concrete thread settings", async ({ page }) => {
   await page.goto("/e2e/thread-settings.html")
   const trigger = page.getByRole("button", { name: "线程设置" })
   await expect(trigger).toHaveText("deepseek-flash (medium)")
@@ -35,17 +35,15 @@ test("the popover groups models by upstream and edits reasoning effort and fast 
   await popover.getByRole("switch").click()
   await expect(page.getByTestId("fast")).toHaveText("true")
   const budget = popover.getByLabel("上下文窗口限制")
-  await expect(budget).toHaveAttribute("placeholder", "200000")
+  await expect(budget).toHaveValue("200000")
   await budget.fill("150000")
   await expect(page.getByTestId("budget")).toHaveText("150000")
-  await budget.fill("")
-  await expect(page.getByTestId("budget")).toHaveText("null")
+  await budget.fill("0")
+  await expect(page.getByTestId("budget")).toHaveText("0")
   const loadedCap = popover.getByLabel("已加载手册上限")
-  await expect(loadedCap).toHaveAttribute("placeholder", "12")
+  await expect(loadedCap).toHaveValue("12")
   await loadedCap.fill("20")
   await expect(page.getByTestId("loaded-cap")).toHaveText("20")
-  await loadedCap.fill("")
-  await expect(page.getByTestId("loaded-cap")).toHaveText("null")
   const minimal = popover.getByRole("combobox", { name: "极简模式" })
   await minimal.click()
   await page.getByRole("option", { name: "开启", exact: true }).click()
@@ -53,9 +51,10 @@ test("the popover groups models by upstream and edits reasoning effort and fast 
   await minimal.click()
   await page.getByRole("option", { name: "关闭", exact: true }).click()
   await expect(page.getByTestId("minimal")).toHaveText("false")
-  await minimal.click()
-  await page.getByRole("option", { name: "跟随默认 (关闭)", exact: true }).click()
-  await expect(page.getByTestId("minimal")).toHaveText("null")
+  const search = popover.getByRole("combobox", { name: "搜索模型" })
+  await search.click()
+  await page.getByRole("option", { name: "openai-search", exact: true }).click()
+  await expect(page.getByTestId("search-model")).toHaveText("openai-search")
   const image = popover.getByRole("combobox", { name: "图像生成" })
   await image.click()
   await page.getByRole("option", { name: "关闭", exact: true }).click()
@@ -63,42 +62,31 @@ test("the popover groups models by upstream and edits reasoning effort and fast 
   await image.click()
   await page.getByRole("option", { name: "gpt-image-2-mini", exact: true }).click()
   await expect(page.getByTestId("image-model")).toHaveText("gpt-image-2-mini")
-  await image.click()
-  await page.getByRole("option", { name: "跟随默认 (gpt-image-2)", exact: true }).click()
-  await expect(page.getByTestId("image-model")).toHaveText("null")
   await page.keyboard.press("Escape")
   await expect(popover).toBeHidden()
 })
 
-test("the spend limit follows the account default and accepts dollars", async ({ page }) => {
+test("the spend limit accepts dollars and uses 0 for unlimited", async ({ page }) => {
   await page.goto("/e2e/thread-settings.html")
   await page.getByRole("button", { name: "线程设置" }).click()
   const popover = page.locator('[data-slot="popover-content"]')
   const limit = popover.getByLabel("花费上限（USD）")
-  // 未设置时留空，只是把默认值放在占位符里。
-  await expect(limit).toHaveAttribute("placeholder", "10")
-  await expect(limit).toHaveValue("")
-  await expect(page.getByTestId("usd-budget")).toHaveText("null")
+  await expect(limit).toHaveValue("0")
+  await expect(page.getByTestId("usd-budget")).toHaveText("0")
   await expect(popover).toContainText("已结算花费达到该金额后本线程停止并转入受阻")
-  // 逐键敲 0.0：小数点必须留在框里，不能被 Number("0.") = 0 塌成 0。
+  await limit.fill("")
   await limit.pressSequentially("0.0", { delay: 30 })
   await expect(limit).toHaveValue("0.0")
   await limit.pressSequentially("1", { delay: 30 })
   await expect(limit).toHaveValue("0.01")
-  // 美元换算成纳美元整数，避免浮点。
   await expect(page.getByTestId("usd-budget")).toHaveText("10000000")
-  // 非数字按键被挡回去，内容不变。
   await limit.pressSequentially("abc")
   await expect(limit).toHaveValue("0.01")
-  // 失焦回到规范写法。
   await limit.fill("0.010")
   await limit.blur()
   await expect(limit).toHaveValue("0.01")
-  // 0 表示不限制，与留空（跟随默认）是两件事。
   await limit.fill("0")
   await expect(page.getByTestId("usd-budget")).toHaveText("0")
-  await limit.fill("")
-  await expect(page.getByTestId("usd-budget")).toHaveText("null")
   await page.getByRole("button", { name: "Language", exact: true }).click()
   await expect(popover.getByLabel("Spend limit (USD)")).toBeVisible()
   await page.keyboard.press("Escape")
@@ -113,7 +101,6 @@ test("the spend limit stays reachable inside the scrolling panel on a narrow scr
   const limit = popover.locator("#thread-settings-usd-budget")
   await limit.scrollIntoViewIfNeeded()
   await expect(limit).toBeVisible()
-  // 面板限高 24rem 并在内部滚动，字段滚进来后必须落在面板可见区内。
   const panel = await popover.boundingBox()
   const box = await limit.boundingBox()
   expect(panel !== null && box !== null && box.y >= panel.y - 1 && box.y + box.height <= panel.y + panel.height + 1).toBe(true)
@@ -121,46 +108,37 @@ test("the spend limit stays reachable inside the scrolling panel on a narrow scr
   await page.screenshot({ path: "test-results/thread-settings-usd-budget.png" })
 })
 
-test("speech-to-text follows the account default and can be turned off", async ({ page }) => {
+test("speech-to-text picks a model or turns audio input off", async ({ page }) => {
   await page.goto("/e2e/thread-settings.html")
   await page.getByRole("button", { name: "线程设置" }).click()
   const popover = page.locator('[data-slot="popover-content"]')
   const audio = popover.getByRole("combobox", { name: "语音识别" })
   await audio.click()
-  await page.getByRole("option", { name: "whisper-1", exact: true }).click()
-  await expect(page.getByTestId("audio-model")).toHaveText("whisper-1")
-  await audio.click()
-  await page.getByRole("option", { name: "跟随默认 (whisper-1)", exact: true }).click()
+  await page.getByRole("option", { name: "关闭", exact: true }).click()
   await expect(page.getByTestId("audio-model")).toHaveText("null")
+  await audio.click()
+  await page.getByRole("option", { name: "gpt-4o-transcribe", exact: true }).click()
+  await expect(page.getByTestId("audio-model")).toHaveText("gpt-4o-transcribe")
 })
 
-test("initial manuals follow the account default until the thread names its own", async ({ page }) => {
+test("initial manuals add and remove directly on the thread", async ({ page }) => {
   await page.goto("/e2e/thread-settings.html")
   await page.getByRole("button", { name: "线程设置" }).click()
   const popover = page.locator('[data-slot="popover-content"]')
   const chips = popover.locator('[data-slot="initial-manuals"]')
-  // Following the default: the inherited Manual is shown and counted.
   await expect(chips.getByText("必读手册")).toBeVisible()
-  await expect(popover).toContainText("当前跟随账号默认。")
-  await expect(page.getByTestId("initial-manuals")).toHaveText("null")
-  // Removing the inherited Manual pins an empty list instead of following.
+  await expect(page.getByTestId("initial-manuals")).toHaveText('["11111111-1111-4111-8111-111111111111"]')
   await chips.getByRole("button", { name: "移除: 必读手册" }).click()
   await expect(page.getByTestId("initial-manuals")).toHaveText("[]")
   await expect(chips).toContainText("还没有初始手册")
-  // Adding one names it in the Thread's own list.
   await popover.getByRole("combobox", { name: "添加手册…" }).click()
   await page.getByRole("option", { name: "前端开发指南", exact: true }).click()
   await expect(page.getByTestId("initial-manuals")).toHaveText('["33333333-3333-4333-8333-333333333333"]')
   await expect(chips.getByText("前端开发指南")).toBeVisible()
-  // And "follow default" hands the Thread back to the account list.
-  await popover.getByRole("button", { name: "跟随默认" }).click()
-  await expect(page.getByTestId("initial-manuals")).toHaveText("null")
-  await expect(chips.getByText("必读手册")).toBeVisible()
   await expect(popover.getByRole("button", { name: "跟随默认" })).toHaveCount(0)
   await page.screenshot({ path: "test-results/thread-settings-initial-manuals.png" })
-  // The picker must also fit the narrow layout the composer runs in.
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(chips.getByText("必读手册")).toBeVisible()
+  await expect(chips.getByText("前端开发指南")).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   await page.screenshot({ path: "test-results/thread-settings-initial-manuals-mobile.png" })
 })
@@ -187,7 +165,6 @@ test("a tall viewport still caps the panel at 24rem and scrolls inside", async (
   await page.getByRole("button", { name: "线程设置" }).click()
   const popover = page.locator('[data-slot="popover-content"]')
   await expect(popover).toBeVisible()
-  // 上限是 24rem（384px）：视口再高也不长高，多出来的靠面板内滚动。
   const box = await popover.boundingBox()
   expect(box !== null && box.height <= 384).toBe(true)
   const overflow = await popover.evaluate((element) => ({ client: element.clientHeight, scroll: element.scrollHeight }))

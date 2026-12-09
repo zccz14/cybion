@@ -4,13 +4,10 @@ import { describe, expect, it } from "vitest"
 /**
  * The published surface, frozen.
  *
- * What matters here is not the count but the *shape* of it: every entry is either
- * a component or a hook that owns its own data flow. A component that renders a
- * form while leaving the reading, diffing and saving to the caller has not
- * encapsulated anything — it published its internals as a to-do list. So the
- * settings surface ships three hooks (`useThreadDefaultsForm`,
- * `useNewThreadSettings`, `useThreadSettingsPanel`) and no writer functions: a
- * host passes a value around and never assembles a payload.
+ * Every entry is either a component or a hook that owns its own data flow.
+ * The settings surface ships two hooks (`useNewThreadSettings`,
+ * `useThreadSettingsPanel`) and no writer functions: a host passes a concrete
+ * `ThreadSettings` value around and never assembles a payload.
  */
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8")
 
@@ -38,7 +35,7 @@ describe("the published surface", () => {
       "historyPayloadText", "manualLoadNotice", "maxInputChars", "newestRecordId", "oldestRecordId",
       "pendingResponseRecords", "threadStatusLabel", "threadStatusText", "useComposerAttach",
       "useComposerDraft", "useComposerFiles", "useComposerImages", "useNewThreadSettings",
-      "useNowSeconds", "useThreadDefaultsForm", "useThreadSettingsPanel",
+      "useNowSeconds", "useThreadSettingsPanel",
     ])
   })
 
@@ -48,21 +45,16 @@ describe("the published surface", () => {
       "CybionThreadProviderProps", "CybionThreadSource", "CybionThreadSummary", "CybionThreadViewProps",
       "HistoryRecord", "Language",
       "ManualSummary", "NewThreadSettings", "ReasoningEffort", "SkippedFile", "SkippedFileReason",
-      "Thread", "ThreadDefaults", "ThreadDefaultsForm", "ThreadDisplayStatus", "ThreadHistoryWindow",
-      "ThreadManualLoadsView", "ThreadResponseView", "ThreadSettings", "ThreadSettingsPanel",
+      "Thread", "ThreadDisplayStatus", "ThreadHistoryWindow",
+      "ThreadManualLoadsView", "ThreadPreset", "ThreadResponseView", "ThreadSettings", "ThreadSettingsPanel",
       "ThreadUsage", "Worker",
     ])
   })
 
   it("does not publish the algorithm behind a surface", () => {
-    // The settings writers and comparators are how the panel works, not what a
-    // host wants: exporting them forced every caller to re-run our diff and
-    // payload assembly. The hooks own that; the names stay inside the package.
     for (const internal of [
-      "threadSettingsFromThread", "threadSettingsFromDefaults", "threadSettingsForNewThread",
-      "threadSettingsDefaults", "threadSettingsOverrides", "threadSettingsPatch",
+      "threadSettingsFromThread", "threadSettingsPatch",
       "sameThreadSettings", "budgetTooLarge", "THREAD_SETTINGS_FIELDS",
-      // Record cards, the raw client and the copy table are assembly, not contract.
       "AssistantMessage", "BashCommand", "CybionToolCall", "UserInputMessage", "CybionThreadClient",
       "CybionApiError", "copyFor", "fillCopy", "CopyKey", "useCybion", "groupThreadHistory",
       "pollThreadHistory", "MessageScroller", "UsdBudgetInput",
@@ -72,14 +64,11 @@ describe("the published surface", () => {
   })
 
   it("gives each published surface an owner of its data flow", () => {
-    // A form component with no hook beside it is a component that expects the
-    // caller to do the work; these three are the whole settings story.
     const hooks = read("../src/hooks/use-thread-settings-form.ts")
-    for (const hook of ["useThreadDefaultsForm", "useNewThreadSettings", "useThreadSettingsPanel"]) {
+    for (const hook of ["useNewThreadSettings", "useThreadSettingsPanel"]) {
       expect(hooks).toContain(`export function ${hook}(`)
       expect(values).toContain(hook)
     }
-    // And the internal entry is where our own app gets everything else.
     expect(read("../src/internal.ts")).toContain("不是包的公开面")
   })
 })

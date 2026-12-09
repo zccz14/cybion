@@ -24,7 +24,7 @@ import type { AuthMiniApi } from "auth-mini/sdk/browser"
 import { LinkitProvider, useLinkit } from "linkit-react-components"
 import { AppLayout, Markdown, type AppNavGroup } from "@zccz14/ux"
 import { CybionThreadProvider, CybionThreadView } from "@zccz14/cybion-components"
-import { HistoryMessage, ThreadSettingsFields, ThreadSettingsPopover, useNewThreadSettings, useThreadDefaultsForm, type ThreadSettings } from "@zccz14/cybion-components/internal"
+import { HistoryMessage, ThreadSettingsPopover, useNewThreadSettings, type ThreadSettings } from "@zccz14/cybion-components/internal"
 import { useThreadPresets } from "@zccz14/cybion-components/internal"
 import { listenForExtensionAttachments } from "./extension-bridge"
 import {
@@ -158,26 +158,8 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 
 type Language = "en" | "zh"
 const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
-type ThreadDefaults = {
-  model: string
-  reasoning_effort: typeof REASONING_EFFORTS[number]
-  service_tier_fast: boolean
-  context_budget_tokens: number
-  minimal_mode: boolean
-  image_generation_model: string
-  audio_transcription_model: string | null
-  search_model: string | null
-  /** Loaded Manuals a Thread keeps at once unless it overrides the cap. */
-  max_loaded_manuals: number
-  /** Manuals a new Thread starts with; every one of them is bound before its
-   * first input. */
-  initial_manual_ids: string[]
-  /** Settled USD a Thread may reach before it stops, in nanodollars; 0 keeps the
-   * limit off. */
-  budget_usd_nanos: number
-}
 type ThreadStatus = "idle" | "running" | "failed"
-type Thread = Omit<ThreadDefaults, "context_budget_tokens" | "minimal_mode" | "image_generation_model" | "max_loaded_manuals" | "initial_manual_ids" | "budget_usd_nanos"> & {
+type Thread = ThreadSettings & {
   created_by: "web" | "api"
   external_ref: string | null
   id: string
@@ -192,17 +174,6 @@ type Thread = Omit<ThreadDefaults, "context_budget_tokens" | "minimal_mode" | "i
   status: ThreadStatus
   display_status: ThreadDisplayStatus
   running_summary: string | null
-  context_budget_tokens: number | null
-  minimal_mode: boolean | null
-  /** `null` follows the account default; `""` disables image generation. */
-  image_generation_model: string | null
-  /** `null` follows the account default for the loaded-Manual cap. */
-  max_loaded_manuals: number | null
-  /** The Manuals this Thread was created with; `null` follows the account
-   * default list. */
-  initial_manual_ids: string[] | null
-  /** `null` follows the account default; 0 means no limit. */
-  budget_usd_nanos: number | null
   archived_at: number | null
   context_tokens: number | null
   usage: ThreadUsage
@@ -219,19 +190,7 @@ type RequestAck = {
   record_idx: number
   status: "accepted"
 }
-type StartThreadInput = Omit<ThreadDefaults, "context_budget_tokens" | "minimal_mode" | "image_generation_model" | "max_loaded_manuals" | "audio_transcription_model" | "search_model" | "initial_manual_ids" | "budget_usd_nanos"> & { draft: string; input: string; images: string[]; audios: string[] } & {
-  // The same six settings the Thread panel edits, carried by the request that
-  // creates the Thread. Omitted or null follows the account default, so a
-  // fresh draft pins nothing until the composer changes something.
-  context_budget_tokens?: number | null
-  minimal_mode?: boolean | null
-  image_generation_model?: string | null
-  max_loaded_manuals?: number | null
-  budget_usd_nanos?: number | null
-  audio_transcription_model?: string | null
-  search_model?: string | null
-  initial_manual_ids?: string[] | null
-}
+type StartThreadInput = Pick<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> & { draft: string; input: string; images: string[]; audios: string[] } & Partial<Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast">>
 type ApiKey = {
   id: string
   label: string
@@ -553,23 +512,14 @@ const copy = {
     sampleInterval: "Sample interval",
     unavailable: "Unavailable",
     configuration: "Personal settings",
-    configurationDescription: "Your new-thread defaults, integrations, and workspace access.",
+    configurationDescription: "Your integrations, notifications, and workspace access.",
     systemConfiguration: "System configuration",
     systemConfigurationDescription: "Administrator-only global settings for all users' upstream requests.",
-    threadDefaults: "New thread defaults",
     presets: "Thread presets",
-    threadDefaultsMoved: "The account default now lives in Thread presets, as the built-in “default” preset: one form for the same schema.",
-    threadDefaultsOpenPresets: "Open Thread presets",
     toolListPresets: "List Thread presets",
-    presetsDescription: "A saved answer to \"how should this Thread be built\": model, endpoint, reasoning effort, the Manuals it opens with, the caps it runs under. A Thread keeps a copy of what it was given, so editing or deleting a preset never reaches a Thread that already exists.",
-    presetSaveFromDefaults: "Save defaults as a preset",
+    presetsDescription: "A saved snapshot of how a Thread should be built: model, reasoning effort, the Manuals it opens with, the caps it runs under. Creating a Thread copies the preset snapshot, so editing or deleting a preset never affects existing Threads.",
     presetActiveLabel: "Preset",
-    threadDefaultsDescription: "Applied when you create a thread. You can adjust these settings within each thread.",
     reasoningEffort: "Reasoning effort",
-    saveDefaults: "Save defaults",
-    savingDefaults: "Saving…",
-    defaultsSaved: "Defaults saved",
-    saveDefaultsError: "Could not save thread defaults",
     normTitle: "Norm upstream",
     normDescription: "Cybion runs on Norm. Paste a consumer key created on norm.ntnl.io; every Thread moves over to it, and nothing runs until one is stored.",
     normInUse: "Running on Norm",
@@ -859,23 +809,14 @@ const copy = {
     sampleInterval: "采样间隔",
     unavailable: "不可用",
     configuration: "个人配置",
-    configurationDescription: "当前账号的线程默认设置、外部集成和工作区访问入口。",
+    configurationDescription: "当前账号的外部集成、通知和工作区访问入口。",
     systemConfiguration: "系统配置",
     systemConfigurationDescription: "仅管理员可修改，影响所有用户的上游请求。",
-    threadDefaults: "新线程默认设置",
     presets: "线程预设",
-    threadDefaultsMoved: "账户默认配置已经收进「线程预设」，就是内置的那条 default：同一个 schema 只有一份表单。",
-    threadDefaultsOpenPresets: "打开线程预设",
     toolListPresets: "列出线程预设",
-    presetsDescription: "把「这条线程该怎么配」预先存好：模型、端点、推理强度、开场要加载的手册、各项上限。线程创建时会留一份副本，所以改预设、删预设都不会影响已经存在的线程。",
-    presetSaveFromDefaults: "把默认设置存为预设",
+    presetsDescription: "把「这条线程该怎么配」预先存好：模型、推理强度、开场要加载的手册、各项上限。线程创建时会拷贝一份快照，所以改预设、删预设都不会影响已经存在的线程。",
     presetActiveLabel: "预设",
-    threadDefaultsDescription: "创建新线程时自动应用，也可以在每个线程中单独调整。",
     reasoningEffort: "推理强度",
-    saveDefaults: "保存默认设置",
-    savingDefaults: "保存中…",
-    defaultsSaved: "默认设置已保存",
-    saveDefaultsError: "无法保存线程默认设置",
     normTitle: "Norm 上游",
     normDescription: "Cybion 跑在 Norm 上。填入在 norm.ntnl.io 建的下游消费者密钥，所有线程都会改指过去；没有密钥时不会运行。",
     normInUse: "当前使用 Norm",
@@ -1420,15 +1361,16 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
   const navigate = useNavigate()
   const desktop = useIsDesktopLayout()
   const client = useQueryClient()
-  // 新建页的同一套设置：起始值、跟随默认的语义、随第一条消息发出的字段，全部由
-  // 包里的钩子给出，这里只管排版。
-  const settings = useNewThreadSettings()
+  // 新建页与预设页共享同一份 `thread-presets` 缓存：默认从内置 `default` 预设起步，
+  // 面板显示什么，发出的就是什么。
+  const presetQueryKey = useMemo(() => ["thread-presets", sdk.session.getState().sessionId] as const, [sdk])
+  const settings = useNewThreadSettings({ queryKey: presetQueryKey })
   const value = settings.value
   const location = useLocation()
   // 近路：预设页把名字带过来，就地填进设置面板。面板显示什么，发出的就是什么。
   const activePreset = typeof location.state?.preset === "string" ? location.state.preset : null
   const presetList = useThreadPresets({
-    queryKey: useMemo(() => ["thread-presets", sdk.session.getState().sessionId] as const, [sdk]),
+    queryKey: presetQueryKey,
     enabled: activePreset !== null,
   })
   const appliedPreset = useRef<string | null>(null)
@@ -2624,19 +2566,6 @@ function ThreadPresetsPage({ sdk }: { sdk: AuthMiniApi }) {
   </Page>
 }
 
-function ThreadDefaultsCard({ sdk: _sdk }: { sdk: AuthMiniApi }) {
-  const { t } = useUi()
-  const navigate = useNavigate()
-  // 默认配置只有一份表单，放在「线程预设」页的那条 `default` 上：这里只留入口，
-  // 免得同一个 schema 有两处编辑面、两处文案。
-  return <Card>
-    <CardHeader><CardTitle>{t("threadDefaults")}</CardTitle><CardDescription>{t("threadDefaultsMoved")}</CardDescription></CardHeader>
-    <CardContent>
-      <Button onClick={() => navigate("/presets")}>{t("threadDefaultsOpenPresets")}</Button>
-    </CardContent>
-  </Card>
-}
-
 function SystemConfigurationPage({ sdk }: { sdk: AuthMiniApi }) {
   const { t, language } = useUi()
   const sessionId = sdk.session.getState().sessionId
@@ -2649,7 +2578,6 @@ function ConfigurationPage({ sdk }: { sdk: AuthMiniApi }) {
   const { t, language } = useUi()
   const { session } = useAuthMini()
   return <Page title={t("configuration")} description={t("configurationDescription")}>
-    <ThreadDefaultsCard key={session?.sessionId} sdk={sdk} />
     <NormUpstreamCard key={session?.sessionId} sdk={sdk} />
     <LinkitNotifications language={language} sessionId={session?.sessionId} request={(path, init) => api(sdk, path, init)} />
     <Card><CardHeader><CardTitle>{t("api")}</CardTitle><CardDescription>{t("apiDescription")}</CardDescription></CardHeader><CardContent><Button asChild variant="outline"><Link to="/api">{t("api")}</Link></Button></CardContent></Card>
@@ -2679,7 +2607,7 @@ function NormUpstreamCard({ sdk }: { sdk: AuthMiniApi }) {
     // the Norm row under Fallback upstreams as just another endpoint.
     void client.invalidateQueries({ queryKey: ["norm"] })
     void client.invalidateQueries({ queryKey: ["upstream-models"] })
-    void client.invalidateQueries({ queryKey: ["thread-defaults"] })
+    void client.invalidateQueries({ queryKey: ["thread-presets"] })
   }
   const save = useMutation({
     mutationFn: () => api<NormView>(sdk, "/api/integrations/norm", { method: "PUT", body: JSON.stringify({ api_key: apiKey.trim() }) }),

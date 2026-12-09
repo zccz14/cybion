@@ -10,7 +10,7 @@ test("the account default carries a spend limit to the API", async ({ page }) =>
   await page.setViewportSize({ width: 1280, height: 900 })
   // The account default has one form now, and it is the built-in preset on this page.
   await page.goto("/#/presets")
-  await page.getByRole("button", { name: "编辑账户默认配置" }).click()
+  await page.getByRole("button", { name: "编辑默认预设" }).click()
   const dialog = page.getByRole("dialog")
   const field = dialog.locator("#thread-preset-usd-budget")
   await expect(field).toBeVisible()
@@ -27,7 +27,7 @@ test("the account default carries a spend limit to the API", async ({ page }) =>
   await expect.poll(() => fixture.writes.filter((entry) => entry.path === "/api/thread-presets/default" && (entry.body.settings as { budget_usd_nanos?: number }).budget_usd_nanos === 50_000_000).length).toBe(1)
   // Saving closes the form, and the list it goes back to carries the new amount.
   await expect(dialog).toBeHidden()
-  await expect(page.getByText("默认配置（账户）", { exact: true })).toBeVisible()
+  await expect(page.getByText("默认预设（default）", { exact: true })).toBeVisible()
   await page.screenshot({ path: "test-results/presets-default-usd-budget.png", fullPage: true })
   expect(fixture.unexpected).toEqual([])
 })

@@ -78,10 +78,11 @@ the first authenticated browser session initializes that key atomically.
   threads. These defaults are stored in the user's database and apply to both
   web and API creation. An explicit API `model` overrides the default model;
   existing threads keep their own settings. The context budget is the token
-  threshold for proactive compaction; each thread may override it, `0`
-  disables it, and the built-in default is 200,000. The image generation model
-  is the image model threads without an override use; empty disables image
-  generation. Threads without an override follow later default changes.
+  threshold for proactive compaction; each thread snapshots it at creation and
+  may edit it independently, `0` disables it, and the built-in `default` preset
+  starts at 200,000. The image generation model is also snapshotted onto each
+  thread at creation; empty disables image generation. Editing a preset never
+  mutates existing threads.
 - The conversation supports a minimal mode that folds every turn down to its
   input plus one tail item: the turn's last AI reply or its last activity
   line, whichever came later; all other replies, activities, and protocol
@@ -93,9 +94,8 @@ the first authenticated browser session initializes that key atomically.
   precedence. It is a display preference stored with the user's settings, and
   it changes neither inference nor history records.
 - Thread turns always include the `normai_web_search` tool; the
-  `normai_image_generation` tool joins while an image generation model is
-  configured (per-thread override, otherwise the account default; empty
-  disables it). The Controller intercepts both: web search
+  `normai_image_generation` tool joins while the thread has a non-empty
+  `image_generation_model` (empty disables it). The Controller intercepts both: web search
   requests the Thread's search endpoint (`POST {upstream}/web-search`; the
   hosted gateway routes the pinned `deepseek` source to a load-balancing
   upstream) and answers the model with the result sources; image generation

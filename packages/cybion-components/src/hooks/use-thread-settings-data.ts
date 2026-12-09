@@ -1,11 +1,9 @@
 import { useQuery } from "@tanstack/react-query"
 
-import type { Thread, ThreadDefaults, UpstreamModels } from "../api"
+import type { Thread, UpstreamModels } from "../api"
 import type { ManualChoice } from "../lib/model-catalog"
 import { useCybion } from "../provider"
 
-// The literals stand in for the moment before `/api/thread-defaults` lands, so a
-// settings panel never shows an empty fallback.
 export const FALLBACK_CONTEXT_BUDGET = 200000
 export const FALLBACK_LOADED_MANUALS = 12
 
@@ -19,7 +17,6 @@ export function useUpstreamModels(kind?: "image" | "sst") {
     retry: false,
   })
 }
-
 
 /** The Manuals a picker may name; their bodies stay on the Manuals page. */
 export function useManualChoices() {
@@ -37,14 +34,5 @@ export function useThread(threadId: string) {
     queryKey: ["thread", threadId, identity],
     queryFn: () => client.request<Thread>(`/api/threads/${encodeURIComponent(threadId)}`),
     enabled: Boolean(threadId),
-  })
-}
-
-/** The account defaults every Thread inherits unless it overrides them. */
-export function useThreadDefaults() {
-  const { client } = useCybion()
-  return useQuery({
-    queryKey: ["thread-defaults"],
-    queryFn: ({ signal }) => client.request<ThreadDefaults>("/api/thread-defaults", { signal }),
   })
 }

@@ -47,12 +47,8 @@ fn usd(nanos: i64) -> f64 {
 /// column only: a slice its parent granted must never widen into the
 /// account-wide default, because a subcontract whose price nobody named is a
 /// bug and inheriting it silently would make the root's total unenforceable.
-fn effective_budget(thread: &ThreadView, defaults: &ThreadDefaults) -> i64 {
-    match thread.budget_usd_nanos {
-        Some(nanos) => nanos,
-        None if thread.parent_thread_id.is_none() => defaults.budget_usd_nanos,
-        None => 0,
-    }
+fn effective_budget(thread: &ThreadView) -> i64 {
+    thread.budget_usd_nanos
 }
 
 /// Settled spend of one Thread and everything below it.
@@ -109,7 +105,7 @@ pub(super) struct Pool {
 
 fn pool(connection: &Connection, thread_id: &str) -> Result<Pool, ApiError> {
     let thread = load_thread(connection, thread_id)?;
-    let ceiling = match effective_budget(&thread, &load_thread_defaults(connection)?) {
+    let ceiling = match effective_budget(&thread) {
         0 => None,
         nanos => Some(nanos),
     };
@@ -145,15 +141,10 @@ pub(super) struct Exceeded {
 pub(super) fn exhausted(
     connection: &Connection,
     thread_id: &str,
-    default_budget_usd_nanos: i64,
 ) -> Result<Option<Exceeded>, ApiError> {
     let mut statement = connection.prepare(
         "WITH RECURSIVE up(id,title,parent_thread_id,budget,depth) AS (
-           SELECT id,title,parent_thread_id,
-                  CASE WHEN parent_thread_id IS NULL
-                       THEN COALESCE(budget_usd_nanos,?2)
-                       ELSE COALESCE(budget_usd_nanos,0) END,
-                  0
+           SELECT id,title,parent_thread_id,COALESCE(budget_usd_nanos,0),0
              FROM threads WHERE id=?1
            UNION ALL
            SELECT t.id,t.title,t.parent_thread_id,COALESCE(t.budget_usd_nanos,0),up.depth+1
@@ -167,7 +158,7 @@ pub(super) fn exhausted(
                   WHERE a.thread_id IN (SELECT id FROM down)) AS spent
            FROM up ORDER BY up.depth",
     )?;
-    let rows = statement.query_map(params![thread_id, default_budget_usd_nanos], |row| {
+    let rows = statement.query_map(params![thread_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -197,7 +188,6 @@ pub(super) fn check_child(
     connection: &Connection,
     parent: &ThreadView,
     child_budget_usd_nanos: Option<i64>,
-    defaults: &ThreadDefaults,
 ) -> Result<(), ApiError> {
     let depth = depth_of(connection, &parent.id)? + 1;
     if depth >= MAX_DEPTH {
@@ -205,7 +195,7 @@ pub(super) fn check_child(
             "a Thread may not create another one {MAX_DEPTH} levels deep"
         )));
     }
-    let ceiling = effective_budget(parent, defaults);
+    let ceiling = effective_budget(parent);
     let slice = child_budget_usd_nanos.unwrap_or(0);
     if ceiling > 0 && slice > 0 {
         let spent = subtree_spent(connection, &parent.id)?;
@@ -986,13 +976,11 @@ fn allot(
         .clone()
         .ok_or_else(|| ApiError::bad_request("a root Thread has no slice to change"))?;
     let parent = load_thread(&transaction, &parent_id)?;
-    let defaults = load_thread_defaults(&transaction)?;
-    let ceiling = effective_budget(&parent, &defaults);
+    let ceiling = effective_budget(&parent);
     let slice = budget_usd_nanos.unwrap_or(0);
     if ceiling > 0 && slice > 0 {
         let spent = subtree_spent(&transaction, &parent_id)?;
-        let promised =
-            allotted(&transaction, &parent_id)? - child.budget_usd_nanos.unwrap_or(0).max(0);
+        let promised = allotted(&transaction, &parent_id)? - child.budget_usd_nanos.max(0);
         if spent + promised + slice > ceiling {
             return Err(ApiError::conflict(format!(
                 "this Thread can offer {} more: {} is settled, {} is promised to its other children, \
@@ -1006,7 +994,7 @@ fn allot(
     }
     transaction.execute(
         "UPDATE threads SET budget_usd_nanos=?,updated_at=? WHERE id=?",
-        params![budget_usd_nanos, now(), child_id],
+        params![slice, now(), child_id],
     )?;
     // A larger slice is an answer to a child stopped on its ceiling, so it also
     // lifts the block — the parent is a principal, never a kernel event.

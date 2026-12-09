@@ -39,9 +39,9 @@ record-order references are used for relative chronology.
 ## Trigger
 
 Every thread replays its compiled context through a context budget before an
-inference request is derived. The effective budget is the thread's own
-`context_budget_tokens` override, or the user's `thread_defaults` value when the
-thread has none; `0` disables proactive compaction, and the built-in default is
+inference request is derived. The budget comes directly from the thread's
+`context_budget_tokens` (snapshotted from its starting preset at creation);
+`0` disables proactive compaction, and the built-in `default` preset value is
 200,000 tokens. The controller estimates the next request's input size from the
 latest measured inference input plus appended record bytes, or from the whole
 compiled range when a checkpoint was created after that anchor. When the

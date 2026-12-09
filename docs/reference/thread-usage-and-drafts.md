@@ -134,9 +134,9 @@ no new compatibility paths, schema migrations, or inference-control changes.
 
 ## USD budget
 
-A Thread may carry a spend limit: `budget_usd_nanos` on the Thread, falling back
-to `thread_defaults.budget_usd_nanos`. `0` at both levels keeps the limit off,
-so no existing Thread changes behavior.
+A Thread carries a concrete spend limit in `threads.budget_usd_nanos` (copied
+from its starting preset at creation, or `0` for a child Thread that names no
+preset and no explicit budget). `0` keeps the limit off.
 
 The limit is checked once per inference attempt, inside the request loop and
 before the context compiles — a Thread that cannot afford another request

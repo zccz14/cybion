@@ -16,10 +16,14 @@ async fn insert_worker(state: &AppState, user: &User, id: &str) {
 
 async fn set_defaults(state: &AppState, user: &User) {
     user_db(state, user, true, |connection| {
+        let mut settings = load_default_preset(connection)?;
+        settings.model = "test-model".to_owned();
+        let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
+        let timestamp = now();
         connection.execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model) VALUES(1,'test-model','medium',0,200000,0,'')
-             ON CONFLICT(id) DO UPDATE SET model=excluded.model",
-            [],
+            "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)
+             ON CONFLICT(name) DO UPDATE SET settings=excluded.settings,updated_at=excluded.updated_at",
+            params![DEFAULT_PRESET_NAME, encoded, DEFAULT_PRESET_USE_WHEN, timestamp],
         )?;
         Ok(())
     })
