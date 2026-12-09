@@ -2,7 +2,7 @@ import { XIcon, ZapIcon } from "lucide-react"
 
 import { imageModelOptions, modelGroups, modelSelection, parseModelSelection } from "../lib/model-catalog"
 import {
-  FALLBACK_CONTEXT_BUDGET, FALLBACK_LOADED_MANUALS, REASONING_EFFORTS, SEARCH_MODELS,
+  DEFAULT_SEARCH_MODEL, FALLBACK_CONTEXT_BUDGET, FALLBACK_LOADED_MANUALS, REASONING_EFFORTS, SEARCH_MODELS,
   budgetTooLarge, threadSettingsFromDefaults, type ReasoningEffort, type ThreadSettings,
 } from "../lib/thread-settings"
 import { copyFor, type CopyKey } from "../copy"
@@ -190,10 +190,10 @@ export function ThreadSettingsFields({
           is asked of the channel. The only upstream family we talk to does not
           report a list, and offering what the controller would refuse is worse
           than a short list. */}
-      <Select value={value.search_model === null ? FOLLOW_DEFAULT : value.search_model} onValueChange={(next) => set("search_model", next === FOLLOW_DEFAULT ? null : next)} disabled={disabled}>
+      <Select value={following ? (value.search_model === null ? FOLLOW_DEFAULT : value.search_model) : (value.search_model ?? DEFAULT_SEARCH_MODEL)} onValueChange={(next) => set("search_model", next === FOLLOW_DEFAULT ? null : next)} disabled={disabled}>
         <SelectTrigger className="w-full" aria-label={copyFor(language, "searchModel")}><SelectValue /></SelectTrigger>
         <SelectContent><SelectGroup>
-          {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "searchModelDefault")} (${fallback.search_model ?? ""})`}</SelectItem>}
+          {following && <SelectItem value={FOLLOW_DEFAULT}>{`${copyFor(language, "searchModelDefault")} (${fallback.search_model ?? DEFAULT_SEARCH_MODEL})`}</SelectItem>}
           {searchModelOptions([value.search_model, fallback.search_model]).map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
         </SelectGroup></SelectContent>
       </Select>

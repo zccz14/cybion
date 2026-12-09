@@ -7,6 +7,7 @@ export const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max
 /// 宿主模型 + `web_search` 工具包出来。选单就照这两个列——一个会被控制器拒掉的可选项，
 /// 比一张短一点的单子更糟。
 export const SEARCH_MODELS = ["deepseek-search", "openai-search"] as const
+export const DEFAULT_SEARCH_MODEL = SEARCH_MODELS[0]
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 /// The literals a panel shows before `/api/thread-defaults` answers, so no field
