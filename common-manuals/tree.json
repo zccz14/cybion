@@ -1,5 +1,5 @@
 {
-  "revision": 12,
+  "revision": 13,
   "root": {
     "id": "2b7b2b90-00a7-4c92-8b10-bee31b246e3a",
     "name": {
@@ -7,8 +7,8 @@
       "zh": "Cybion 用户帮助手册"
     },
     "description": {
-      "en": "Read when using Cybion: what the product is, the basic terms (Thread / Manual / Note), the two user-level manuals worth maintaining, Ultimate Machines, the NormAI multimodal tools and the Thread Token. Ships with the source, shared by every user, read-only, one manual with no child nodes.",
-      "zh": "使用 Cybion 时需要查看：产品是什么、基本术语（线程 / 手册 / 便签）、应当长期维护的两份用户级手册、终极机器、NormAI 多模态工具与 Thread Token。随源码发布、所有用户共享、只读，只有这一份，不分设子节点。"
+      "en": "Read when using Cybion: what the product is, the basic terms (Thread / Manual / Note / Device), sub-threads and compaction, the two user-level manuals worth maintaining, Ultimate Machines, Norm multimodal/search tools and the Thread Token. Ships with the source, shared by every user, read-only, one manual with no child nodes.",
+      "zh": "使用 Cybion 时需要查看：产品是什么、基本术语（线程 / 手册 / 便签 / 设备）、子线程与主动压缩、应当长期维护的两份用户级手册、终极机器、Norm 多模态与搜索工具与 Thread Token。随源码发布、所有用户共享、只读，只有这一份，不分设子节点。"
     },
     "content_file": {
       "en": "nodes/en/manual.md",
