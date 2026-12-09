@@ -116,9 +116,12 @@ export function useThreadPresetEditor({
           }),
         },
       ),
-    onSuccess: () => {
+    onSuccess: (_saved, input) => {
       setDraft(null)
       void cache.invalidateQueries({ queryKey: [...queryKey] })
+      if (input.original === "default") {
+        void cache.invalidateQueries({ queryKey: ["thread-defaults"] })
+      }
     },
   })
   const destroy = useMutation({

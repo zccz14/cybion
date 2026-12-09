@@ -124,7 +124,15 @@ describe("the settings form control", () => {
     const cap = screen.getByLabelText("已加载手册上限") as HTMLInputElement
     expect(cap.value).toBe("12")
     expect(screen.getByRole("combobox", { name: "极简模式" }).textContent).toBe("关闭")
+    expect(screen.getByRole("combobox", { name: "搜索模型" }).textContent).toBe("deepseek-search")
     expect(screen.getByRole("combobox", { name: "图像生成" }).textContent).toBe("关闭")
     expect(screen.queryByRole("button", { name: "跟随默认" })).toBeNull()
+  })
+
+  it("shows the fallback search model when following an unset account default", async () => {
+    const fixture = harness(following, "override")
+    fixture.render()
+    await waitFor(() => expect(fixture.reads).toContain("/api/thread-defaults"))
+    expect(screen.getByRole("combobox", { name: "搜索模型" }).textContent).toBe("跟随默认 (deepseek-search)")
   })
 })

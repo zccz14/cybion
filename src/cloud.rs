@@ -4392,7 +4392,7 @@ async fn read_thread_defaults(
 /// function is what keeps them from drifting apart.
 fn validate_thread_defaults(input: ThreadDefaults) -> Result<ThreadDefaults, ApiError> {
     let defaults = ThreadDefaults {
-        search_model: None,
+        search_model: input.search_model.map(search_model).transpose()?,
         model: model_id(input.model)?,
         reasoning_effort: reasoning_effort(input.reasoning_effort)?,
         service_tier_fast: input.service_tier_fast,

@@ -1862,3 +1862,121 @@ async fn a_preset_saved_before_a_field_was_dropped_still_lists() {
     assert_eq!(researcher.settings.context_budget_tokens, 400_000);
     assert!(!researcher.builtin);
 }
+
+/// 预设与账户默认共走 `validate_thread_defaults`：保存 `search_model` 不能被静默置空，
+/// 旧写法（`openai` / `deepseek`）要归一，非法值要直接拒掉，以此预设起线程时要带到线程行上。
+#[tokio::test]
+async fn thread_presets_and_defaults_persist_and_validate_search_model() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "preset-search-model-owner").unwrap();
+    insert_upstream(&state, &user, "presets", "http://127.0.0.1:9/v1").await;
+
+    // 具名预设保存搜索模型（包括旧写法归一）后，读回来仍然是该型号。
+    let saved = update_thread_preset(
+        State(state.clone()),
+        browser_identity_for(&user),
+        AxumPath("researcher".to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: "需要调用 OpenAI 搜索核查资料时".to_owned(),
+            settings: ThreadDefaults {
+                search_model: Some("openai".to_owned()),
+                ..ThreadDefaults::default()
+            },
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        saved.settings.search_model.as_deref(),
+        Some("openai-search")
+    );
+
+    let listed = list_thread_presets(State(state.clone()), browser_identity_for(&user))
+        .await
+        .unwrap()
+        .0;
+    let researcher = listed
+        .iter()
+        .find(|preset| preset.name == "researcher")
+        .unwrap();
+    assert_eq!(
+        researcher.settings.search_model.as_deref(),
+        Some("openai-search")
+    );
+
+    // 以该预设创建的线程应直接钉住预设里的搜索模型。
+    let thread = create_thread(
+        State(state.clone()),
+        browser_identity_for(&user),
+        Json(serde_json::from_value(json!({"preset": "researcher"})).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(thread.search_model.as_deref(), Some("openai-search"));
+
+    // 通过内置 `default` 预设修改账户默认的搜索模型，同样要持久化并可从 `/api/thread-defaults` 读回。
+    let default_saved = update_thread_preset(
+        State(state.clone()),
+        browser_identity_for(&user),
+        AxumPath("default".to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: "The account default: every Thread that names no preset starts here."
+                .to_owned(),
+            settings: ThreadDefaults {
+                search_model: Some("openai-search".to_owned()),
+                ..ThreadDefaults::default()
+            },
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        default_saved.settings.search_model.as_deref(),
+        Some("openai-search")
+    );
+    let defaults = read_thread_defaults(State(state.clone()), browser_identity_for(&user))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(defaults.search_model.as_deref(), Some("openai-search"));
+
+    // 直接调 `PUT /api/thread-defaults` 切回 deepseek-search 同样生效。
+    let updated_defaults = update_thread_defaults(
+        State(state.clone()),
+        browser_identity_for(&user),
+        Json(ThreadDefaults {
+            search_model: Some("deepseek-search".to_owned()),
+            ..ThreadDefaults::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        updated_defaults.search_model.as_deref(),
+        Some("deepseek-search")
+    );
+
+    // 不认识的搜索模型直接 400 拒绝，不能静默存成空。
+    let rejected = update_thread_preset(
+        State(state.clone()),
+        browser_identity_for(&user),
+        AxumPath("researcher".to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: "非法搜索模型测试".to_owned(),
+            settings: ThreadDefaults {
+                search_model: Some("qwen".to_owned()),
+                ..ThreadDefaults::default()
+            },
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected.message.contains("invalid search model"));
+}
