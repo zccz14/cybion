@@ -782,56 +782,51 @@ async fn schema_48_upgrade_adds_reasoning_cost_columns_and_keeps_the_audits() {
 
 #[tokio::test]
 async fn schema_50_upgrade_adds_the_loaded_manual_cap_columns() {
-    // A deployed schema 50 database: current tables, but neither the User
-    // default for the loaded-Manual cap nor the per-Thread override.
+    // A deployed schema 50 database: built from the frozen schema 65 DDL with
+    // max_loaded_manuals dropped from both tables, then upgraded to current.
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "loaded-cap-upgrade").unwrap();
+    let fixture_65 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/user-schema/65.sql"),
+    )
+    .unwrap();
     user_db(&state, &user, true, move |connection| {
-        connection.execute_batch(
+        let mut legacy = Connection::open_in_memory()?;
+        legacy.execute_batch(&fixture_65)?;
+        legacy.execute_batch(
             "ALTER TABLE threads DROP COLUMN max_loaded_manuals;
              ALTER TABLE thread_defaults DROP COLUMN max_loaded_manuals;
              INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES('t','T','m','idle',1,1);
+             INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast) VALUES(1,'m','medium',0);
              PRAGMA user_version=50;",
         )?;
-        ensure_user_schema(connection)?;
+        ensure_user_schema(&mut legacy)?;
         assert_eq!(
-            connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            legacy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
             USER_SCHEMA_VERSION
         );
-        for table in ["threads", "thread_defaults"] {
-            assert_eq!(
-                connection.query_row(
-                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='max_loaded_manuals'"),
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )?,
-                1,
-                "{table} gains the cap column"
-            );
-        }
-        let thread_cap: Option<i64> = connection.query_row(
-            "SELECT max_loaded_manuals FROM threads WHERE id='t'",
-            [],
-            |r| r.get(0),
-        )?;
         assert_eq!(
-            thread_cap, None,
-            "an existing Thread keeps following the user default"
+            legacy.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('threads') WHERE name='max_loaded_manuals'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1,
+            "threads gains the cap column"
         );
-        connection.execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast) VALUES(1,'m','medium',0)",
-            [],
-        )?;
-        let user_cap: i64 = connection.query_row(
-            "SELECT max_loaded_manuals FROM thread_defaults WHERE id=1",
-            [],
-            |r| r.get(0),
-        )?;
+        let thread = load_thread(&legacy, "t")?;
         assert_eq!(
-            user_cap,
+            thread.max_loaded_manuals,
             manual_loads::DEFAULT_MAX_LOADED_MANUALS,
-            "the added column matches the built-in cap"
+            "an existing Thread is frozen to the built-in cap on schema 70"
         );
+        let default_preset = load_default_preset(&legacy)?;
+        assert_eq!(
+            default_preset.max_loaded_manuals,
+            manual_loads::DEFAULT_MAX_LOADED_MANUALS,
+            "the migrated default preset carries the built-in cap"
+        );
+        let _ = connection;
         Ok(())
     })
     .await
@@ -840,20 +835,25 @@ async fn schema_50_upgrade_adds_the_loaded_manual_cap_columns() {
 
 #[test]
 fn schema_65_upgrade_adds_search_model_and_preserves_history() {
+    let fixture_65 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/user-schema/65.sql"),
+    )
+    .unwrap();
     for already_present in [false, true] {
         let mut connection = Connection::open_in_memory().unwrap();
-        ensure_user_schema(&mut connection).unwrap();
+        connection.execute_batch(&fixture_65).unwrap();
         connection.execute_batch(
             "INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES('search-upgrade','Keep me','m','idle',1,1);
              INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES('search-upgrade','input','{\"text\":\"keep history\"}',1);
-             INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,search_model) VALUES(1,'m','medium',0,'openai');
-             UPDATE threads SET search_model='deepseek' WHERE id='search-upgrade';",
+             INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast) VALUES(1,'m','medium',0);",
         ).unwrap();
-        if !already_present {
+        if already_present {
             connection
                 .execute_batch(
-                    "ALTER TABLE threads DROP COLUMN search_model;
-                 ALTER TABLE thread_defaults DROP COLUMN search_model;",
+                    "ALTER TABLE threads ADD COLUMN search_model TEXT;
+                     ALTER TABLE thread_defaults ADD COLUMN search_model TEXT;
+                     UPDATE thread_defaults SET search_model='openai' WHERE id=1;
+                     UPDATE threads SET search_model='deepseek' WHERE id='search-upgrade';",
                 )
                 .unwrap();
         }
@@ -868,14 +868,15 @@ fn schema_65_upgrade_adds_search_model_and_preserves_history() {
         );
         let thread = load_thread(&connection, "search-upgrade").unwrap();
         assert_eq!(thread.title, "Keep me");
+        assert_eq!(thread.search_model, "deepseek-search");
+        let defaults = load_default_preset(&connection).unwrap();
         assert_eq!(
-            thread.search_model.as_deref(),
-            already_present.then_some("deepseek-search")
-        );
-        let defaults = load_thread_defaults(&connection).unwrap();
-        assert_eq!(
-            defaults.search_model.as_deref(),
-            already_present.then_some("openai-search")
+            defaults.search_model,
+            if already_present {
+                "openai-search"
+            } else {
+                "deepseek-search"
+            }
         );
         assert_eq!(
             connection
@@ -888,6 +889,132 @@ fn schema_65_upgrade_adds_search_model_and_preserves_history() {
             "{\"text\":\"keep history\"}"
         );
     }
+}
+
+#[test]
+fn schema_69_upgrade_retires_thread_defaults_and_freezes_existing_threads() {
+    let fixture_69 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/user-schema/69.sql"),
+    )
+    .unwrap();
+    let mut connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch(&fixture_69).unwrap();
+    connection
+        .execute_batch(
+            r#"INSERT INTO thread_defaults(
+                id, model, reasoning_effort, service_tier_fast, context_budget_tokens,
+                minimal_mode, image_generation_model, max_loaded_manuals, initial_manual_ids,
+                audio_transcription_model, budget_usd_nanos, search_model
+             ) VALUES(
+                1, 'gpt-6-astra', 'high', 1, 300000,
+                1, 'gpt-image-1', 16, '["m-default"]',
+                'whisper-1', 5000000000, 'openai-search'
+             );
+             INSERT INTO thread_presets(name, use_when, settings, created_at, updated_at)
+             VALUES(
+                'researcher', 'deep research',
+                '{"model":"gpt-6-astra","reasoning_effort":"xhigh","service_tier_fast":false,"context_budget_tokens":200000,"minimal_mode":false,"image_generation_model":"","max_loaded_manuals":8,"initial_manual_ids":[],"audio_transcription_model":null,"budget_usd_nanos":1000000000,"search_model":"openai-search"}',
+                1, 1
+             );
+             INSERT INTO threads(id, title, model, reasoning_effort, service_tier_fast, status, created_at, updated_at)
+             VALUES('root-inherited', 'Root inherited', 'custom-model', 'low', 0, 'idle', 1, 1);
+             INSERT INTO threads(
+                id, title, model, reasoning_effort, service_tier_fast, status,
+                context_budget_tokens, minimal_mode, image_generation_model, max_loaded_manuals,
+                initial_manual_ids, audio_transcription_model, budget_usd_nanos, search_model,
+                created_at, updated_at
+             ) VALUES(
+                'root-pinned', 'Root pinned', 'pinned-model', 'medium', 0, 'idle',
+                150000, 0, '', 6, '["m-pinned"]', '', 2000000000, 'deepseek-search', 1, 1
+             );
+             INSERT INTO threads(id, title, model, status, parent_thread_id, created_at, updated_at)
+             VALUES('child-inherited', 'Child inherited', 'custom-model', 'idle', 'root-inherited', 1, 1);"#,
+        )
+        .unwrap();
+
+    ensure_user_schema(&mut connection).unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+
+    assert_eq!(
+        connection
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        USER_SCHEMA_VERSION
+    );
+    let defaults_tables: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='thread_defaults'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(defaults_tables, 0);
+
+    let default_settings = load_default_preset(&connection).unwrap();
+    assert_eq!(default_settings.model, "gpt-6-astra");
+    assert_eq!(default_settings.reasoning_effort, "high");
+    assert!(default_settings.service_tier_fast);
+    assert_eq!(default_settings.context_budget_tokens, 300_000);
+    assert!(default_settings.minimal_mode);
+    assert_eq!(default_settings.image_generation_model, "gpt-image-1");
+    assert_eq!(default_settings.max_loaded_manuals, 16);
+    assert_eq!(
+        default_settings.initial_manual_ids,
+        vec!["m-default".to_owned()]
+    );
+    assert_eq!(
+        default_settings.audio_transcription_model.as_deref(),
+        Some("whisper-1")
+    );
+    assert_eq!(default_settings.budget_usd_nanos, 5_000_000_000);
+    assert_eq!(default_settings.search_model, "openai-search");
+
+    let root_inherited = load_thread(&connection, "root-inherited").unwrap();
+    assert_eq!(root_inherited.model, "custom-model");
+    assert_eq!(root_inherited.context_budget_tokens, 300_000);
+    assert!(root_inherited.minimal_mode);
+    assert_eq!(root_inherited.image_generation_model, "gpt-image-1");
+    assert_eq!(root_inherited.max_loaded_manuals, 16);
+    assert_eq!(
+        root_inherited.initial_manual_ids,
+        vec!["m-default".to_owned()]
+    );
+    assert_eq!(
+        root_inherited.audio_transcription_model.as_deref(),
+        Some("whisper-1")
+    );
+    assert_eq!(root_inherited.budget_usd_nanos, 5_000_000_000);
+    assert_eq!(root_inherited.search_model, "openai-search");
+
+    let root_pinned = load_thread(&connection, "root-pinned").unwrap();
+    assert_eq!(root_pinned.context_budget_tokens, 150_000);
+    assert!(!root_pinned.minimal_mode);
+    assert_eq!(root_pinned.image_generation_model, "");
+    assert_eq!(root_pinned.max_loaded_manuals, 6);
+    assert_eq!(root_pinned.initial_manual_ids, vec!["m-pinned".to_owned()]);
+    assert_eq!(root_pinned.audio_transcription_model, None);
+    assert_eq!(root_pinned.budget_usd_nanos, 2_000_000_000);
+    assert_eq!(root_pinned.search_model, "deepseek-search");
+
+    let child_inherited = load_thread(&connection, "child-inherited").unwrap();
+    assert_eq!(
+        child_inherited.budget_usd_nanos, 0,
+        "children never inherit the root default budget on migration"
+    );
+    assert_eq!(child_inherited.context_budget_tokens, 300_000);
+    assert_eq!(child_inherited.search_model, "openai-search");
+
+    let presets = read_thread_presets(&connection).unwrap();
+    assert!(
+        presets
+            .iter()
+            .any(|preset| preset.name == "default" && preset.builtin)
+    );
+    assert!(
+        presets
+            .iter()
+            .any(|preset| preset.name == "researcher" && !preset.builtin)
+    );
 }
 
 #[test]

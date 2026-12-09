@@ -1364,14 +1364,15 @@ async fn proactive_compaction_checkpoints_the_context_before_an_oversized_infere
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "proactive-user").unwrap();
     let thread = create_test_thread(&state, &user).await;
-    user_db(&state, &user, false, |connection| {
-        connection.execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens)
-             VALUES(1,'test-model','medium',0,1000)
-             ON CONFLICT(id) DO UPDATE SET context_budget_tokens=1000",
-            [],
-        )?;
-        Ok(())
+    user_db(&state, &user, false, {
+        let thread_id = thread.id.clone();
+        move |connection| {
+            connection.execute(
+                "UPDATE threads SET context_budget_tokens=1000 WHERE id=?",
+                [&thread_id],
+            )?;
+            Ok(())
+        }
     })
     .await
     .unwrap();
@@ -1558,10 +1559,8 @@ async fn compaction_keeps_the_thread_request_surface_for_the_cached_prefix() {
         let thread_id = thread.id.clone();
         move |connection| {
             connection.execute(
-                "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens)
-                 VALUES(1,'test-model','medium',0,1000)
-                 ON CONFLICT(id) DO UPDATE SET context_budget_tokens=1000",
-                [],
+                "UPDATE threads SET context_budget_tokens=1000 WHERE id=?",
+                [&thread_id],
             )?;
             connection.execute(
                 "INSERT INTO workers(id,label,token_hash,created_at) VALUES('surface-worker','fixture','surface-fixture',0)",
@@ -1632,12 +1631,6 @@ async fn disabled_context_budget_skips_proactive_compaction() {
     let thread = create_test_thread(&state, &user).await;
     let thread_id = thread.id.clone();
     user_db(&state, &user, false, move |connection| {
-        connection.execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens)
-             VALUES(1,'test-model','medium',0,1000)
-             ON CONFLICT(id) DO UPDATE SET context_budget_tokens=1000",
-            [],
-        )?;
         connection.execute(
             "UPDATE threads SET context_budget_tokens=0 WHERE id=?",
             [&thread_id],

@@ -20,20 +20,26 @@ fn load(connection: &Connection, thread_id: &str, manual_id: &str) {
         .unwrap();
 }
 
-/// A User default row with only the cap chosen; every other column keeps the
-/// value schema migration would have written.
-fn set_user_cap(connection: &Connection, cap: i64) {
+fn save_default_preset(connection: &Connection, settings: &ThreadSettings) {
+    let encoded = serde_json::to_string(settings).unwrap();
+    let timestamp = now();
     connection
         .execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals)
-             VALUES(1,'gpt-6-astra','medium',0,200000,0,'',?)
-             ON CONFLICT(id) DO UPDATE SET max_loaded_manuals=excluded.max_loaded_manuals",
-            [cap],
+            "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)
+             ON CONFLICT(name) DO UPDATE SET settings=excluded.settings,use_when=excluded.use_when,updated_at=excluded.updated_at",
+            params![DEFAULT_PRESET_NAME, &encoded, DEFAULT_PRESET_USE_WHEN, timestamp],
         )
         .unwrap();
 }
 
-fn set_thread_cap(connection: &Connection, thread_id: &str, cap: Option<i64>) {
+/// Update the built-in `default` preset with only the cap chosen.
+fn set_user_cap(connection: &Connection, cap: i64) {
+    let mut settings = load_default_preset(connection).unwrap();
+    settings.max_loaded_manuals = cap;
+    save_default_preset(connection, &settings);
+}
+
+fn set_thread_cap(connection: &Connection, thread_id: &str, cap: i64) {
     connection
         .execute(
             "UPDATE threads SET max_loaded_manuals=? WHERE id=?",
@@ -42,20 +48,11 @@ fn set_thread_cap(connection: &Connection, thread_id: &str, cap: Option<i64>) {
         .unwrap();
 }
 
-/// A User default row carrying an initial list; every other column keeps the
-/// value schema migration would have written.
+/// Update the built-in `default` preset with an initial Manual list.
 fn set_user_initial(connection: &Connection, ids: &[&str]) {
-    let encoded = manual_loads::encode_initial_ids(
-        &ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>(),
-    );
-    connection
-        .execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,initial_manual_ids)
-             VALUES(1,'gpt-6-astra','medium',0,200000,0,'',12,?)
-             ON CONFLICT(id) DO UPDATE SET initial_manual_ids=excluded.initial_manual_ids",
-            [encoded],
-        )
-        .unwrap();
+    let mut settings = load_default_preset(connection).unwrap();
+    settings.initial_manual_ids = ids.iter().map(|id| (*id).to_owned()).collect();
+    save_default_preset(connection, &settings);
 }
 
 fn identity(user: &User) -> axum::Extension<Caller> {
@@ -391,14 +388,20 @@ async fn the_loaded_set_is_capped() {
 }
 
 #[tokio::test]
-async fn the_user_default_caps_every_thread() {
+async fn the_default_preset_cap_is_copied_into_new_threads() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "loads-user-cap").unwrap();
+    user_db(&state, &user, true, move |connection| {
+        set_user_cap(connection, 2);
+        Ok(())
+    })
+    .await
+    .unwrap();
     let thread = create_test_thread(&state, &user).await;
+    assert_eq!(thread.max_loaded_manuals, 2);
     let thread_id = thread.id.clone();
     let extra = "15151515-1515-4515-8515-151515151515";
     user_db(&state, &user, true, move |connection| {
-        set_user_cap(connection, 2);
         for id in insert_manuals(connection, 2) {
             load(connection, &thread_id, &id);
         }
@@ -423,15 +426,21 @@ async fn the_user_default_caps_every_thread() {
 }
 
 #[tokio::test]
-async fn a_thread_override_beats_the_user_default() {
+async fn a_thread_cap_is_independent_of_later_default_preset_edits() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "loads-thread-cap").unwrap();
+    user_db(&state, &user, true, move |connection| {
+        set_user_cap(connection, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
     let thread = create_test_thread(&state, &user).await;
     let thread_id = thread.id.clone();
     let extra = "17171717-1717-4717-8717-171717171717";
     user_db(&state, &user, true, move |connection| {
+        // Raising the default preset later does not mutate the existing Thread.
         set_user_cap(connection, 3);
-        set_thread_cap(connection, &thread_id, Some(1));
         let ids = insert_manuals(connection, 2);
         load(connection, &thread_id, &ids[0]);
         insert_manual(connection, extra, "正文");
@@ -452,11 +461,10 @@ async fn a_thread_override_beats_the_user_default() {
         refused["error"].as_str().unwrap().contains("its cap is 1"),
         "{refused}"
     );
-    // Dropping the override hands the Thread back to the user default, which
-    // has room for one more.
+    // Raising this Thread's own cap opens room for one more.
     let thread_id = thread.id.clone();
     user_db(&state, &user, true, move |connection| {
-        set_thread_cap(connection, &thread_id, None);
+        set_thread_cap(connection, &thread_id, 3);
         Ok(())
     })
     .await
@@ -484,7 +492,7 @@ async fn lowering_the_cap_refuses_the_next_load_and_releases_nothing() {
             load(connection, &thread_id, &id);
         }
         insert_manual(connection, extra, "正文");
-        set_thread_cap(connection, &thread_id, Some(2));
+        set_thread_cap(connection, &thread_id, 2);
         manual_loads::loaded_ids(connection, &thread_id)
     })
     .await
@@ -615,7 +623,7 @@ async fn a_new_thread_starts_with_the_users_initial_manuals() {
     let thread = create_test_thread(&state, &user).await;
     assert_eq!(
         thread.initial_manual_ids,
-        Some(vec![first.to_owned(), second.to_owned()]),
+        vec![first.to_owned(), second.to_owned()],
         "the Thread records the list it was created with"
     );
     let thread_id = thread.id.clone();
@@ -681,7 +689,7 @@ async fn a_thread_named_list_wins_over_the_user_default() {
     )
     .await
     .unwrap();
-    assert_eq!(thread.initial_manual_ids, Some(vec![named.to_owned()]));
+    assert_eq!(thread.initial_manual_ids, vec![named.to_owned()]);
     let thread_id = thread.id.clone();
     let loaded = user_db(&state, &user, false, move |connection| {
         manual_loads::loaded_ids(connection, &thread_id)
@@ -697,24 +705,29 @@ async fn a_thread_named_list_wins_over_the_user_default() {
 async fn an_initial_list_longer_than_the_loaded_manual_cap_is_refused() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "initial-cap").unwrap();
-    let error = update_thread_defaults(
+    let error = update_thread_preset(
         State(state.clone()),
         identity(&user),
-        Json(ThreadDefaults {
-            search_model: None,
-            budget_usd_nanos: 0,
-            model: "gpt-6-astra".to_owned(),
-            reasoning_effort: "medium".to_owned(),
-            service_tier_fast: false,
-            context_budget_tokens: 200_000,
-            minimal_mode: false,
-            image_generation_model: String::new(),
-            max_loaded_manuals: 1,
-            initial_manual_ids: vec![
-                "30000000-0000-4000-8000-000000000001".to_owned(),
-                "30000000-0000-4000-8000-000000000002".to_owned(),
-            ],
-            audio_transcription_model: None,
+        AxumPath("default".to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: DEFAULT_PRESET_USE_WHEN.to_owned(),
+            settings: ThreadSettings {
+                search_model: DEFAULT_SEARCH_MODEL.to_owned(),
+                budget_usd_nanos: 0,
+                model: "gpt-6-astra".to_owned(),
+                reasoning_effort: "medium".to_owned(),
+                service_tier_fast: false,
+                context_budget_tokens: 200_000,
+                minimal_mode: false,
+                image_generation_model: String::new(),
+                max_loaded_manuals: 1,
+                initial_manual_ids: vec![
+                    "30000000-0000-4000-8000-000000000001".to_owned(),
+                    "30000000-0000-4000-8000-000000000002".to_owned(),
+                ],
+                audio_transcription_model: None,
+            },
         }),
     )
     .await
@@ -778,7 +791,7 @@ async fn editing_the_initial_list_binds_what_it_gained_and_releases_what_it_lost
             minimal_mode: None,
             image_generation_model: None,
             max_loaded_manuals: None,
-            initial_manual_ids: Some(Some(vec![kept.to_owned(), added.to_owned()])),
+            initial_manual_ids: Some(vec![kept.to_owned(), added.to_owned()]),
             audio_transcription_model: None,
             archived: None,
         }),
@@ -788,7 +801,7 @@ async fn editing_the_initial_list_binds_what_it_gained_and_releases_what_it_lost
     .0;
     assert_eq!(
         updated.initial_manual_ids,
-        Some(vec![kept.to_owned(), added.to_owned()])
+        vec![kept.to_owned(), added.to_owned()]
     );
     let loaded = user_db(&state, &user, false, move |connection| {
         manual_loads::loaded_ids(connection, &thread_id)
@@ -802,17 +815,14 @@ async fn editing_the_initial_list_binds_what_it_gained_and_releases_what_it_lost
     );
 }
 
-/// Clearing the override returns the Thread to the account default, and the
-/// bindings follow that list the same way an explicit one would.
+/// Clearing a Thread's initial list releases the Manuals it had bound.
 #[tokio::test]
-async fn clearing_the_override_binds_the_default_list_instead() {
+async fn clearing_the_initial_list_releases_bound_manuals() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "initial-cleared").unwrap();
     let named = "50000000-0000-4000-8000-000000000001";
-    let defaulted = "50000000-0000-4000-8000-000000000002";
     user_db(&state, &user, true, move |connection| {
         insert_manual(connection, named, "线程自己的");
-        insert_manual(connection, defaulted, "账号默认的");
         set_user_initial(connection, &[]);
         Ok(())
     })
@@ -843,12 +853,6 @@ async fn clearing_the_override_binds_the_default_list_instead() {
     .await
     .unwrap();
     let thread_id = thread.id.clone();
-    user_db(&state, &user, true, move |connection| {
-        set_user_initial(connection, &[defaulted]);
-        Ok(())
-    })
-    .await
-    .unwrap();
     let updated = update_thread(
         State(state.clone()),
         identity(&user),
@@ -864,7 +868,7 @@ async fn clearing_the_override_binds_the_default_list_instead() {
             minimal_mode: None,
             image_generation_model: None,
             max_loaded_manuals: None,
-            initial_manual_ids: Some(None),
+            initial_manual_ids: Some(Vec::new()),
             audio_transcription_model: None,
             archived: None,
         }),
@@ -872,13 +876,13 @@ async fn clearing_the_override_binds_the_default_list_instead() {
     .await
     .unwrap()
     .0;
-    assert_eq!(updated.initial_manual_ids, None);
+    assert!(updated.initial_manual_ids.is_empty());
     let loaded = user_db(&state, &user, false, move |connection| {
         manual_loads::loaded_ids(connection, &thread_id)
     })
     .await
     .unwrap();
-    assert_eq!(loaded, [defaulted]);
+    assert!(loaded.is_empty());
 }
 
 /// A Manual hidden by the trash cannot be bound, and one stale id must not stop
@@ -902,7 +906,7 @@ async fn a_trashed_manual_in_the_list_is_skipped_instead_of_failing_creation() {
     .await
     .unwrap();
     let thread = create_test_thread(&state, &user).await;
-    assert_eq!(thread.initial_manual_ids, Some(vec![trashed.to_owned()]));
+    assert_eq!(thread.initial_manual_ids, vec![trashed.to_owned()]);
     let thread_id = thread.id.clone();
     let loaded = user_db(&state, &user, false, move |connection| {
         manual_loads::loaded_ids(connection, &thread_id)

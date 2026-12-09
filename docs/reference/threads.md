@@ -19,8 +19,7 @@ image model (the hosted gateway routes it over the upstream's image catalog;
 `reference_images` the call selected — one-based positions of the pictures
 attached to the turn's input, at most 4, resolved to their data URLs — then
 appends the tool output and the generated image (as an object reference) to
-the Thread in one transaction, and the turn continues. The per-thread image generation model
-wins over the account default, and an empty choice at either level keeps the
+the Thread in one transaction, and the turn continues. Each Thread owns its own `image_generation_model` (copied from the chosen preset at creation), and an empty value keeps the
 tool out of the request. Failures answer the model instead of failing the
 turn, and a superseded request keeps the outcome as activity like a late
 Worker result. Users and API clients can append input to any thread they own.
@@ -84,10 +83,10 @@ The composer also offers **Stop**, **Continue**, and **Compact**:
   next continuation starts from that checkpoint. Compaction can also be stopped.
 
 Before each inference request, the thread also compacts automatically once its
-estimated replayed context exceeds the effective context budget (per-thread
-override, otherwise the user's `thread_defaults.context_budget_tokens`, built-in
-default 200,000 tokens; `0` disables proactive compaction). Both endpoints and
-the composer popover expose the override.
+estimated replayed context exceeds `threads.context_budget_tokens` (copied from the
+chosen preset at creation, built-in `default` preset value 200,000 tokens; `0`
+disables proactive compaction). Thread presets and the thread settings popover
+edit the same concrete field.
 
 Continue and Compact require saved protocol history and an idle or failed
 thread. Stop the running request first. New user input can still supersede a
@@ -113,13 +112,14 @@ into one image group shown with the tail item. The
 personal default is stored in the user's database and edited under
 Configuration → Personal settings; each thread can override it from the
 thread settings popover, and the thread value wins. The setting is display
-only: it is stored on the thread and defaults rows, and never part of model
+only: it is stored on the preset and thread rows, and never part of model
 input or context compilation.
 
-A Thread also records the Manuals it starts with. The account default is the
-`initial_manual_ids` list under Configuration → Personal settings; each Thread
-can override it from the thread settings popover, and creating a Thread binds
-the effective list into the loaded set before its first input, so a Thread
+A Thread also records the Manuals it starts with. The built-in `default` preset
+(under Thread presets) provides the starting `initial_manual_ids` list for
+Threads that name no preset; each Thread keeps its own concrete list in
+`threads.initial_manual_ids`, editable from the thread settings popover, and
+creating a Thread binds that list into the loaded set before its first input, so a Thread
 opens with those copies already in front of the model. The list must fit the
 loaded-Manual cap — every named Manual becomes a binding — and editing it on a
 live Thread loads what it gained and releases what it left, leaving a Manual
@@ -259,13 +259,14 @@ A preset is a **snapshot, not a reference**. Every setting it holds is pinned
 onto the Thread at creation, and the Thread records the name in
 `threads.preset_name` for counting and display. Nothing resolves through that
 name: editing or deleting a preset never changes a Thread that already exists,
-and a later change to the account default never reaches one either. There is no
-version history and no back-reference by design — the day a Thread has to show
-"this preset changed, sync it?" is the day it becomes a referenced entity, and
-that is a different, larger feature.
+and a later change to the built-in `default` preset never reaches one either.
+There is no version history and no back-reference by design — the day a Thread
+has to show "this preset changed, sync it?" is the day it becomes a referenced
+entity, and that is a different, larger feature.
 
-The account default stays a second, separate source: it is what a Thread follows
-when it names no preset, and editing it never touches a preset.
+There is only one preset concept: the built-in `default` preset lives in the
+same `thread_presets` table and uses the exact same `ThreadSettings` schema as
+every named preset. Creating a Thread with no `preset` simply snapshots `default`.
 
 ### What a preset says about itself
 

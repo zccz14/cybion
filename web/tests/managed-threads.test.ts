@@ -126,10 +126,8 @@ test("thread settings are one form control the three surfaces render", () => {
   // 三个界面都是同一个控件，而每个界面的数据流由包里的钩子拥有：宿主只把关卡
   // 的值递进去，不比较、不拼负载。
   assert.match(source, /<ThreadSettingsPopover value=\{value\} onChange=\{edit\}/)
-  // 账户默认那一面已经收进「线程预设」页（内置的 default），宿主这里只剩一个入口：
-  // 同一个 schema 不再有第二份表单。
-  assert.match(source, /navigate\("\/presets"\)/)
-  assert.match(source, /threadDefaultsOpenPresets/)
+  // 所有线程预设（含内置 default）全部在「线程预设」页编辑，个人配置页不再留过渡卡片。
+  assert.doesNotMatch(source, /ThreadDefaultsCard|threadDefaultsOpenPresets/)
   assert.match(source, /const settings = useNewThreadSettings\(/)
   // 宿主不再自己转值、比较或拼负载——这些算法签名也不在公开面上。
   assert.doesNotMatch(source, /threadSettings(FromThread|FromDefaults|ForNewThread|Defaults|Patch|Overrides)\(/)
@@ -146,7 +144,7 @@ test("thread settings are one form control the three surfaces render", () => {
   assert.match(fields, /ZapIcon/)
   assert.match(fields, /<Switch aria-label=\{copyFor\(language, "fastMode"\)\}/)
   // The popover is only the shell over that control.
-  assert.match(popover, /<ThreadSettingsFields mode="override" idPrefix="thread-settings" value=\{value\} onChange=\{onChange\}/)
+  assert.match(popover, /<ThreadSettingsFields idPrefix="thread-settings" value=\{value\} onChange=\{onChange\}/)
   assert.doesNotMatch(popover, /REASONING_EFFORTS\.map/)
   assert.doesNotMatch(source, /id="new-thread-web-search"/)
   assert.doesNotMatch(source, /id="default-thread-web-search"/)

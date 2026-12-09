@@ -199,12 +199,10 @@ fn read_spend(connection: &Connection, thread_id: &str) -> Result<Spend, ApiErro
             .map(|previous| (started_at - previous).max(0)),
         None => None,
     };
-    // The Thread's own budget, then the account default. A missing default row
-    // means the built-in budget, which the caller's defaults also assume.
+    // The Thread's own budget snapshot; NULL only exists on hand-seeded test
+    // rows and falls back to the built-in default budget.
     let budget: Option<i64> = connection.query_row(
-        "SELECT COALESCE(
-             (SELECT context_budget_tokens FROM threads WHERE id=?),
-             (SELECT context_budget_tokens FROM thread_defaults WHERE id=1))",
+        "SELECT context_budget_tokens FROM threads WHERE id=?",
         [thread_id],
         |row| row.get(0),
     )?;

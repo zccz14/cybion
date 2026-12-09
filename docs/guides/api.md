@@ -96,8 +96,8 @@ for durable records in index order.
 ### Initial Manuals and attachments
 
 - `initial_manual_ids` on `POST /api/threads` binds those Manuals before the
-  first input compiles. Omit it to use the account default from **Configuration
-  → Personal settings**. See [Initial Manuals](../reference/context.md#initial-manuals).
+  first input compiles. Omit it to snapshot the chosen preset (or the built-in
+  `default` preset from **Thread presets**). See [Initial Manuals](../reference/context.md#initial-manuals).
 - `POST /api/threads/{id}/inputs` accepts `images` (up to 4 png/jpeg/webp/gif
   base64 data URLs, each up to 4 MiB) and `audios` (audio data URLs when a
   speech-to-text model is configured). See [Attachments](../reference/attachments.md)

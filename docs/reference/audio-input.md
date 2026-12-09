@@ -68,15 +68,15 @@ re-derive with better hints.
 `audio_transcription_model` exists at both levels, mirroring
 `image_generation_model`:
 
-| Level | Column |
+| Level | Storage |
 | --- | --- |
-| Account default | `thread_defaults.audio_transcription_model` |
-| Thread override | `threads.audio_transcription_model` |
+| Preset (including built-in `default`) | `thread_presets.settings.audio_transcription_model` |
+| Thread | `threads.audio_transcription_model` |
 
-Both columns are nullable and **default to null**: audio input ships off,
+Both fields are nullable and **default to null**: audio input ships off,
 because an account is not guaranteed to have any speech-to-text model on
-Norm — the model has to exist first. The thread override wins; null there
-follows the account default; null at both levels keeps audio input disabled
+Norm — the model has to exist first. Creating a Thread copies the chosen
+preset's value onto the Thread row; `null` on a Thread keeps audio input disabled
 and the composer's record/upload controls disabled with a hint pointing at the
 picker. The options mirror the image picker: `GET {upstream}/models?kind=sst`
 lists the callable speech-to-text models, and an empty list means the account
@@ -124,8 +124,8 @@ must add `sst` rows to an upstream before voice input can be switched on.
   and points at re-extraction, so it cannot look like a clip that never arrived.
 - A `normai_audio_transcription` call renders as its own card (model, prompt,
   keywords and the reference it re-read; the payload disclosure keeps the rest).
-- The speech-to-text model is picked in the settings card (account default) and
-  in the Thread settings popover (override). With no model configured the audio
+- The speech-to-text model is picked in Thread presets (including `default`) and
+  in the Thread settings popover. With no model configured the audio
   input stays off and the first attachment is refused with a pointer to
   `models?kind=sst`.
 

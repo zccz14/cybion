@@ -54,15 +54,14 @@ pub(super) fn max_loaded_manuals(value: i64) -> Result<i64, ApiError> {
     Ok(value)
 }
 
-/// The cap in force for one Thread: its own override, then the User default,
-/// then `DEFAULT_MAX_LOADED_MANUALS`. Lowering a cap unloads nothing, so a
-/// Thread can end up holding more Manuals than its cap and has to release the
-/// bindings itself before it loads another.
+/// The cap in force for one Thread: the snapshot written on the Thread row,
+/// falling back to `DEFAULT_MAX_LOADED_MANUALS` only for hand-seeded test rows.
+/// Lowering a cap unloads nothing, so a Thread can end up holding more Manuals
+/// than its cap and has to release the bindings itself before it loads another.
 pub(super) fn loaded_manual_cap(connection: &Connection, thread_id: &str) -> Result<i64, ApiError> {
     Ok(connection
         .query_row(
-            "SELECT COALESCE(t.max_loaded_manuals, d.max_loaded_manuals, ?1)
-             FROM threads t LEFT JOIN thread_defaults d ON d.id=1 WHERE t.id=?2",
+            "SELECT COALESCE(max_loaded_manuals, ?1) FROM threads WHERE id=?2",
             params![DEFAULT_MAX_LOADED_MANUALS, thread_id],
             |row| row.get(0),
         )
@@ -135,24 +134,11 @@ pub(super) fn encode_initial_ids(ids: &[String]) -> String {
     serde_json::to_string(ids).expect("a list of manual ids is serializable")
 }
 
-/// The User default's initial list: the Manuals every new Thread starts with
-/// unless the Thread carries a list of its own.
-pub(super) fn default_initial_ids(connection: &Connection) -> Result<Vec<String>, ApiError> {
-    let raw: Option<String> = connection
-        .query_row(
-            "SELECT initial_manual_ids FROM thread_defaults WHERE id=1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(parse_initial_ids(raw.as_deref()))
-}
-
-/// The Thread's own initial list; `None` follows the User default.
-pub(super) fn stored_initial_ids(
+/// The Thread's own initial list snapshot.
+pub(super) fn effective_initial_ids(
     connection: &Connection,
     thread_id: &str,
-) -> Result<Option<Vec<String>>, ApiError> {
+) -> Result<Vec<String>, ApiError> {
     let raw: Option<String> = connection
         .query_row(
             "SELECT initial_manual_ids FROM threads WHERE id=?",
@@ -161,18 +147,7 @@ pub(super) fn stored_initial_ids(
         )
         .optional()?
         .ok_or_else(|| ApiError::not_found("thread not found"))?;
-    Ok(raw.as_deref().map(|raw| parse_initial_ids(Some(raw))))
-}
-
-/// The initial list in force for one Thread: its own, then the User default.
-pub(super) fn effective_initial_ids(
-    connection: &Connection,
-    thread_id: &str,
-) -> Result<Vec<String>, ApiError> {
-    match stored_initial_ids(connection, thread_id)? {
-        Some(ids) => Ok(ids),
-        None => default_initial_ids(connection),
-    }
+    Ok(parse_initial_ids(raw.as_deref()))
 }
 
 /// Brings the Thread's bindings in line with its initial list: every Manual the

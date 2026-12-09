@@ -35,14 +35,10 @@ export async function stubWorkspace(page: Page, options: {
   const profile = { user_id: "onboarding-user", username: "onboarding", intro: "", lang: language, theme, avatar_url: null }
   const release = JSON.parse(readFileSync(new URL("../../worker-release.json", import.meta.url), "utf8"))
   const upstream = { name: "Norm", base_url: "https://norm.ntnl.io/v1", api_key_configured: true }
-  // Every field `GET /api/thread-defaults` answers: the settings form reads the
-  // whole value, so a missing one would render as an empty default.
-  const defaults = { model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null as string | null, max_loaded_manuals: 12, initial_manual_ids: [] as string[], budget_usd_nanos: 0 }
-  // The presets page reads one list and the account default appears in it under
-  // the built-in name, so the fixture keeps them in the same shape the controller
-  // answers and lets a PUT to `default` move the same object `/api/thread-defaults` reads.
-  const presets: { name: string; use_when: string; settings: typeof defaults; thread_count: number }[] = [
-    { name: "default", use_when: "The account default: every Thread that names no preset starts here.", settings: { ...defaults }, thread_count: 0 },
+  // Concrete ThreadSettings shared by presets and Threads.
+  const defaults = { model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null as string | null, search_model: "deepseek-search", max_loaded_manuals: 12, initial_manual_ids: [] as string[], budget_usd_nanos: 0 }
+  const presets: { name: string; use_when: string; settings: typeof defaults; thread_count: number; builtin: boolean }[] = [
+    { name: "default", use_when: "The default preset: every Thread that names no preset copies this snapshot.", settings: { ...defaults }, thread_count: 0, builtin: true },
   ]
   const thread = { ...defaults, id: "created-thread", title: "Fixture conversation", status: "idle", display_status: "ready", usage: emptyThreadUsage, context_tokens: 0, archived_at: null, created_at: now, updated_at: now, created_by: "web", external_ref: null }
   const notifications = { enabled: true, configured: true, bot_id: "fixture-bot", recipient_username: "onboarding", last_attempt_at: null, last_success_at: null, last_error: null, conversation_id: null, message_id: null }
@@ -78,10 +74,8 @@ export async function stubWorkspace(page: Page, options: {
       requests.push(path + url.search)
       if (!["GET", "HEAD"].includes(request.method())) writes.push({ path, body: request.postDataJSON() ?? {} })
       if (path === "/api/me") return json({ user_id: profile.user_id, hosted: true, is_admin: options.admin ?? false })
-      if (path === "/api/thread-defaults") return json(defaults)
       if (path === "/api/thread-presets") return json(presets)
-      // Editing the built-in `default` is editing the account default itself: the
-      // controller writes one row, and both reads answer the same value.
+      if (path === "/api/thread-presets/default" && request.method() === "GET") return json(presets[0])
       if (path === "/api/thread-presets/default" && request.method() === "PUT") {
         Object.assign(defaults, (request.postDataJSON() as { settings: typeof defaults }).settings)
         presets[0].settings = { ...defaults }

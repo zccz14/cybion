@@ -18,7 +18,7 @@ import { PlusIcon, Trash2Icon } from "lucide-react"
 const copy = {
   en: {
     title: "Thread presets",
-    description: "A saved answer to how a Thread should be built: model, endpoint, reasoning effort, the Manuals it opens with, the caps it runs under. A Thread keeps a copy of what it was given, so editing or deleting a preset never reaches a Thread that already exists.",
+    description: "A saved snapshot of how a Thread should be built: model, reasoning effort, the Manuals it opens with, the caps it runs under. Creating a Thread copies the preset snapshot, so editing or deleting a preset never affects existing Threads.",
     newPreset: "New preset",
     editPreset: "Edit preset",
     save: "Save",
@@ -42,12 +42,12 @@ const copy = {
     loadFailed: "Could not load presets",
     writeFailed: "Could not save the preset",
     retry: "Retry",
-    defaultName: "Default (account)",
-    defaultEdit: "Edit the account default",
+    defaultName: "Default preset (default)",
+    defaultEdit: "Edit default preset",
   },
   zh: {
     title: "线程预设",
-    description: "把「这条线程该怎么配」预先存好：模型、端点、推理强度、开场要加载的手册、各项上限。线程创建时会留一份副本，所以改预设、删预设都不会影响已经存在的线程。",
+    description: "把「这条线程该怎么配」预先存好：模型、推理强度、开场要加载的手册、各项上限。线程创建时会拷贝一份快照，所以改预设、删预设都不会影响已经存在的线程。",
     newPreset: "新建预设",
     editPreset: "编辑预设",
     save: "保存",
@@ -71,8 +71,8 @@ const copy = {
     loadFailed: "预设列表读不到",
     writeFailed: "预设没有保存成功",
     retry: "重试",
-    defaultName: "默认配置（账户）",
-    defaultEdit: "编辑账户默认配置",
+    defaultName: "默认预设（default）",
+    defaultEdit: "编辑默认预设",
   },
 } as const
 
@@ -87,11 +87,8 @@ function summary(preset: ThreadPreset, manualsLabel: string, noManualsLabel: str
 }
 
 /**
- * 预设管理。默认值与预设分处两页、作用域也不同：默认值会穿透到没有指名预设的
- * 新线程，预设是快照。这条差别由文案承担，两处都在说同一句话。
- *
- * 读取、草稿、脏检查与 PUT/DELETE 负载都在包里的钩子里，这里只排版——和
- * `useThreadDefaultsForm` 同一个分工，因为两者编辑的是同一个 schema。
+ * 预设管理：内置的 `default` 预设与具名预设共用同一张表、同一套设置与同一份表单。
+ * 创建任何线程都会拷贝预设快照写入线程行，老线程完全独立。
  */
 export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; sessionId: string | null | undefined }) {
   const t = copy[language]
@@ -131,7 +128,7 @@ export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; 
         </div>}
         {list.presets.length > 0 && <ul className="divide-y rounded-md border">
           {list.presets.map((preset) => {
-            // `default` 就是账户默认本身：它能改，但没有「删掉」「以它起线程」这两件事。
+            // 内置 `default` 预设不能删除，新建线程默认就是从它起步。
             const builtin = preset.name === "default"
             return <li key={preset.name} className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center">
             <div className="min-w-0 flex-1">
@@ -197,7 +194,6 @@ export function ThreadPresets({ language, sessionId }: { language: "en" | "zh"; 
           </FieldGroup>}
           <FieldGroup>
             <ThreadSettingsFields
-              mode="defaults"
               idPrefix="thread-preset"
               value={editor.draft.value}
               onChange={editor.setValue}

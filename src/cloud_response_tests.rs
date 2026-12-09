@@ -68,23 +68,6 @@ async fn set_thread_image_generation_model(
     .unwrap();
 }
 
-/// Sets the account default image generation model that Threads without an
-/// override follow.
-async fn set_default_image_generation_model(state: &AppState, user: &User, model: &str) {
-    let model = model.to_owned();
-    user_db(state, user, false, move |connection| {
-        connection.execute(
-            "INSERT INTO thread_defaults(id,model,reasoning_effort,service_tier_fast,context_budget_tokens,minimal_mode,image_generation_model)
-             VALUES(1,'fixture-model','medium',0,200000,0,?)
-             ON CONFLICT(id) DO UPDATE SET image_generation_model=excluded.image_generation_model",
-            params![model],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-}
-
 fn completed(id: &str, end_turn: bool) -> ResponseEvent {
     ResponseEvent::Completed(
         serde_json::from_value::<ResponseCompleted>(json!({"id":id,"end_turn":end_turn})).unwrap(),
@@ -1902,8 +1885,11 @@ async fn inference_offers_the_image_tool_only_with_a_configured_image_model() {
     .await
     .unwrap()
     .unwrap();
-    // The account default turns it on for Threads without an override.
-    set_default_image_generation_model(&state, &user, "gpt-image-2").await;
+    // Configuring an image model on the Thread turns the tool on.
+    set_thread_image_generation_model(&state, &user, &thread.id, "gpt-image-2").await;
+    let thread = read_thread_for(&state, &user, thread.id.clone())
+        .await
+        .unwrap();
     let input = input_record(&state, &user, &thread).await;
     let (_tx, mut rx) = tokio::sync::watch::channel(false);
     tokio::time::timeout(
@@ -1913,8 +1899,11 @@ async fn inference_offers_the_image_tool_only_with_a_configured_image_model() {
     .await
     .unwrap()
     .unwrap();
-    // An explicit empty override disables it again even with the default set.
+    // Clearing the Thread image model turns it off again.
     set_thread_image_generation_model(&state, &user, &thread.id, "").await;
+    let thread = read_thread_for(&state, &user, thread.id.clone())
+        .await
+        .unwrap();
     let input = input_record(&state, &user, &thread).await;
     let (_tx, mut rx) = tokio::sync::watch::channel(false);
     tokio::time::timeout(
@@ -2605,7 +2594,7 @@ async fn image_generation_failures_are_answered_to_the_model() {
         requests
     });
     insert_upstream(&state, &user, "images", &format!("http://{address}")).await;
-    set_default_image_generation_model(&state, &user, "gpt-image-2").await;
+    set_thread_image_generation_model(&state, &user, &thread.id, "gpt-image-2").await;
     let thread = read_thread_for(&state, &user, thread.id).await.unwrap();
     for (call_id, expected) in [
         ("call-rejected", "image generation was rejected (HTTP 400)"),

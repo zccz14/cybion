@@ -40,7 +40,7 @@ fn a_child_is_stopped_by_the_slice_its_parent_granted() {
     thread(&connection, "root", None, Some(10_000_000_000));
     thread(&connection, "child", Some("root"), Some(2_000_000_000));
     spend(&connection, "child", 2_500_000_000);
-    let exceeded = subthreads::exhausted(&connection, "child", 0)
+    let exceeded = subthreads::exhausted(&connection, "child")
         .unwrap()
         .unwrap();
     assert!(exceeded.own);
@@ -55,7 +55,7 @@ fn a_child_that_outspent_the_root_with_its_siblings_is_stopped_by_the_root() {
     thread(&connection, "child", Some("root"), None);
     spend(&connection, "root", 1_000_000_000);
     spend(&connection, "child", 2_500_000_000);
-    let exceeded = subthreads::exhausted(&connection, "child", 0)
+    let exceeded = subthreads::exhausted(&connection, "child")
         .unwrap()
         .unwrap();
     assert!(
@@ -66,21 +66,19 @@ fn a_child_that_outspent_the_root_with_its_siblings_is_stopped_by_the_root() {
 }
 
 #[test]
-fn a_child_never_falls_back_to_the_account_budget() {
+fn a_child_with_zero_budget_is_bounded_only_by_its_root() {
     let connection = connection();
     thread(&connection, "root", None, Some(10_000_000_000));
-    thread(&connection, "child", Some("root"), None);
+    thread(&connection, "child", Some("root"), Some(0));
     spend(&connection, "child", 9_000_000_000);
-    // The account default would have stopped it; a child reads its own column
-    // only, and it has none.
     assert!(
-        subthreads::exhausted(&connection, "child", 1_000_000_000)
+        subthreads::exhausted(&connection, "child")
             .unwrap()
             .is_none()
     );
     // The root still bounds the branch, which is what the child's spend hits.
     spend(&connection, "child", 2_000_000_000);
-    let root_ceiling = subthreads::exhausted(&connection, "child", 0)
+    let root_ceiling = subthreads::exhausted(&connection, "child")
         .unwrap()
         .unwrap();
     assert_eq!(root_ceiling.budget_usd_nanos, 10_000_000_000);
@@ -90,15 +88,14 @@ fn a_child_never_falls_back_to_the_account_budget() {
 fn a_slice_must_fit_what_the_parent_has_left() {
     let connection = connection();
     thread(&connection, "root", None, Some(2_000_000_000));
-    let defaults = load_thread_defaults(&connection).unwrap();
     let root = view(&connection, "root");
     // Nothing spent or promised yet: the whole 2.00 is offerable.
-    subthreads::check_child(&connection, &root, Some(2_000_000_000), &defaults).unwrap();
-    assert!(subthreads::check_child(&connection, &root, Some(2_500_000_000), &defaults).is_err());
+    subthreads::check_child(&connection, &root, Some(2_000_000_000)).unwrap();
+    assert!(subthreads::check_child(&connection, &root, Some(2_500_000_000)).is_err());
 
     spend(&connection, "root", 500_000_000);
-    assert!(subthreads::check_child(&connection, &root, Some(1_600_000_000), &defaults).is_err());
-    subthreads::check_child(&connection, &root, Some(1_500_000_000), &defaults).unwrap();
+    assert!(subthreads::check_child(&connection, &root, Some(1_600_000_000)).is_err());
+    subthreads::check_child(&connection, &root, Some(1_500_000_000)).unwrap();
 }
 
 #[test]
@@ -106,28 +103,26 @@ fn two_children_cannot_be_promised_the_same_money() {
     let connection = connection();
     thread(&connection, "root", None, Some(2_000_000_000));
     thread(&connection, "first", Some("root"), Some(1_500_000_000));
-    let defaults = load_thread_defaults(&connection).unwrap();
     let root = view(&connection, "root");
     // 1.50 is already promised, so only 0.50 can be offered to a second child.
-    assert!(subthreads::check_child(&connection, &root, Some(1_000_000_000), &defaults).is_err());
-    subthreads::check_child(&connection, &root, Some(500_000_000), &defaults).unwrap();
+    assert!(subthreads::check_child(&connection, &root, Some(1_000_000_000)).is_err());
+    subthreads::check_child(&connection, &root, Some(500_000_000)).unwrap();
     // A child with no ceiling of its own promises nothing, so it always fits.
-    subthreads::check_child(&connection, &root, None, &defaults).unwrap();
+    subthreads::check_child(&connection, &root, None).unwrap();
 }
 
 #[test]
 fn a_branch_may_not_grow_past_three_levels() {
     let connection = connection();
-    let defaults = load_thread_defaults(&connection).unwrap();
     thread(&connection, "root", None, None);
     thread(&connection, "one", Some("root"), None);
     thread(&connection, "two", Some("one"), None);
     let deep = view(&connection, "two");
-    let error = subthreads::check_child(&connection, &deep, None, &defaults).unwrap_err();
+    let error = subthreads::check_child(&connection, &deep, None).unwrap_err();
     assert_eq!(error.status, StatusCode::CONFLICT);
     // The level above the deepest one still may.
     let middle = view(&connection, "one");
-    subthreads::check_child(&connection, &middle, None, &defaults).unwrap();
+    subthreads::check_child(&connection, &middle, None).unwrap();
 }
 
 #[test]
@@ -210,7 +205,7 @@ async fn a_subcontracted_thread_records_its_parent_and_the_slice_it_was_given() 
     .await
     .unwrap();
     assert_eq!(child.parent_thread_id.as_deref(), Some(parent.id.as_str()));
-    assert_eq!(child.budget_usd_nanos, Some(500_000_000));
+    assert_eq!(child.budget_usd_nanos, 500_000_000);
     // The child is a root's opposite: it carries a parent, and a person's own
     // Thread never does.
     assert_eq!(parent.parent_thread_id, None);

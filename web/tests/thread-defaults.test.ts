@@ -5,35 +5,10 @@ import test from "node:test"
 import { readPackageSource } from "./package-source.ts"
 
 const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8")
-
-// The fields come from the ThreadDefaults type itself, so a setting added later
-// joins every reader of the schema automatically instead of being silently
-// skipped — the handler that once compared fields by hand and left the
-// speech-to-text model out is gone, and one list now feeds them all.
-const typeBody = source.match(/type ThreadDefaults = \{([\s\S]*?)\n\}/)?.[1] ?? ""
-const fields = [...typeBody.matchAll(/^ {2}(\w+): (.+)$/gm)].map(([, name]) => name)
-
 const schema = readPackageSource("lib/thread-settings.ts")
-// Every field name the schema names, in order, defaults included.
 const schemaFields = [...schema.matchAll(/^ {2}(\w+): /gm)].map(([, name]) => name)
-const overridden = schema.match(/const OVERRIDDEN = \[([\s\S]*?)\] as const satisfies/)![1]
 
-test("the schema names every field the server returns", () => {
-  assert.ok(typeBody, "ThreadDefaults type must stay parseable")
-  assert.deepEqual(fields, [
-    "model",
-    "reasoning_effort",
-    "service_tier_fast",
-    "context_budget_tokens",
-    "minimal_mode",
-    "image_generation_model",
-    "audio_transcription_model",
-    "search_model",
-    "max_loaded_manuals",
-    "initial_manual_ids",
-    "budget_usd_nanos",
-  ])
-  // The package's ThreadSettings type lists exactly those names.
+test("the unified ThreadSettings schema names every concrete field once", () => {
   assert.deepEqual(schemaFields, [
     "model",
     "reasoning_effort",
@@ -47,40 +22,20 @@ test("the schema names every field the server returns", () => {
     "initial_manual_ids",
     "budget_usd_nanos",
   ])
+  assert.doesNotMatch(schema, /\bThreadDefaults\b/)
+  assert.doesNotMatch(schema, /threadSettingsFromDefaults|threadSettingsForNewThread|threadSettingsDefaults|threadSettingsOverrides/)
 })
 
-test("every setting a Thread may override is in the one list the writers walk", () => {
-  const nullable = ["context_budget_tokens", "minimal_mode", "image_generation_model", "audio_transcription_model", "search_model", "max_loaded_manuals", "initial_manual_ids", "budget_usd_nanos"]
-  for (const name of nullable) assert.ok(overridden.includes(`"${name}"`), `${name} must be an override`)
-  // The three settings a Thread always holds are not overrides: the model and
-  // the reasoning effort are written directly.
-  for (const name of ["model", "reasoning_effort", "service_tier_fast"]) assert.ok(!overridden.includes(`"${name}"`))
-})
-
-test("the schema carries one converter per source and one writer per target", () => {
-  // The three surfaces read the same schema: a Thread row, the account defaults,
-  // and a Thread that does not exist yet.
-  for (const name of ["threadSettingsFromThread", "threadSettingsFromDefaults", "threadSettingsForNewThread"]) assert.match(schema, new RegExp(`export function ${name}\\(`))
-  // And the two writers, one per endpoint shape.
+test("the schema carries one Thread converter and one PATCH writer", () => {
+  assert.match(schema, /export function threadSettingsFromThread\(thread: Thread\): ThreadSettings/)
   assert.match(schema, /export function threadSettingsPatch\(next: ThreadSettings, base: ThreadSettings\): ThreadPatch \| null/)
-  assert.match(schema, /export function threadSettingsDefaults\(next: ThreadSettings, saved: ThreadSettings\): ThreadDefaults/)
-  // A new Thread only names a model; it follows the account for the rest, which
-  // is why creation sends nulls until the composer pins something.
-  const newThread = schema.slice(schema.indexOf("export function threadSettingsForNewThread"), schema.indexOf("/** Whether two values hold the same settings"))
-  for (const name of ["context_budget_tokens", "minimal_mode", "image_generation_model", "audio_transcription_model", "search_model", "max_loaded_manuals", "initial_manual_ids", "budget_usd_nanos"]) {
-    assert.match(newThread, new RegExp(`${name}: null`), `${name} must start as "follow the default"`)
-  }
-  assert.match(newThread, /model: defaults\.model/)
 })
 
-test("the defaults card keeps no settings algorithm of its own", () => {
-  // 默认配置的表单已经搬到「线程预设」页的内置 default 上：宿主这张卡片只剩一个入口，
-  // 读取、草稿、脏检查、PUT 负载依旧全在包里的钩子里。
-  assert.match(source, /navigate\("\/presets"\)/)
-  assert.doesNotMatch(source, /const form = useThreadDefaultsForm\(/)
-  for (const algorithm of ["threadSettingsDefaults", "sameThreadSettings", "threadSettingsFromDefaults", "threadSettingsFromThread", "threadSettingsPatch", "budgetTooLarge", "defaultsChanged"]) {
+test("the host keeps no defaults card or settings algorithm of its own", () => {
+  assert.doesNotMatch(source, /\bThreadDefaultsCard\b/)
+  assert.doesNotMatch(source, /\bThreadDefaults\b/)
+  assert.doesNotMatch(source, /\/api\/thread-defaults/)
+  for (const algorithm of ["sameThreadSettings", "threadSettingsFromThread", "threadSettingsPatch", "budgetTooLarge", "defaultsChanged"]) {
     assert.doesNotMatch(source, new RegExp(`\\b${algorithm}\\b`), `${algorithm} belongs inside the package`)
   }
-  // 而包内确实有那份实现，且由一个钩子拥有。
-  assert.match(readPackageSource("hooks/use-thread-settings-form.ts"), /export function useThreadDefaultsForm\(/)
 })

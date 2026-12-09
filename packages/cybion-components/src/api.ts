@@ -2,6 +2,7 @@ import type { HistoryRecord, ThreadHistoryWindow } from "./lib/thread-history"
 import type { ThreadResponseView } from "./lib/thread-response"
 import type { ThreadUsage } from "./lib/thread-usage"
 import type { ThreadDisplayStatus } from "./lib/thread-status"
+import type { ThreadSettings } from "./lib/thread-settings"
 
 export type Language = "en" | "zh"
 
@@ -16,18 +17,19 @@ export type Thread = {
   model: string
   reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max"
   service_tier_fast: boolean
-  context_budget_tokens: number | null
-  minimal_mode: boolean | null
-  image_generation_model: string | null
-  /** `null` follows the account default; speech-to-text stays on either way. */
+  context_budget_tokens: number
+  minimal_mode: boolean
+  /** Empty string keeps image generation disabled. */
+  image_generation_model: string
+  /** `null` keeps speech-to-text audio input disabled. */
   audio_transcription_model: string | null
-  /** `null` follows the account default; the web-search source this Thread asks for. */
-  search_model: string | null
-  max_loaded_manuals: number | null
-  /** Settled USD the Thread may reach, in nanodollars; `null` follows the default and `0` means no limit. */
-  budget_usd_nanos: number | null
-  /** `null` follows the account default; the Manuals this Thread starts with. */
-  initial_manual_ids: string[] | null
+  /** Web-search model (`deepseek-search` / `openai-search`). */
+  search_model: string
+  max_loaded_manuals: number
+  /** Settled USD the Thread may reach, in nanodollars; `0` means no limit. */
+  budget_usd_nanos: number
+  /** The Manuals this Thread starts with. */
+  initial_manual_ids: string[]
   archived_at: number | null
   context_tokens: number | null
   usage: ThreadUsage
@@ -35,20 +37,15 @@ export type Thread = {
   updated_at: number
 }
 
-export type ThreadDefaults = {
-  model: string
-  reasoning_effort: Thread["reasoning_effort"]
-  service_tier_fast: boolean
-  context_budget_tokens: number
-  minimal_mode: boolean
-  image_generation_model: string
-  audio_transcription_model: string | null
-  search_model: string | null
-  max_loaded_manuals: number
-  budget_usd_nanos: number
-  /** The Manuals a new Thread is created with; every one of them is bound
-   * before its first input. */
-  initial_manual_ids: string[]
+export type ThreadPreset = {
+  name: string
+  /** When to reach for this preset: a condition, not a bio. */
+  use_when: string
+  settings: ThreadSettings
+  /** How many Threads were created from this preset. */
+  thread_count: number
+  /** True only for the built-in `default` preset. */
+  builtin: boolean
 }
 
 export type UpstreamCatalog = { name: string; models: string[]; error: string | null }
@@ -189,8 +186,12 @@ export class CybionThreadClient {
     return this.request<UpstreamModels>(`/api/integrations/upstreams/models${query}`)
   }
 
-  defaults() {
-    return this.request<ThreadDefaults>("/api/thread-defaults")
+  presets() {
+    return this.request<ThreadPreset[]>("/api/thread-presets")
+  }
+
+  preset(name: string) {
+    return this.request<ThreadPreset>(`/api/thread-presets/${encodeURIComponent(name)}`)
   }
 
   /** Audio and images the thread produced are served from the object store behind the same bearer token. */
