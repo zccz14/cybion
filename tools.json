@@ -13,7 +13,7 @@
     {
       "type": "function",
       "name": "cybion_list_workers",
-      "description": "List owned and shared devices (worker_id, label, owner_user_id, access, kind, status) from the controller: paired Cybion Workers (kind \"worker\") and eXe devices (kind \"exe\", carrying the address that device trusts). Every device tool call must include an exact worker_id from this list; never choose a device implicitly. Online status is what the last check saw, and availability is checked again when a device tool is called. Both paired Workers and eXe devices support bash, browser_control, computer_use and view_image.",
+      "description": "List owned and shared devices (worker_id, label, owner_user_id, access, kind, status) from the controller: paired Cybion Workers (kind \"worker\") and eXe devices (kind \"exe\", carrying the address that device trusts). Every device tool call must include an exact worker_id from this list; never choose a device implicitly. Online status is what the last check saw, and availability is checked again when a device tool is called. Both paired Workers and eXe devices support bash and view_image (for browser or desktop automation, invoke `agent-browser` or `agent-desktop` via bash and inspect screenshots with view_image).",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -266,90 +266,6 @@
           "worker_id",
           "summary",
           "command"
-        ],
-        "additionalProperties": false
-      }
-    },
-    {
-      "type": "function",
-      "name": "browser_control",
-      "description": "Control an isolated browser on the user's selected device: a Cybion Worker or an eXe device. delay_seconds waits in the controller before the action starts.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "worker_id": {
-            "type": "string",
-            "description": "Exact worker_id from cybion_list_workers."
-          },
-          "summary": {
-            "type": "string",
-            "minLength": 1,
-            "description": "One short sentence, in the user's language, saying why you are making this call. It is shown on the call card as the intent summary, so state the goal, not the command."
-          },
-          "action": {
-            "type": "string"
-          },
-          "url": {
-            "type": "string"
-          },
-          "selector": {
-            "type": "string"
-          },
-          "text": {
-            "type": "string"
-          },
-          "delay_seconds": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "Seconds to wait in the controller before this call starts."
-          }
-        },
-        "required": [
-          "worker_id",
-          "summary",
-          "action"
-        ],
-        "additionalProperties": false
-      }
-    },
-    {
-      "type": "function",
-      "name": "computer_use",
-      "description": "Perform a user-device computer action through the selected device: a Cybion Worker or an eXe device. delay_seconds waits in the controller before the action starts.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "worker_id": {
-            "type": "string",
-            "description": "Exact worker_id from cybion_list_workers."
-          },
-          "summary": {
-            "type": "string",
-            "minLength": 1,
-            "description": "One short sentence, in the user's language, saying why you are making this call. It is shown on the call card as the intent summary, so state the goal, not the command."
-          },
-          "action": {
-            "type": "string"
-          },
-          "x": {
-            "type": "number"
-          },
-          "y": {
-            "type": "number"
-          },
-          "text": {
-            "type": "string"
-          },
-          "delay_seconds": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "Seconds to wait in the controller before this call starts."
-          }
-        },
-        "required": [
-          "worker_id",
-          "summary",
-          "action"
         ],
         "additionalProperties": false
       }

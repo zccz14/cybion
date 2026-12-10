@@ -24,7 +24,7 @@ Cybion 将**思考**（云端推理）、**执行**（你的设备）与**工作
 | 概念 | 定义 |
 | --- | --- |
 | **线程（Thread）** | 独立、持久的任务会话，拥有自己的模型设置、只追加历史、执行状态以及可选的子线程分支；控制器重启后自动恢复。 |
-| **设备（Worker / eXe）** | 由你显式接入的执行机器。支持 **Cybion Worker**（2–3 MB 单文件二进制，仅建立单条出站连接）和 **[eXe](https://exe.ntnl.io)** 客户端（通过 `exe trust` 建立端到端加密信任）。两者均原生支持 `bash`、`browser_control`、`computer_use` 与 `view_image`。 |
+| **设备（Worker / eXe）** | 由你显式接入的执行机器。支持 **Cybion Worker**（2–3 MB 单文件二进制，仅建立单条出站连接）和 **[eXe](https://exe.ntnl.io)** 客户端（通过 `exe trust` 建立端到端加密信任）。两者均原生支持 `bash` 与 `view_image`（浏览器与桌面自动化通过 `bash` 调用设备侧的 `agent-browser` / `agent-desktop`）。 |
 | **Norm** | 每个账号唯一的模型网关（`norm.ntnl.io/v1`）。在**个人配置**中填入一枚 Norm 下游消费者密钥，所有线程即可运行；模型密钥不会下发到任何设备。 |
 | **终极机器（Ultimate Machine）** | 运行在自有设备上的定时检查命令。命令退出码为 `0` 时完全静默且不消耗 Token；一旦失败，自动向其专属修复线程发送排障请求，直到重新返回 `0`。 |
 

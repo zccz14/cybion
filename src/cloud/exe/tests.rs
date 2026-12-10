@@ -208,33 +208,6 @@ fn every_worker_tool_maps_onto_its_exe_verb_without_controller_fields() {
     assert!(args.get("worker_id").is_none());
     assert!(args.get("summary").is_none());
 
-    let browser: Value = serde_json::from_str(
-        &encode_call(&pending(
-            "browser_control",
-            json!({"worker_id":"w","summary":"open","action":"navigate","url":"https://example.com"}),
-        ))
-        .expect("browser_control encodes"),
-    )
-    .unwrap();
-    assert_eq!(browser["name"], "browser_control");
-    let bargs: Value = serde_json::from_str(browser["args"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        bargs,
-        json!({"action":"navigate","url":"https://example.com"})
-    );
-
-    let computer: Value = serde_json::from_str(
-        &encode_call(&pending(
-            "computer_use",
-            json!({"worker_id":"w","summary":"click","action":"click","x":12,"y":34}),
-        ))
-        .expect("computer_use encodes"),
-    )
-    .unwrap();
-    assert_eq!(computer["name"], "computer_use");
-    let cargs: Value = serde_json::from_str(computer["args"].as_str().unwrap()).unwrap();
-    assert_eq!(cargs, json!({"action":"click","x":12.0,"y":34.0}));
-
     let image: Value = serde_json::from_str(
         &encode_call(&pending(
             "view_image",
@@ -284,24 +257,6 @@ fn an_exe_answer_becomes_the_shape_a_worker_returns() {
         result,
         json!({"data":"iVBORw0KGgo=","media_type":"image/png"})
     );
-
-    let (result, status, error) = tool_result(
-        "browser_control",
-        true,
-        json!({"ok":true,"output":{"tool":"browser_control","data":"iVBORw0KGgo="}}),
-    );
-    assert_eq!(status, "completed");
-    assert!(error.is_none());
-    assert_eq!(result, json!({"data":"iVBORw0KGgo="}));
-
-    let (result, status, error) = tool_result(
-        "computer_use",
-        true,
-        json!({"ok":true,"output":{"tool":"computer_use","action":"screenshot","data":"iVBORw0KGgo="}}),
-    );
-    assert_eq!(status, "completed");
-    assert!(error.is_none());
-    assert_eq!(result, json!({"data":"iVBORw0KGgo="}));
 }
 
 /// A stand-in for the relay plus a device that answers: it verifies the caller's
@@ -418,20 +373,6 @@ async fn mock_relay(
                         "media_type": "image/png",
                         "bytes": 68,
                     }
-                }),
-            ),
-            "browser_control" => (
-                true,
-                json!({
-                    "ok": true,
-                    "output": {"tool": "browser_control", "frameId": "f1"}
-                }),
-            ),
-            "computer_use" => (
-                true,
-                json!({
-                    "ok": true,
-                    "output": {"tool": "computer_use", "action": "screenshot", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
                 }),
             ),
             "diagnostics" => (
@@ -742,7 +683,7 @@ async fn an_offline_exe_device_and_a_missing_verb_are_refused_before_queueing() 
     .await
     .unwrap();
     // Supported desktop tools enqueue on an online eXe device.
-    let browser_id = user_db(&state, &user, false, {
+    let image_id = user_db(&state, &user, false, {
         let worker = worker_id.clone();
         let thread_id = thread.id.clone();
         move |c| {
@@ -753,14 +694,14 @@ async fn an_offline_exe_device_and_a_missing_verb_are_refused_before_queueing() 
                 input,
                 "call-2",
                 "function_call_output",
-                "browser_control",
-                &json!({"action": "screenshot"}),
+                "view_image",
+                &json!({"path": "/tmp/shot.png"}),
             )
         }
     })
     .await
-    .expect("browser_control is supported on eXe devices");
-    assert!(!browser_id.is_empty());
+    .expect("view_image is supported on eXe devices");
+    assert!(!image_id.is_empty());
 
     let error = user_db(&state, &user, false, {
         let worker = worker_id.clone();

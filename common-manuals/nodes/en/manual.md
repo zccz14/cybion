@@ -12,7 +12,7 @@ Basic terms:
 
 **Note**: a Thread-level text prompt that records goals and to-dos. Close concepts: TODO, to-do list, goal mode. Notes survive turns and compaction, and a note should be crossed out as soon as its work has been verified. While notes stay open Cybion keeps handing the Thread back instead of ending it, until every note is crossed out or the Thread calls `block_thread` to ask the user to step in. Tools: `add_notes` / `cross_out_notes` / `block_thread`.
 
-**Device (Worker / eXe)**: a machine explicitly enrolled by the user — either a paired Cybion Worker (`kind: "worker"`) or an end-to-end encrypted eXe device (`kind: "exe"`). Both support `bash`, `browser_control`, `computer_use`, and `view_image`. Always call `cybion_list_workers` first to pick an exact `worker_id`; never guess a device implicitly.
+**Device (Worker / eXe)**: a machine explicitly enrolled by the user — either a paired Cybion Worker (`kind: "worker"`) or an end-to-end encrypted eXe device (`kind: "exe"`). Both support `bash` and `view_image` (for browser or desktop automation, run `agent-browser` or `agent-desktop` via `bash` and read screenshots with `view_image`). Always call `cybion_list_workers` first to pick an exact `worker_id`; never guess a device implicitly.
 
 ## User-level manuals you should maintain
 

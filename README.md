@@ -24,7 +24,7 @@ Cybion separates **thinking** (in the cloud), **acting** (on your machines), and
 | Concept | What it is |
 | --- | --- |
 | **Thread** | An independent, durable task session with its own model settings, append-only history, execution state, and optional child branches. Survives controller restarts. |
-| **Device (`Worker` / `eXe`)** | A machine you explicitly enroll. Runs **Cybion Worker** (a 2–3 MB single binary over one outbound connection) or an **[eXe](https://exe.ntnl.io)** client (end-to-end encrypted via `exe trust`). Both execute `bash`, `browser_control`, `computer_use`, and `view_image`. |
+| **Device (`Worker` / `eXe`)** | A machine you explicitly enroll. Runs **Cybion Worker** (a 2–3 MB single binary over one outbound connection) or an **[eXe](https://exe.ntnl.io)** client (end-to-end encrypted via `exe trust`). Both execute `bash` and `view_image` (invoke `agent-browser` / `agent-desktop` via `bash` for browser and desktop automation). |
 | **Norm** | The single model gateway per account (`norm.ntnl.io/v1`). Paste one Norm consumer key in **Personal settings** and every Thread runs through it — no model keys ever touch your devices. |
 | **Ultimate Machine** | A scheduled check command on an owned device. Stays silent while the command exits `0`; when it fails, its dedicated repair Thread is triggered to make it exit `0` again. |
 
