@@ -11595,7 +11595,9 @@ async fn controller_tool_output(
         "add_notes" => notes::add_tool_output(state, user, thread_id, input).await,
         "cross_out_notes" => notes::cross_out_tool_output(state, user, thread_id, input).await,
         "block_thread" => blocked::tool_output(state, user, thread_id, input).await,
-        "create_thread_token" => thread_tokens::tool_output(state, thread_id, input).await,
+        "create_thread_token" => {
+            thread_tokens::tool_output(state, &user.id, thread_id, input).await
+        }
         "create_thread" => subthreads::create_tool_output(state, user, thread_id, input).await,
         "cybion_list_thread_presets" => list_thread_presets_output(state, user).await,
         "list_thread_tree" => subthreads::list_tool_output(state, user, thread_id, input).await,

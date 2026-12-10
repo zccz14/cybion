@@ -1,16 +1,16 @@
 //! Thread identity tokens.
 //!
-//! A Thread can prove which Thread it is. `create_thread_token` signs a
-//! short-lived EdDSA JWT whose subject is the calling Thread, and the public
-//! half is published at `/.well-known/jwks.json`. An integrating service then
-//! verifies the token itself and never holds a Cybion secret: it recorded the
-//! Thread id when it asked Cybion to create that Thread, so `sub` is the whole
-//! of the answer it needs.
+//! A Thread can prove which Thread it is and which user owns it.
+//! `create_thread_token` signs a short-lived EdDSA JWT whose `sub` is the
+//! calling Thread and whose `user_id` is that Thread's owning user id, and the
+//! public half is published at `/.well-known/jwks.json`. An integrating service
+//! then verifies the token itself and never holds a Cybion secret.
 //!
-//! Two rules keep the token narrow. `sub` is *always* the Thread that called the
-//! tool — there is no argument for it — and it expires in a minute. The token
-//! grants nothing by itself: permission stays with the verifier, which decides
-//! what its own record of that Thread id may do.
+//! Two rules keep the token narrow. `sub` and `user_id` are *always* derived
+//! from the running Thread's execution context — there are no arguments to
+//! override them — and the token expires in a minute. The token grants nothing
+//! by itself: permission stays with the verifier, which decides what its own
+//! record of that Thread id and user id may do.
 //!
 //! The scheme is Auth Mini's, one layer down: two Ed25519 keys in a `current`
 //! and a `standby` slot inside the operator database, an `EdDSA` JWT carrying a
@@ -127,14 +127,15 @@ impl Issuer {
         })
     }
 
-    /// Signs one token for one Thread with the current key.
-    pub(super) fn issue(&self, thread_id: &str) -> (String, i64) {
+    /// Signs one token for one Thread and its owning user with the current key.
+    pub(super) fn issue(&self, thread_id: &str, user_id: &str) -> (String, i64) {
         let issued_at = now();
         let expires_at = issued_at + TTL_SECONDS;
         let header = json!({"alg":"EdDSA","kid":self.current.kid,"typ":"JWT"}).to_string();
         let claims = json!({
             "iss": ISSUER,
             "sub": thread_id,
+            "user_id": user_id,
             "iat": issued_at,
             "exp": expires_at,
         })
@@ -208,10 +209,12 @@ fn stored_key(connection: &Connection, slot: &str) -> Result<Key> {
 #[serde(deny_unknown_fields)]
 struct TokenArguments {}
 
-/// The model-facing tool. It takes no arguments: the subject is the Thread that
-/// is running, never something the model can name.
+/// The model-facing tool. It takes no arguments: `sub` is the Thread that is
+/// running and `user_id` is that Thread's owner, never something the model can
+/// name.
 pub(super) async fn tool_output(
     state: &AppState,
+    user_id: &str,
     thread_id: &str,
     input: &str,
 ) -> Result<Value, ApiError> {
@@ -221,7 +224,7 @@ pub(super) async fn tool_output(
             ApiError::bad_request(format!("create_thread_token takes no arguments: {error}"))
         })?;
     }
-    let (token, expires_at) = state.thread_tokens.lock().await.issue(thread_id);
+    let (token, expires_at) = state.thread_tokens.lock().await.issue(thread_id, user_id);
     Ok(json!({
         "token": token,
         "expires_at": expires_at,

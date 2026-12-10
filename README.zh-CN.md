@@ -63,7 +63,7 @@ Cybion 不使用不可见的“AI 黑盒记忆”。线程工作所依赖的全�
 
 **3. 外部系统通过 API 驱动线程并安全回调鉴权**
 - **配置**：工单或 CI 系统调用 `POST /api/threads` 建线程，通过 `POST /api/threads/{id}/context` 注入折叠背景信息（不触发推理），再调用 `POST /api/threads/{id}/inputs` 启动执行。
-- **执行**：线程需要回调你的业务接口时，调用 `create_thread_token` 签发有效期 60 秒的 EdDSA JWT（`sub` 为当前线程 ID），由你的服务通过 `/.well-known/jwks.json` 验签。
+- **执行**：线程需要回调你的业务接口时，调用 `create_thread_token` 签发有效期 60 秒的 EdDSA JWT（`sub` 为当前线程 ID，`user_id` 为所属用户 ID），由你的服务通过 `/.well-known/jwks.json` 验签。
 - **结果**：无需把长期 API 密钥写进提示词或对话历史。详见 [集成 API 指南](docs/guides/api.md)。
 
 ## 信任、边界与实测占用
@@ -145,7 +145,7 @@ curl -sS -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/context"   -H "A
 curl -sS -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/inputs"   -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json'   -d '{"input":"排查点击支付后页面卡死的原因。"}'
 ```
 
-线程需要向调用方服务自证身份时，可通过 `create_thread_token` 签发 60 秒有效期的 EdDSA JWT（`sub` 即线程 ID），由业务方通过 `https://cybion.ntnl.io/.well-known/jwks.json` 验签。
+线程需要向调用方服务自证身份时，可通过 `create_thread_token` 签发 60 秒有效期的 EdDSA JWT（`sub` 即线程 ID，`user_id` 即所属用户 ID），由业务方通过 `https://cybion.ntnl.io/.well-known/jwks.json` 验签。
 
 完整端点表、预设、附件与 JWKS 验签示例见 [集成 API 指南](docs/guides/api.md) 与 [线程身份规范](docs/reference/thread-identity.md)。
 

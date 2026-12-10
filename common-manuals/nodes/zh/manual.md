@@ -56,4 +56,4 @@ Cybion 是 Agent Harness 平台产品，底层由 **Norm**（`norm.ntnl.io`）�
 
 ## Cybion Thread Token
 
-Cybion 作为 Agent Harness 基础设施，提供了统一的 API 接口，方便 Agent 开发者调用和集成。反过来说，当前线程有可能是通过 API 创建和管理的。当本线程需要调用外部服务时，需要鉴权。出于安全原因，Cybion 提供了 `create_thread_token` 工具来签发一次性的短时线程令牌（`sub` 为本线程 ID），线程可以使用该令牌向支持验证 Cybion Thread Token 的目标服务发送请求。注意，令牌会在极短时间内过期，每次请求都应重新签发并立即发送至目标服务。
+Cybion 作为 Agent Harness 基础设施，提供了统一的 API 接口，方便 Agent 开发者调用和集成。反过来说，当前线程有可能是通过 API 创建和管理的。当本线程需要调用外部服务时，需要鉴权。出于安全原因，Cybion 提供了 `create_thread_token` 工具来签发一次性的短时线程令牌（`sub` 为本线程 ID，`user_id` 为所属用户 ID），线程可以使用该令牌向支持验证 Cybion Thread Token 的目标服务发送请求。注意，令牌会在极短时间内过期，每次请求都应重新签发并立即发送至目标服务。

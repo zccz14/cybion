@@ -63,7 +63,7 @@ Full naming and classification rules live in the [Glossary](docs/concepts/glossa
 
 **3. Drive Cybion from an external service (API + Thread identity)**
 - **Setup:** Your ticket or CI system calls `POST /api/threads`, attaches structured background via `POST /api/threads/{id}/context`, and starts work via `POST /api/threads/{id}/inputs`.
-- **Execution:** When the Thread needs to call back into your service, it calls `create_thread_token` to mint a 60-second EdDSA JWT proving its own Thread ID (`sub`), verified against `/.well-known/jwks.json`.
+- **Execution:** When the Thread needs to call back into your service, it calls `create_thread_token` to mint a 60-second EdDSA JWT proving its own Thread ID (`sub`) and owning user ID (`user_id`), verified against `/.well-known/jwks.json`.
 - **Result:** Your service never embeds a long-lived API secret into prompts or chat history. See [Integration API](docs/guides/api.md).
 
 ## Trust, boundaries, and footprint
@@ -145,7 +145,7 @@ curl -sS -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/context"   -H "A
 curl -sS -X POST "https://cybion.ntnl.io/api/threads/$THREAD_ID/inputs"   -H "Authorization: Bearer $CYBION_API_KEY" -H 'Content-Type: application/json'   -d '{"input":"Check why checkout hangs after pressing pay."}'
 ```
 
-When a Thread calls back into your service, it mints a 60-second EdDSA JWT via `create_thread_token` (`sub` = Thread ID), verifiable against `https://cybion.ntnl.io/.well-known/jwks.json`.
+When a Thread calls back into your service, it mints a 60-second EdDSA JWT via `create_thread_token` (`sub` = Thread ID, `user_id` = owning user ID), verifiable against `https://cybion.ntnl.io/.well-known/jwks.json`.
 
 See the full endpoint table, presets, attachments, and JWKS verification example in [Integration API](docs/guides/api.md) and [Thread identity](docs/reference/thread-identity.md).
 

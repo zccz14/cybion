@@ -9,10 +9,11 @@ credential in a transcript that is archived, shared, exported, and replayed into
 every later request.
 
 `create_thread_token` replaces the secret with an assertion. The Thread asks
-Cybion to sign a short-lived JWT whose subject is the Thread itself, and the
-service verifies the signature against a public key. Nothing secret is stored
-anywhere: the service already recorded the Thread id, and `sub` is the whole of
-the answer it needs.
+Cybion to sign a short-lived JWT whose `sub` is the Thread itself and whose
+`user_id` is the user account that owns the Thread, and the service verifies the
+signature against a public key. Nothing secret is stored anywhere: the service
+already knows the Thread id (or owning user id), and verifies the signed claims
+directly.
 
 ## The token
 
@@ -20,16 +21,18 @@ the answer it needs.
 {
   "iss": "https://cybion.ntnl.io",
   "sub": "5b2e4f9a-6c3d-4a1e-9f00-1d2c3b4a5e6f",
+  "user_id": "9a7c2e14-3b8f-4d62-a105-7e8c9d0b1a23",
   "iat": 1780000000,
   "exp": 1780000060
 }
 ```
 
-`sub` is always the Thread that called the tool — it is not an argument, so a
-model cannot name another Thread. `exp` is sixty seconds after `iat`, and that
-one minute is the whole reason the token is safe to show: a copy quoted in the
-conversation, in a shared Thread, or in a log is worthless before anyone can use
-it. A caller that needs a second call mints a second token.
+`sub` is always the Thread that called the tool and `user_id` is always the
+owning user's id — neither is an argument, so a model cannot name another Thread
+or user. `exp` is sixty seconds after `iat`, and that one minute is the whole
+reason the token is safe to show: a copy quoted in the conversation, in a shared
+Thread, or in a log is worthless before anyone can use it. A caller that needs a
+second call mints a second token.
 
 The header names the signing key:
 
@@ -39,8 +42,8 @@ The header names the signing key:
 
 ## What it proves, and what it does not
 
-It proves **which Thread is calling**. It does not say what that Thread may do,
-and it says nothing about the human whose account owns the Thread.
+It proves **which Thread is calling and which user owns it**. It does not say
+what that Thread may do, and it is not a browser session token.
 
 Two rules follow, and both are the verifier's:
 
@@ -88,7 +91,8 @@ Four steps, in this order:
    `alg` other than `EdDSA` (no `none`, no algorithm chosen by the caller).
 3. Check `iss` equals `https://cybion.ntnl.io` exactly, and `exp` is in the
    future.
-4. Take `sub` as the Thread id and look it up in your own tables.
+4. Take `sub` as the Thread id and `user_id` as the owning user id, and check
+   them against your own records.
 
 With `jose` (TypeScript, including Cloudflare Workers):
 
@@ -104,6 +108,7 @@ const { payload } = await jwtVerify(token, jwks, {
   algorithms: ['EdDSA'],
 });
 const threadId = payload.sub; // then: is this a Thread I created?
+const userId = payload.user_id; // the Cybion / Auth Mini user id owning the Thread
 ```
 
 In Rust, the shape is the same one `auth-mini-axum` uses for Auth Mini, but that
