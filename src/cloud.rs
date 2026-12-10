@@ -11050,7 +11050,7 @@ async fn list_workers_tool_output(state: &AppState, user: &User) -> Result<Value
             });
             if let Some(address) = &worker.address {
                 view["address"] = json!(address);
-                view["executes"] = json!(["bash", "browser_control", "computer_use", "view_image"]);
+                view["executes"] = json!(["bash", "view_image"]);
             }
             view
         })
@@ -14704,7 +14704,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(before["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(before["tools"].as_array().unwrap().len(), 23);
         connection.execute(
             "UPDATE workers SET status='offline',last_seen_at=NULL,resource_json='changed runtime data'", [],
         ).unwrap();
@@ -15230,7 +15230,7 @@ mod tests {
 
     #[test]
     fn worker_tool_names_match_the_declared_tools() {
-        for name in ["bash", "browser_control", "computer_use", "view_image"] {
+        for name in ["bash", "view_image"] {
             let input = json!({"worker_id": "worker", "summary": "inspect the Worker", "action": "inspect"})
                 .to_string();
             assert!(
@@ -15320,11 +15320,11 @@ mod tests {
         assert_eq!(tools[19], TOOL_CATALOG["native"]["normai_web_search"]);
         assert_eq!(tools[20], TOOL_CATALOG["native"]["normai_image_generation"]);
         let worker_and_native = responses_tools(true, true, true, true, false);
-        assert_eq!(worker_and_native.as_array().unwrap().len(), 25);
+        assert_eq!(worker_and_native.as_array().unwrap().len(), 23);
         assert_eq!(worker_and_native[19]["name"], "bash");
-        assert_eq!(worker_and_native[22]["name"], "view_image");
-        assert_eq!(worker_and_native[23]["name"], "normai_web_search");
-        assert_eq!(worker_and_native[24]["name"], "normai_image_generation");
+        assert_eq!(worker_and_native[20]["name"], "view_image");
+        assert_eq!(worker_and_native[21]["name"], "normai_web_search");
+        assert_eq!(worker_and_native[22]["name"], "normai_image_generation");
         let web_search_only = responses_tools(false, true, true, false, false);
         assert_eq!(web_search_only.as_array().unwrap().len(), 20);
         assert_eq!(
@@ -15405,10 +15405,7 @@ mod tests {
                 "control_thread"
             ]
         );
-        assert_eq!(
-            names(worker_tools()),
-            ["bash", "browser_control", "computer_use", "view_image"]
-        );
+        assert_eq!(names(worker_tools()), ["bash", "view_image"]);
         let catalog = context_tools();
         let load_manual = catalog
             .as_array()

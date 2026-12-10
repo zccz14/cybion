@@ -8,8 +8,6 @@ const families = [bashFunctionCall, browserControlFunctionCall, computerUseFunct
 
 const samples: Record<string, unknown> = {
   bash: { type: "function_call", name: "bash", arguments: '{"worker_id":"worker-1","command":"pwd"}' },
-  browser_control: { type: "function_call", name: "browser_control", arguments: '{"action":"screenshot"}' },
-  computer_use: { type: "function_call", name: "computer_use", arguments: '{"action":"screenshot"}' },
   view_image: { type: "function_call", name: "view_image", arguments: '{"worker_id":"worker-1","path":"/tmp/photo.png"}' },
   load_manual: { type: "function_call", name: "load_manual", arguments: '{"manual_id":"ctx-1"}' },
   unload_manual: { type: "function_call", name: "unload_manual", arguments: '{"manual_id":"ctx-1"}' },
@@ -69,5 +67,19 @@ test("thread view dispatches every tool renderer before the generic protocol fal
     const at = source.indexOf(component)
     assert.ok(at !== -1, `missing component dispatch for ${component}`)
     assert.ok(at < generic, `${component} must render before the generic fallback`)
+  }
+})
+
+// COMPATIBILITY: browser_control and computer_use were retired from tools.json
+// in favor of agent-browser / agent-desktop over bash, but archived Threads
+// still contain historical calls that must keep rendering through their cards.
+test("retired browser_control and computer_use calls keep their historical renderer matchers", () => {
+  const legacySamples = {
+    browser_control: { type: "function_call", name: "browser_control", arguments: '{"action":"screenshot"}' },
+    computer_use: { type: "function_call", name: "computer_use", arguments: '{"action":"screenshot"}' },
+  }
+  for (const [name, sample] of Object.entries(legacySamples)) {
+    const accepting = families.filter((matcher) => matcher(sample) !== null)
+    assert.equal(accepting.length, 1, `expected exactly one renderer matcher for historical ${name}`)
   }
 })

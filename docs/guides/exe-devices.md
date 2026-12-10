@@ -48,8 +48,6 @@ An eXe v0.8.0+ client implements the full desktop Worker tool surface inside the
 same end-to-end encrypted `SealedCall` envelope:
 
 - `bash` → `shell` (`command`, `cwd`, `timeout_seconds`)
-- `browser_control` → `browser_control` (`action`, `url`, `selector`, `text`)
-- `computer_use` → `computer_use` (`action`, `x`, `y`, `text`)
 - `view_image` → `view_image` (`path`)
 - Connection checks (`POST /api/workers/:id/check`) → `diagnostics`
 

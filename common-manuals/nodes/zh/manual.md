@@ -12,7 +12,7 @@ Cybion 是 Agent Harness 平台产品，底层由 **Norm**（`norm.ntnl.io`）�
 
 **便签 (Note)**：线程级别维护的、用于记录目标和待办事项的文本提示。类似的概念有 TODO、待办事项、目标模式等。便签是跨轮次、抗压缩的，便签上记录的事项在验证完成后应当立即划掉。便签尚未全部完成时，Cybion 会反复续跑线程，直到便签全部划掉，或者线程进入受阻（Blocked）状态请求上级介入。相关工具：`add_notes` / `cross_out_notes` / `block_thread`。
 
-**设备 (Device: Worker / eXe)**：由用户显式接入的执行机器，包含已配对的 Cybion Worker（`kind: "worker"`）与端到端加密的 eXe 设备（`kind: "exe"`），两者均支持 `bash`、`browser_control`、`computer_use` 和 `view_image`。调用任何设备工具前，必须先通过 `cybion_list_workers` 获取准确的 `worker_id`，不得隐式猜测设备。
+**设备 (Device: Worker / eXe)**：由用户显式接入的执行机器，包含已配对的 Cybion Worker（`kind: "worker"`）与端到端加密的 eXe 设备（`kind: "exe"`），两者均支持 `bash` 和 `view_image`（浏览器与桌面操作通过 `bash` 调用设备侧的 `agent-browser` / `agent-desktop`，截图用 `view_image` 查看）。调用任何设备工具前，必须先通过 `cybion_list_workers` 获取准确的 `worker_id`，不得隐式猜测设备。
 
 ## 你应该维护的用户级手册
 

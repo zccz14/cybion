@@ -12,7 +12,7 @@ total, because every `status='running'` Thread lands in exactly one of them.
 | Phase | Who owes the next step | Examples |
 | --- | --- | --- |
 | `inference` | The upstream inference API | One model request, including context compaction and retry attempts |
-| `device` | The user's device (a Worker) | `bash`, `browser_control`, `computer_use`, `view_image` — queued for pickup or executing |
+| `device` | The user's device (a Worker) | `bash`, `view_image` — queued for pickup or executing |
 | `kernel` | This Controller | Controller tools, context compilation, retry backoff, `delay_seconds` waits, persistence and finalization |
 
 `threads.status='running'` is the execution switch and already means "the

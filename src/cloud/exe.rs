@@ -1301,10 +1301,7 @@ impl PendingCall {
 
 /// Worker tool names an eXe device executes natively.
 pub(super) fn supports_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "bash" | "browser_control" | "computer_use" | "view_image"
-    )
+    matches!(name, "bash" | "view_image")
 }
 
 /// Maps one Cybion Worker tool call onto the corresponding eXe `SealedCall`.
@@ -1313,8 +1310,6 @@ fn encode_call(call: &PendingCall) -> Option<String> {
     let arguments: Value = serde_json::from_str(&call.arguments_json).ok()?;
     match call.name.as_str() {
         "bash" => encode_bash(&arguments),
-        "browser_control" => encode_browser_control(&arguments),
-        "computer_use" => encode_computer_use(&arguments),
         "view_image" => encode_view_image(&arguments),
         _ => None,
     }
@@ -1334,31 +1329,6 @@ fn encode_bash(arguments: &Value) -> Option<String> {
         .min(MAX_CALL_LIFETIME_SECONDS);
     ask["timeout_seconds"] = json!(timeout);
     Some(json!({ "name": "shell", "args": ask.to_string() }).to_string())
-}
-
-fn encode_browser_control(arguments: &Value) -> Option<String> {
-    let action = arguments.get("action")?.as_str()?;
-    let mut ask = json!({ "action": action });
-    for field in ["url", "selector", "text"] {
-        if let Some(value) = arguments.get(field).and_then(Value::as_str) {
-            ask[field] = json!(value);
-        }
-    }
-    Some(json!({ "name": "browser_control", "args": ask.to_string() }).to_string())
-}
-
-fn encode_computer_use(arguments: &Value) -> Option<String> {
-    let action = arguments.get("action")?.as_str()?;
-    let mut ask = json!({ "action": action });
-    for field in ["x", "y"] {
-        if let Some(value) = arguments.get(field).and_then(Value::as_f64) {
-            ask[field] = json!(value);
-        }
-    }
-    if let Some(text) = arguments.get("text").and_then(Value::as_str) {
-        ask["text"] = json!(text);
-    }
-    Some(json!({ "name": "computer_use", "args": ask.to_string() }).to_string())
 }
 
 fn encode_view_image(arguments: &Value) -> Option<String> {
@@ -1422,7 +1392,7 @@ async fn open_result(
 /// tool, so a Thread, the audit view, screenshot replay, `view_image`, and an
 /// Ultimate Machine read the exact same fields either way.
 ///
-/// For process-backed commands (`bash` and non-screenshot `computer_use`), eXe
+/// For process-backed commands (`bash`), eXe
 /// sets `ok: false` when the child exits non-zero while still returning the
 /// full `output` object with `exit_code`/`stdout`/`stderr`. Cybion treats a
 /// finished process as `completed` (the same way Cybion Worker does), and
@@ -1431,7 +1401,7 @@ async fn open_result(
 fn tool_result(name: &str, ok: bool, body: Value) -> (Value, &'static str, Option<String>) {
     let output = body.get("output");
     let has_exit_output = output.is_some_and(|value| value.get("exit_code").is_some());
-    let completed = ok || (matches!(name, "bash" | "computer_use") && has_exit_output);
+    let completed = ok || (name == "bash" && has_exit_output);
     if !completed {
         let message = body
             .get("error")
@@ -1451,21 +1421,6 @@ fn tool_result(name: &str, ok: bool, body: Value) -> (Value, &'static str, Optio
             "data": output.get("data").cloned().unwrap_or(Value::Null),
             "media_type": output.get("media_type").cloned().unwrap_or(Value::Null),
         }),
-        "computer_use" if output.get("data").is_some() => json!({
-            "data": output.get("data").cloned().unwrap_or(Value::Null),
-        }),
-        "computer_use" => json!({
-            "exit_code": output.get("exit_code").cloned().unwrap_or(Value::Null),
-            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
-            "stderr": output.get("stderr").cloned().unwrap_or_else(|| json!("")),
-        }),
-        "browser_control" => {
-            let mut stripped = output;
-            if let Some(map) = stripped.as_object_mut() {
-                map.remove("tool");
-            }
-            stripped
-        }
         _ => output,
     };
     (result, "completed", None)

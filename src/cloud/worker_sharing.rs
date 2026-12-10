@@ -750,10 +750,7 @@ fn enqueue_intent(c: &mut Connection, caller: &str, intent: &Intent) -> Result<(
         .unwrap_or_default(),
     )
     .map_err(ApiError::bad_request)?;
-    if !matches!(
-        name,
-        "bash" | "browser_control" | "computer_use" | "view_image"
-    ) {
+    if !matches!(name, "bash" | "view_image") {
         return Err(ApiError::bad_request("tool is not shareable"));
     }
     let call = item["call_id"].as_str().unwrap_or_default();

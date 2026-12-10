@@ -293,7 +293,7 @@ fn stale_sweep_cancels_orphaned_calls_and_keeps_dispatchable_ones() {
 fn outputs_retry_when_caller_unavailable_and_late_results_are_separate() {
     let (_root, mut a, b, _) = fixture();
     granted(&mut a);
-    let i = intent(&b, "computer_use", "shot");
+    let i = intent(&b, "bash", "cmd");
     enqueue_intent(&mut a, "b", &i).unwrap();
     worker_protocol::claim(&mut a, W, None).unwrap().unwrap();
     a.execute(
@@ -303,7 +303,7 @@ fn outputs_retry_when_caller_unavailable_and_late_results_are_separate() {
     .unwrap();
     b.execute_batch("CREATE TRIGGER unavailable BEFORE INSERT ON history_records BEGIN SELECT RAISE(FAIL,'fixture unavailable'); END;").unwrap();
     assert!(project_output(&a, "a", &i.id).is_err());
-    save_foreign_result(&a, W, &i.id, "{\"data\":\"png\"}", "completed", None).unwrap();
+    save_foreign_result(&a, W, &i.id, "{\"stdout\":\"ok\"}", "completed", None).unwrap();
     b.execute_batch("DROP TRIGGER unavailable;").unwrap();
     project_output(&a, "a", &i.id).unwrap();
     project_output(&a, "a", &i.id).unwrap();
@@ -323,7 +323,7 @@ fn outputs_retry_when_caller_unavailable_and_late_results_are_separate() {
         rows,
         vec![
             ("tool_output".into(), "primary".into(), false),
-            ("activity".into(), "late".into(), true)
+            ("activity".into(), "late".into(), false)
         ]
     );
     assert_eq!(count(&b, "worker_calls"), 0);
@@ -333,11 +333,16 @@ fn outputs_retry_when_caller_unavailable_and_late_results_are_separate() {
 fn screenshots_use_only_controller_provenance_without_owner_reads() {
     let (root, mut a, b, _) = fixture();
     granted(&mut a);
-    let i = intent(&b, "browser_control", "shot");
-    enqueue_intent(&mut a, "b", &i).unwrap();
-    worker_protocol::claim(&mut a, W, None).unwrap().unwrap();
-    save_foreign_result(&a, W, &i.id, "{\"data\":\"png\"}", "completed", None).unwrap();
-    project_output(&a, "a", &i.id).unwrap();
+    // Legacy screenshot rows already queued before browser_control/computer_use
+    // were removed still project with controller provenance and never trust payload JSON.
+    let call_id = "legacy-shot-call";
+    a.execute(
+        "INSERT INTO worker_calls(id,worker_id,thread_id,caller_user_id,input_record_id,responses_call_id,responses_output_type,name,arguments_json,status,result_json,created_at,completed_at)
+         VALUES(?1,?2,'thread','b',1,'shot','function_call_output','browser_control','{\"action\":\"screenshot\"}','completed','{\"data\":\"png\"}',1,2)",
+        params![call_id, W],
+    )
+    .unwrap();
+    project_output(&a, "a", call_id).unwrap();
     drop(a);
     fs::remove_file(root.path().join("a.sqlite3")).unwrap();
     assert_eq!(screenshot_output_record_ids(&b, "thread").unwrap().len(), 1);
