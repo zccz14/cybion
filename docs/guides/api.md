@@ -108,7 +108,7 @@ for durable records in index order.
 When an API-created Thread needs to call back into your service, do not place a
 long-lived secret in the prompt or conversation history. Instead, let the Thread
 call `create_thread_token`, which mints a 60-second EdDSA JWT whose `sub` is the
-calling Thread's ID.
+calling Thread's ID and `user_id` is the owning user's ID.
 
 Your service verifies the token against Cybion's public JWKS at
 `https://cybion.ntnl.io/.well-known/jwks.json`:
@@ -125,10 +125,10 @@ const { payload } = await jwtVerify(token, jwks, {
   algorithms: ['EdDSA'],
 });
 
-// Authorize using payload.sub against your own mapping of Thread ID -> resource
+// Authorize using payload.sub (Thread ID) and payload.user_id (owning user ID)
 ```
 
-The token asserts **which Thread is calling** and nothing else (`aud` is
+The token asserts **which Thread is calling and which user owns it**, and carries no capability (`aud` is
 omitted). Your verifier decides what that Thread ID is allowed to access. See
 [Thread identity](../reference/thread-identity.md) for key rotation and verifier
 requirements.

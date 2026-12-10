@@ -55,8 +55,8 @@ async fn jwks(state: &AppState) -> Value {
     state.thread_tokens.lock().await.jwks()
 }
 
-async fn sign(state: &AppState, thread_id: &str) -> (String, i64) {
-    let user = user_for_subject(state, "thread-token-user").unwrap();
+async fn sign_for(state: &AppState, user_subject: &str, thread_id: &str) -> (String, i64) {
+    let user = user_for_subject(state, user_subject).unwrap();
     let output = controller_tool_output(state, &user, thread_id, "create_thread_token", "{}")
         .await
         .expect("create_thread_token is a Controller tool")
@@ -68,10 +68,10 @@ async fn sign(state: &AppState, thread_id: &str) -> (String, i64) {
 }
 
 #[tokio::test]
-async fn the_token_names_the_thread_that_called_the_tool() {
+async fn the_token_names_the_thread_and_owner_that_called_the_tool() {
     let (_root, state) = test_state();
     let thread_id = Uuid::new_v4().to_string();
-    let (token, expires_at) = sign(&state, &thread_id).await;
+    let (token, expires_at) = sign_for(&state, "thread-token-user", &thread_id).await;
     let keys = jwks(&state).await;
     let (header, claims) = open(&token, &keys);
 
@@ -83,6 +83,7 @@ async fn the_token_names_the_thread_that_called_the_tool() {
     );
     assert_eq!(claims["iss"], thread_tokens::ISSUER);
     assert_eq!(claims["sub"], thread_id.as_str());
+    assert_eq!(claims["user_id"], "thread-token-user");
     assert_eq!(claims["exp"], expires_at);
     let ttl = expires_at - claims["iat"].as_i64().unwrap();
     assert_eq!(ttl, 60, "a token lives exactly one minute");
@@ -90,23 +91,34 @@ async fn the_token_names_the_thread_that_called_the_tool() {
         (claims["iat"].as_i64().unwrap() - now()).abs() < 5,
         "iat is the moment of signing"
     );
+
+    let other_thread_id = Uuid::new_v4().to_string();
+    let (other_token, _) = sign_for(&state, "another-user", &other_thread_id).await;
+    let (_, other_claims) = open(&other_token, &keys);
+    assert_eq!(other_claims["sub"], other_thread_id.as_str());
+    assert_eq!(other_claims["user_id"], "another-user");
 }
 
 #[tokio::test]
-async fn the_subject_cannot_be_chosen_by_the_model() {
+async fn the_subject_and_user_cannot_be_chosen_by_the_model() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "thread-token-user").unwrap();
-    let error = controller_tool_output(
-        &state,
-        &user,
-        "5b2e4f9a-0000-4000-8000-000000000000",
-        "create_thread_token",
+    for bad_input in [
         r#"{"thread_id":"3f1c2b4d-0000-4000-8000-000000000000"}"#,
-    )
-    .await
-    .expect("create_thread_token is a Controller tool")
-    .expect_err("no argument can name another Thread");
-    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        r#"{"user_id":"other-user"}"#,
+    ] {
+        let error = controller_tool_output(
+            &state,
+            &user,
+            "5b2e4f9a-0000-4000-8000-000000000000",
+            "create_thread_token",
+            bad_input,
+        )
+        .await
+        .expect("create_thread_token is a Controller tool")
+        .expect_err("no argument can name another Thread or user");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]
@@ -180,9 +192,10 @@ fn rotating_promotes_the_standby_every_verifier_already_has() {
 
     // The point of the standby: a verifier holding the *old* document can already
     // verify the token the new signer mints, so a rollover invalidates nothing.
-    let (token, _) = rotated.issue("8d1f0a42-0000-4000-8000-000000000000");
-    let (header, _) = open(&token, &published_before);
+    let (token, _) = rotated.issue("8d1f0a42-0000-4000-8000-000000000000", "thread-token-user");
+    let (header, claims) = open(&token, &published_before);
     assert_eq!(header["kid"], standby_kid);
+    assert_eq!(claims["user_id"], "thread-token-user");
 
     // The key that signed until now is gone, which is the deliberate cost.
     assert!(
