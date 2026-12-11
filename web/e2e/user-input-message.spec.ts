@@ -7,7 +7,7 @@ test("user input renders its text, its pasted images and opens a preview", async
   page.on("pageerror", (error) => errors.push(error.stack ?? error.message))
   await page.goto("/e2e/user-input-message.html")
   const groups = page.locator('[data-slot="message-group"]')
-  await expect(groups).toHaveCount(5)
+  await expect(groups).toHaveCount(8)
   await expect(page.getByText("看看这张图。", { exact: true })).toBeVisible()
   await expect(page.getByText("这个报错怎么回事？", { exact: true })).toBeVisible()
   await expect(page.getByRole("img")).toHaveCount(3)
@@ -70,7 +70,7 @@ test("image-only inputs keep the record meta row without a copy control", async 
 test("a long input wraps inside the column instead of being clipped on the left", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto("/e2e/user-input-message.html")
-  await expect(page.locator('[data-slot="audio-transcript"]')).toContainText("这段转写没有标点")
+  await expect(page.locator('[data-slot="audio-transcript"]').first()).toContainText("这段转写没有标点")
   const overflow = await page.evaluate(() => {
     const rounded = (value: number) => Math.round(value * 10) / 10
     return [...document.querySelectorAll<HTMLElement>(".bg-user-message, [data-slot=audio-transcript]")].flatMap((element) => {
@@ -84,4 +84,16 @@ test("a long input wraps inside the column instead of being clipped on the left"
     })
   })
   expect(overflow).toEqual([])
+})
+
+test("voice messages show transcribing state, latest re-transcribed subtitle, and failed fallback", async ({ page }) => {
+  await page.goto("/e2e/user-input-message.html")
+  await expect(page.locator('[data-slot="audio-transcribing"]')).toHaveText("正在转写…")
+  const transcripts = page.locator('[data-slot="audio-transcript"]')
+  await expect(transcripts.nth(1)).toHaveText("最新缓存转写：请帮我把 Cybion 语音消息改成立即发送。")
+  await expect(page.locator('[data-slot="audio-untranscribed"]')).toContainText("没有转写出文字")
+
+  await page.getByRole("button", { name: "Language", exact: true }).click()
+  await expect(page.locator('[data-slot="audio-transcribing"]')).toHaveText("Transcribing…")
+  await expect(page.locator('[data-slot="audio-untranscribed"]')).toContainText("No transcript")
 })

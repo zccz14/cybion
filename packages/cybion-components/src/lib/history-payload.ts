@@ -33,6 +33,12 @@ export function historyPayloadText(payload: unknown): string {
     const reasoning = reasoningPayloadText(payload)
     if (reasoning) return reasoning
   }
+  if (object?.type === "audio_transcription") {
+    const transcript = nonEmptyString(object.text)
+    if (transcript) return transcript
+    const error = nonEmptyString(object.error)
+    if (error) return error
+  }
   if (typeof object?.content === "string") return object.content
   if (object?.type === "message") return textParts(object.content, "")
   const content = textParts(object?.content, "")
@@ -44,15 +50,27 @@ export function historyPayloadText(payload: unknown): string {
 /// One voice clip in a user input. A fresh input still carries its bytes as a
 /// data URL, but the Controller externalises them on the way in: what history
 /// replays is `audio_ref` plus `media_type`, and the bytes come back from
-/// `GET /api/objects/{id}`. The first-pass transcript rides along so the bar can
-/// show it as a subtitle.
+/// `GET /api/objects/{id}`. The server attaches the latest cached transcript so
+/// the bar always renders the most recent transcription as its subtitle.
 export type UserInputAudio = {
   audioUrl: string | null
   audioRef: string | null
   mediaType: string | null
   transcript: string | null
   transcriptModel: string | null
+  transcriptUpdatedAt: number | null
+  transcriptFailed: boolean
 }
+
+export type AudioTranscriptState =
+  | { status: "completed"; transcript: string; model: string | null; createdAt: number }
+  | { status: "failed"; error: string | null; model: string | null; createdAt: number }
+
+export type ResolvedAudioTranscript =
+  | { status: "completed"; transcript: string; model: string | null }
+  | { status: "pending" }
+  | { status: "failed" }
+  | { status: "none" }
 
 export type AudioTranscriptNote = { reference: string; transcript: string; model: string }
 
@@ -88,13 +106,19 @@ export function userInputView(payload: unknown): UserInputView {
     }
     if (partObject?.type === "input_image" && typeof partObject.image_url === "string") images.push(partObject.image_url)
     if (partObject?.type !== "input_audio") continue
-    const note = typeof partObject.provisional_note === "string" ? audioTranscriptNote(partObject.provisional_note) : null
+    const cachedTranscript = nonEmptyString(partObject.transcript)
+    const cachedModel = nonEmptyString(partObject.transcript_model)
+    const cachedUpdatedAt = integerNumber(partObject.transcript_updated_at)
+    const provisional = typeof partObject.provisional_note === "string" ? partObject.provisional_note : null
+    const note = cachedTranscript === null && provisional !== null ? audioTranscriptNote(provisional) : null
     audios.push({
       audioUrl: typeof partObject.audio_url === "string" ? partObject.audio_url : null,
       audioRef: typeof partObject.audio_ref === "string" ? partObject.audio_ref : null,
       mediaType: typeof partObject.media_type === "string" ? partObject.media_type : null,
-      transcript: note?.transcript ?? null,
-      transcriptModel: note?.model ?? null,
+      transcript: cachedTranscript ?? note?.transcript ?? null,
+      transcriptModel: cachedModel ?? note?.model ?? null,
+      transcriptUpdatedAt: cachedTranscript !== null ? cachedUpdatedAt : null,
+      transcriptFailed: cachedTranscript === null && provisional !== null && note === null,
     })
   }
   // Older records kept the note as its own text part next to the clip.
@@ -105,6 +129,85 @@ export function userInputView(payload: unknown): UserInputView {
     audio.transcriptModel = note.model
   }
   return { text: text.join(""), images, audios }
+}
+
+/// Collects the latest transcription outcome per `audio_ref` from loaded
+/// history records: controller first-pass `audio_transcription` activities and
+/// completed `normai_audio_transcription` tool outputs. Because history polling
+/// is append-only, this keeps already-rendered voice bars updated live when
+/// transcription finishes or when the model re-transcribes a clip.
+export function latestAudioTranscripts(
+  records: readonly { kind: string; payload: unknown; created_at: number }[],
+): ReadonlyMap<string, AudioTranscriptState> {
+  const transcripts = new Map<string, AudioTranscriptState>()
+  const callAudioRefs = new Map<string, string>()
+  for (const record of records) {
+    const payload = historyPayloadObject(record.payload)
+    if (!payload) continue
+    if (record.kind === "activity" && payload.type === "audio_transcription") {
+      const reference = nonEmptyString(payload.audio_ref)
+      if (!reference) continue
+      if (payload.status === "completed") {
+        const transcript = nonEmptyString(payload.text)
+        if (!transcript) continue
+        transcripts.set(reference, {
+          status: "completed",
+          transcript,
+          model: nonEmptyString(payload.model),
+          createdAt: record.created_at,
+        })
+      } else if (payload.status === "failed" && transcripts.get(reference)?.status !== "completed") {
+        transcripts.set(reference, {
+          status: "failed",
+          error: nonEmptyString(payload.error),
+          model: nonEmptyString(payload.model),
+          createdAt: record.created_at,
+        })
+      }
+      continue
+    }
+    if (record.kind === "response_output") {
+      const call = audioTranscriptionFunctionCall(payload)
+      const callId = nonEmptyString(payload.call_id)
+      if (call && callId) callAudioRefs.set(callId, call.audioRef)
+      continue
+    }
+    if (record.kind === "tool_output") {
+      const callId = nonEmptyString(payload.call_id)
+      const reference = callId ? callAudioRefs.get(callId) : undefined
+      if (!reference || typeof payload.output !== "string") continue
+      const output = parseFunctionArguments(payload.output)
+      if (output?.status !== "completed") continue
+      const transcript = nonEmptyString(output.text)
+      if (!transcript) continue
+      transcripts.set(reference, {
+        status: "completed",
+        transcript,
+        model: nonEmptyString(output.model),
+        createdAt: record.created_at,
+      })
+    }
+  }
+  return transcripts
+}
+
+export function resolveUserInputAudio(
+  audio: UserInputAudio,
+  live: AudioTranscriptState | undefined,
+  threadRunning: boolean,
+): ResolvedAudioTranscript {
+  if (live?.status === "completed") {
+    if (audio.transcript !== null && audio.transcriptUpdatedAt !== null && live.createdAt < audio.transcriptUpdatedAt) {
+      return { status: "completed", transcript: audio.transcript, model: audio.transcriptModel }
+    }
+    return { status: "completed", transcript: live.transcript, model: live.model }
+  }
+  if (audio.transcript !== null) {
+    return { status: "completed", transcript: audio.transcript, model: audio.transcriptModel }
+  }
+  if (live?.status === "failed" || audio.transcriptFailed) return { status: "failed" }
+  if (audio.audioRef !== null) return threadRunning ? { status: "pending" } : { status: "failed" }
+  return { status: "none" }
 }
 
 function nonEmptyString(value: unknown): string | null {

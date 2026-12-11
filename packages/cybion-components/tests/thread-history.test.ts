@@ -503,3 +503,18 @@ test("minimal mode shows images as a group even when a turn has no tail candidat
   assert.deepEqual(entries[0].type === "process" && entries[0].records.map((item) => item.id), [2])
   assert.deepEqual(entries[1].type === "image-group" && entries[1].records.map((item) => item.id), [1])
 })
+
+test("audio_transcription activity folds into the process group in both normal and minimal modes", () => {
+  const records = [
+    record(1, "input", { role: "user", content: [{ type: "input_audio", audio_ref: "a".repeat(64), media_type: "audio/webm" }] }, 10),
+    record(2, "activity", { type: "audio_transcription", audio_ref: "a".repeat(64), status: "completed", text: "你好", model: "whisper-1" }, 11),
+    record(3, "response_output", { type: "message", content: [{ type: "output_text", text: "收到" }] }, 12),
+  ]
+  const normal = groupThreadHistory(records)
+  assert.deepEqual(normal.map((entry) => entry.type), ["message", "process", "message"])
+  assert.deepEqual(normal[1].type === "process" && normal[1].records.map((item) => item.id), [2])
+
+  const minimal = groupThreadHistoryMinimal(records)
+  assert.deepEqual(minimal.map((entry) => entry.type), ["message", "process", "message"])
+  assert.deepEqual(minimal[1].type === "process" && minimal[1].records.map((item) => item.id), [2])
+})

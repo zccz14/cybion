@@ -14,7 +14,7 @@ export type { HistoryRecord, ThreadHistoryWindow } from "./lib/thread-history"
 export {
   audioTranscriptionFunctionCall, bashCallCountdown, bashFunctionCall, browserControlFunctionCall,
   computerUseFunctionCall, cybionToolFunctionCall, historyPayloadObject, historyPayloadText,
-  imageGenerationFunctionCall, screenshotImageSource, userInputView, viewImageFunctionCall,
+  imageGenerationFunctionCall, latestAudioTranscripts, resolveUserInputAudio, screenshotImageSource, userInputView, viewImageFunctionCall,
   viewedImageSource, webSearchFunctionCall,
 } from "./lib/history-payload"
 export type { AudioTranscriptionFunctionCall } from "./lib/history-payload"

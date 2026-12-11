@@ -20,6 +20,7 @@ import {
   viewImageFunctionCall,
   viewedImageSource,
   webSearchFunctionCall,
+  type AudioTranscriptState,
 } from "../lib/history-payload"
 import { threadControlAction, generatedImageSource } from "../lib/thread-response"
 import { manualLoadNotice } from "../lib/thread-manual-loads"
@@ -83,13 +84,15 @@ function PayloadDetails({ language, record, label }: { language: Language; recor
  * Hosts that render records themselves pass their own component to `CybionThreadView`;
  * this is the default that ships with the package.
  */
-export const HistoryMessage = memo(function HistoryMessage({ language, record, workers, manuals, inFlight, loadAudio, onRaiseBudget, raisingBudget }: {
+export const HistoryMessage = memo(function HistoryMessage({ language, record, workers, manuals, inFlight, loadAudio, audioTranscripts, threadRunning = false, onRaiseBudget, raisingBudget }: {
   language: Language
   record: HistoryRecord
   workers?: Worker[]
   manuals?: ReadonlyMap<string, ManualSummary>
   inFlight: boolean
   loadAudio?: (reference: string, mediaType: string | null) => Promise<string>
+  audioTranscripts?: ReadonlyMap<string, AudioTranscriptState>
+  threadRunning?: boolean
   /** Adds budget to a Thread its limit stopped; the record offers the control only when the host can act. */
   onRaiseBudget?: (addedUsdNanos: number) => void
   raisingBudget?: boolean
@@ -120,7 +123,7 @@ export const HistoryMessage = memo(function HistoryMessage({ language, record, w
   if (record.kind === "input") {
     return <Message align="end">
       <MessageContent>
-        <UserInputMessage language={language} payload={record.payload} footer={`#${record.id} · ${time}`} loadAudio={loadAudio} />
+        <UserInputMessage language={language} payload={record.payload} footer={`#${record.id} · ${time}`} loadAudio={loadAudio} audioTranscripts={audioTranscripts} threadRunning={threadRunning} />
       </MessageContent>
     </Message>
   }
@@ -275,4 +278,4 @@ export const HistoryMessage = memo(function HistoryMessage({ language, record, w
       </div>
     </div>
   </div>
-}, (previous, next) => previous.workers === next.workers && previous.manuals === next.manuals && previous.inFlight === next.inFlight && previous.language === next.language && previous.record.id === next.record.id && previous.record.thread_id === next.record.thread_id && previous.record.kind === next.record.kind && previous.record.payload === next.record.payload && previous.record.created_at === next.record.created_at && previous.record.screenshot === next.record.screenshot && previous.onRaiseBudget === next.onRaiseBudget && previous.raisingBudget === next.raisingBudget)
+}, (previous, next) => previous.workers === next.workers && previous.manuals === next.manuals && previous.inFlight === next.inFlight && previous.language === next.language && previous.record.id === next.record.id && previous.record.thread_id === next.record.thread_id && previous.record.kind === next.record.kind && previous.record.payload === next.record.payload && previous.record.created_at === next.record.created_at && previous.record.screenshot === next.record.screenshot && previous.audioTranscripts === next.audioTranscripts && previous.threadRunning === next.threadRunning && previous.onRaiseBudget === next.onRaiseBudget && previous.raisingBudget === next.raisingBudget)
