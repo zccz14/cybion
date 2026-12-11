@@ -37,6 +37,7 @@ import { ComputerUseCall } from "./computer-use-call"
 import { CybionToolCall } from "./cybion-tool-call"
 import { HistoryRecordPayload } from "./history-record-payload"
 import { ImageGenerationCall } from "./image-generation-call"
+import { ImagePreview } from "./image-preview"
 import { ManualLoadNotice } from "./manual-load-notice"
 import { ScreenshotOutput } from "./screenshot-output"
 import { UserInputMessage } from "./user-input-message"
@@ -104,7 +105,14 @@ export const HistoryMessage = memo(function HistoryMessage({ language, record, w
   if (imageSource) {
     return <Message>
       <MessageContent className="max-w-[75ch]">
-        <img src={imageSource} alt={t("generatedImage")} loading="lazy" decoding="async" className="block h-auto max-w-full rounded-lg" />
+        <ImagePreview
+          language={language}
+          source={imageSource}
+          label={t("generatedImage")}
+          openLabel={t("openImage")}
+          triggerClassName="block"
+          imageClassName="block h-auto max-h-none max-w-full rounded-lg border-0 bg-transparent"
+        />
         <MessageFooter>{t("generatedImage")} · #{record.id} · {time}</MessageFooter>
       </MessageContent>
     </Message>
