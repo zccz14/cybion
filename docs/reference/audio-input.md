@@ -27,13 +27,20 @@ re-derive with better hints.
   keep the reference, the player fetches the bytes on demand
   (`GET /api/objects/{ref}?media_type=...`, audio types only), and only text
   enters the request.
-- **Provisional transcript**: on ingest the Controller transcribes each
-  attachment once with the effective model and appends an `input_text` part
-  carrying the audio reference, the media type and the transcript, marked as a
-  provisional machine transcript with a note that
-  `normai_audio_transcription` can re-extract it. A failed first pass appends
-  the same note without text, so the model still knows the audio exists and
-  can retry through the tool.
+- **Immediate send & per-audio transcript cache**: on ingest (`POST
+  /api/threads/{id}/inputs` and `POST /api/threads/start`), the Controller
+  validates `audio_transcription_model`, stores each clip via `objects::put`,
+  appends the `input` record, enqueues the turn, and returns success
+  immediately without waiting for speech-to-text. Inside the background turn
+  (before inference), the Controller runs first-pass transcription for any
+  `audio_ref` not yet in `audio_transcripts`, persists the result in
+  `audio_transcripts` (keyed by `audio_ref`), and appends an
+  `audio_transcription` controller activity so live polling updates the UI.
+  Re-sending bytes already present in `audio_transcripts` reuses the cached
+  transcript immediately without another first-pass call. A failed first pass
+  records a failed `audio_transcription` activity without overwriting any prior
+  cached transcript, so the model still knows the audio exists and can retry
+  through the tool.
 - **Request projection**: `load_protocol_items` rewrites an `input_audio` part
   into the note above (never forwarding an `input_audio` part, which upstream
   Chat/Responses models reject). History surfaces keep the reference.
@@ -57,9 +64,11 @@ re-derive with better hints.
 - `keywords` fold into `prompt` for models without a native keyword field
   (`gpt-4o-transcribe` takes free-form `prompt`; `gpt-4o-transcribe-diarize`
   takes none). `prompt_used` echoes what was sent.
-- Every call transcribes again: no result cache and no per-audio attempt cap in
-  this version. Speech-to-text is cheap, and a cap would get in the way of a
-  model that legitimately retries a span with different vocabulary hints.
+- Every call transcribes again with the caller's hints (no per-audio attempt
+  cap), and a successful call overwrites `audio_transcripts[audio_ref]` with
+  the new transcript and model so both the Thread UI and future replays read
+  the latest transcription. A failed call leaves any previously cached
+  transcript intact.
 - Client errors are answered to the model as `{ "error": … }`, never failing
   the turn — the same convention as the other native tools.
 
@@ -117,10 +126,14 @@ must add `sst` rows to an upstream before voice input can be switched on.
   502/503/504 gets three attempts with a widening delay, and a composer that is
   offline pauses the request until the browser is back rather than failing it.
   Client errors (400-class) are not retried — the message itself is wrong.
-- A sent voice clip renders as a playable bar with the first-pass transcript
-  underneath as its subtitle, so the words are readable without pressing play;
-  the transcript is never drawn as a message of its own. A clip replayed from
-  history whose first pass failed says "no transcript" in place of the subtitle
+- A sent voice clip renders immediately as a playable bar with its latest
+  cached transcript underneath as its subtitle, so the words are readable
+  without pressing play; the transcript is never drawn as a message of its own.
+  While the first pass is running in the background turn, the bar shows a
+  "Transcribing…" indicator and switches live to the transcript once it
+  settles; any later `normai_audio_transcription` re-extraction updates the
+  same subtitle to the latest text. A clip whose transcription failed (or
+  settled with no cached text) says "no transcript" in place of the subtitle
   and points at re-extraction, so it cannot look like a clip that never arrived.
 - A `normai_audio_transcription` call renders as its own card (model, prompt,
   keywords and the reference it re-read; the payload disclosure keeps the rest).

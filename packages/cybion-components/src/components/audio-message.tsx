@@ -2,15 +2,18 @@ import { PauseIcon, PlayIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 
 import { audioDurationLabel } from "../lib/composer-audio"
-import type { UserInputAudio } from "../lib/history-payload"
+import { resolveUserInputAudio, type AudioTranscriptState, type UserInputAudio } from "../lib/history-payload"
+import { Spinner } from "../ui/spinner"
 
 const copy = {
   en: {
     play: "Play voice message", pause: "Pause voice message", unavailable: "Voice message unavailable", subtitle: "Subtitle",
+    transcribing: "Transcribing…",
     untranscribed: "No transcript — ask Cybion to transcribe this clip again with keywords.",
   },
   zh: {
     play: "播放语音", pause: "暂停语音", unavailable: "语音无法播放", subtitle: "字幕",
+    transcribing: "正在转写…",
     untranscribed: "没有转写出文字 · 可以让 Cybion 带上关键词重新转写这一段",
   },
 } as const
@@ -26,12 +29,15 @@ const bars = [6, 11, 15, 8, 13, 7, 16, 10, 14, 9]
 /// History replays only an `audio_ref`, so the bytes are fetched once through
 /// `loadAudio` (`GET /api/objects/{id}`); a fresh input that still carries its
 /// data URL plays without any request.
-export function AudioMessage({ language, audio, loadAudio }: {
+export function AudioMessage({ language, audio, loadAudio, liveTranscript, threadRunning = false }: {
   language: "en" | "zh"
   audio: UserInputAudio
   loadAudio?: (reference: string, mediaType: string | null) => Promise<string>
+  liveTranscript?: AudioTranscriptState
+  threadRunning?: boolean
 }) {
   const t = copy[language]
+  const resolved = resolveUserInputAudio(audio, liveTranscript, threadRunning)
   const player = useRef<HTMLAudioElement>(null)
   const [src, setSrc] = useState(audio.audioUrl)
   const [failed, setFailed] = useState(false)
@@ -101,17 +107,24 @@ export function AudioMessage({ language, audio, loadAudio }: {
         />
       )}
     </button>
-    {audio.transcript ? (
+    {resolved.status === "completed" ? (
       <p
         data-slot="audio-transcript"
-        title={audio.transcriptModel ? `${t.subtitle} · ${audio.transcriptModel}` : undefined}
+        title={resolved.model ? `${t.subtitle} · ${resolved.model}` : undefined}
         className="max-w-[75ch] whitespace-pre-wrap wrap-anywhere px-1 text-xs leading-5 text-muted-foreground"
       >
-        {audio.transcript}
+        {resolved.transcript}
       </p>
-    ) : audio.audioRef ? (
-      // 只有从历史里回放的语音才带 ref：它已经落库，转写成功的话字幕就在。
-      // 这里没有字幕只可能是首轮转写失败——说出来，别让一段语音看起来像发丢了。
+    ) : resolved.status === "pending" ? (
+      <p
+        data-slot="audio-transcribing"
+        role="status"
+        className="flex max-w-[75ch] items-center gap-1.5 px-1 text-xs leading-5 text-muted-foreground"
+      >
+        <Spinner className="size-3 shrink-0" />
+        <span>{t.transcribing}</span>
+      </p>
+    ) : resolved.status === "failed" ? (
       <p data-slot="audio-untranscribed" className="max-w-[75ch] wrap-anywhere px-1 text-xs leading-5 text-muted-foreground opacity-80">
         {t.untranscribed}
       </p>

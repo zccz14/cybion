@@ -58,7 +58,7 @@ export function isRestartNotice(record: HistoryRecord) {
 // or Compact request. Each one is a fact about the Thread, not something the conversation is
 // supposed to answer with. The request tail is the frozen spend header the controller wrote for one
 // inference, so it belongs to the group of records that inference produced.
-const CONTROLLER_ACTIVITY_TYPES = new Set(["context", "thread_share", "thread_control", "late_worker_result", "request_tail"])
+const CONTROLLER_ACTIVITY_TYPES = new Set(["context", "thread_share", "thread_control", "late_worker_result", "request_tail", "audio_transcription"])
 
 // Every notice the controller writes about its own machinery: a Manual load or unload, a
 // scheduled retry, a request it closed across a restart, injected context, a sharing change, a

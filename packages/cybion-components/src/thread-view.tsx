@@ -27,6 +27,7 @@ import { useComposerImages } from "./hooks/use-composer-images"
 import { composeComposerInput, maxInputChars } from "./lib/composer-files"
 import { composerAction, handleChatInputKeyDown } from "./lib/chat-input"
 import { pollThreadHistory, oldestRecordId, recordInFlight, inFlightCallIds, loadedThreadRecords, type HistoryRecord, type ThreadHistoryWindow } from "./lib/thread-history"
+import { latestAudioTranscripts } from "./lib/history-payload"
 import { pendingResponseRecords, type ThreadResponseView } from "./lib/thread-response"
 import { newestBudgetRecordId } from "./lib/budget-stop"
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert"
@@ -296,6 +297,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   // only be reached one render later — React then throws #310 ("Rendered more hooks
   // than during the previous render") and the column dies instead of opening.
   const inFlightCalls = useMemo(() => inFlightCallIds(running ? durableRecords : []), [durableRecords, running])
+  const audioTranscripts = useMemo(() => latestAudioTranscripts(durableRecords), [durableRecords])
   // An owned Thread is the controller's whole record; a source hands over a summary. Only the
   // owner's row is mirrored back to the host — a reader must not hand somebody else's Thread to
   // the chrome that renders this account's own.
@@ -368,7 +370,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
     submitInput([clip])
   }
   const hasHistory = durableRecords.some((record) => record.kind !== "activity")
-  const action = composerAction(input, attachments.images.length + files.files.length, running)
+  const action = composerAction(input, attachments.images.length + audio.audios.length + files.files.length, running)
   return <section className={threadRootClass(className)}>
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
       {headerLeading}
@@ -411,7 +413,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
           <MessageScrollerContent spacerClassName="hidden" className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-6">
             {history.isLoading && <div className="flex flex-col gap-3"><Skeleton className="h-18" /><Skeleton className="ml-auto h-18 w-4/5" /></div>}
             {history.error && <RequestError error={history.error} onRetry={() => void history.refetch()} />}
-            <ThreadHistory records={records} language={language} minimal={minimal} running={running} renderRecord={(record) => renderRecord ? renderRecord(record, { inFlight: recordInFlight(record, inFlightCalls) }) : <HistoryMessage language={language} record={record} workers={workers} manuals={manuals} inFlight={recordInFlight(record, inFlightCalls)} loadAudio={loadAudio} onRaiseBudget={writable && record.id === actionableBudgetRecordId && !running ? (addedUsdNanos: number) => raiseBudget.mutate(addedUsdNanos) : undefined} raisingBudget={raiseBudget.isPending} />} />
+            <ThreadHistory records={records} language={language} minimal={minimal} running={running} renderRecord={(record) => renderRecord ? renderRecord(record, { inFlight: recordInFlight(record, inFlightCalls) }) : <HistoryMessage language={language} record={record} workers={workers} manuals={manuals} inFlight={recordInFlight(record, inFlightCalls)} loadAudio={loadAudio} audioTranscripts={audioTranscripts} threadRunning={running} onRaiseBudget={writable && record.id === actionableBudgetRecordId && !running ? (addedUsdNanos: number) => raiseBudget.mutate(addedUsdNanos) : undefined} raisingBudget={raiseBudget.isPending} />} />
             {!history.isLoading && !history.error && durableRecords.length === 0 && <div className="py-12 text-center text-sm text-muted-foreground">{t("noHistory")}</div>}
             {liveResponse.data && <SafetyBufferingAlert language={language} view={liveResponse.data} running={current.status === "running"} />}
             {running && <MessageScrollerItem><div role="status"><ThreadStatusBadge status={current.display_status} runningSummary={current.running_summary} language={language} /></div></MessageScrollerItem>}

@@ -185,7 +185,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 70;
+const USER_SCHEMA_VERSION: i64 = 71;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -692,17 +692,31 @@ fn input_audio_data(audio: &str) -> Result<(&'static str, &str), ApiError> {
     Ok((media_type, data))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedAudioTranscript {
+    transcript: String,
+    model: String,
+    updated_at: i64,
+}
+
+fn input_has_audio(input: &Value) -> bool {
+    input
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("type").and_then(Value::as_str) == Some("input_audio"))
+        })
+}
+
 /// Moves a fresh input item's audio attachments into the object store, leaving
-/// `audio_ref` parts behind, and returns what was stored - reference, media
-/// type and bytes - so the caller can run the first transcription pass.
-fn externalize_input_audio(
-    data_dir: &Path,
-    input: &mut Value,
-) -> Result<Vec<(String, String, Vec<u8>)>, ApiError> {
+/// `audio_ref` parts behind so history records never embed raw audio bytes.
+fn externalize_input_audio(data_dir: &Path, input: &mut Value) -> Result<usize, ApiError> {
     let Some(content) = input.get_mut("content").and_then(Value::as_array_mut) else {
-        return Ok(Vec::new());
+        return Ok(0);
     };
-    let mut stored = Vec::new();
+    let mut count = 0;
     for part in content.iter_mut() {
         if part.get("type").and_then(Value::as_str) != Some("input_audio") {
             continue;
@@ -719,9 +733,179 @@ fn externalize_input_audio(
             "audio_ref": object,
             "media_type": media_type,
         });
-        stored.push((object, media_type.to_owned(), bytes));
+        count += 1;
     }
-    Ok(stored)
+    Ok(count)
+}
+
+/// Persists the latest successful transcript for one content-addressed audio object.
+fn save_audio_transcript(
+    connection: &Connection,
+    reference: &str,
+    transcript: &str,
+    model: &str,
+    updated_at: i64,
+) -> Result<(), ApiError> {
+    connection.execute(
+        "INSERT INTO audio_transcripts(audio_ref,transcript,model,updated_at)
+         VALUES(?,?,?,?)
+         ON CONFLICT(audio_ref) DO UPDATE SET
+           transcript=excluded.transcript,
+           model=excluded.model,
+           updated_at=excluded.updated_at",
+        params![reference, transcript, model, updated_at],
+    )?;
+    Ok(())
+}
+
+/// Loads the latest cached transcript for each referenced audio object hash.
+fn load_audio_transcripts(
+    connection: &Connection,
+    references: &[String],
+) -> Result<HashMap<String, CachedAudioTranscript>, ApiError> {
+    if references.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", references.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT audio_ref,transcript,model,updated_at FROM audio_transcripts WHERE audio_ref IN ({placeholders})"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(references.iter()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            CachedAudioTranscript {
+                transcript: row.get(1)?,
+                model: row.get(2)?,
+                updated_at: row.get(3)?,
+            },
+        ))
+    })?;
+    let mut transcripts = HashMap::with_capacity(references.len());
+    for row in rows {
+        let (reference, cached) = row?;
+        transcripts.insert(reference, cached);
+    }
+    Ok(transcripts)
+}
+
+/// Latest failed automatic-transcription message per audio hash in one Thread.
+/// Only consulted for clips that still have no cached transcript.
+fn load_failed_audio_transcriptions(
+    connection: &Connection,
+    thread_id: &str,
+    references: &[String],
+) -> Result<HashMap<String, String>, ApiError> {
+    if references.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let wanted: HashSet<&str> = references.iter().map(String::as_str).collect();
+    let mut statement = connection.prepare(
+        "SELECT payload FROM history_records
+         WHERE thread_id=? AND kind='activity'
+           AND json_extract(payload,'$.type')='audio_transcription'
+           AND json_extract(payload,'$.status')='failed'
+         ORDER BY id DESC",
+    )?;
+    let rows = statement.query_map([thread_id], |row| row.get::<_, String>(0))?;
+    let mut failed = HashMap::new();
+    for row in rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&row?) else {
+            continue;
+        };
+        let Some(reference) = payload.get("audio_ref").and_then(Value::as_str) else {
+            continue;
+        };
+        if !wanted.contains(reference) || failed.contains_key(reference) {
+            continue;
+        }
+        if let Some(error) = payload.get("error").and_then(Value::as_str) {
+            failed.insert(reference.to_owned(), error.to_owned());
+        }
+    }
+    Ok(failed)
+}
+
+fn collect_input_audio_refs<'a>(items: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    for item in items {
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) != Some("input_audio") {
+                continue;
+            }
+            let Some(reference) = part.get("audio_ref").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen.insert(reference.to_owned()) {
+                refs.push(reference.to_owned());
+            }
+        }
+    }
+    refs
+}
+
+/// Attaches the latest cached transcript onto every `input_audio` part returned
+/// by history APIs so the Thread UI always renders the most recent transcription.
+fn attach_audio_transcripts(
+    connection: &Connection,
+    records: &mut [HistoryRecord],
+) -> Result<(), ApiError> {
+    let refs = collect_input_audio_refs(
+        records
+            .iter()
+            .filter(|record| record.kind == "input")
+            .map(|record| &record.payload),
+    );
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let cached = load_audio_transcripts(connection, &refs)?;
+    if cached.is_empty() {
+        return Ok(());
+    }
+    for record in records.iter_mut().filter(|record| record.kind == "input") {
+        let Some(parts) = record
+            .payload
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let Some(object) = part.as_object_mut() else {
+                continue;
+            };
+            if object.get("type").and_then(Value::as_str) != Some("input_audio") {
+                continue;
+            }
+            let Some(reference) = object
+                .get("audio_ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(entry) = cached.get(&reference) else {
+                continue;
+            };
+            object.insert(
+                "transcript".to_owned(),
+                Value::String(entry.transcript.clone()),
+            );
+            object.insert(
+                "transcript_model".to_owned(),
+                Value::String(entry.model.clone()),
+            );
+            object.insert("transcript_updated_at".to_owned(), json!(entry.updated_at));
+        }
+    }
+    Ok(())
 }
 
 /// The speech-to-text model a Thread runs with; `None` keeps audio input off.
@@ -828,73 +1012,223 @@ fn truncate_chars(value: &str, limit: usize) -> String {
     }
 }
 
-/// Stores the audio attachments of one fresh input item and runs the first
-/// transcription pass with the effective model, appending one text part per
-/// attachment that carries the reference and the provisional transcript. A
-/// failed first pass still names the reference, so the model can retry through
-/// `normai_audio_transcription` with vocabulary hints.
-async fn prepare_input_audio(
-    state: &AppState,
-    user: &User,
-    audio_model: Option<String>,
+/// Validates audio configuration and stores raw clips in the content-addressed
+/// object store without waiting for speech-to-text, so voice sends return
+/// immediately and transcription runs inside the Thread turn.
+fn stage_input_audio(
+    data_dir: &Path,
+    audio_model: Option<&str>,
     item: &mut Value,
 ) -> Result<(), ApiError> {
-    let stored = externalize_input_audio(state.data_dir.as_path(), item)?;
-    if stored.is_empty() {
+    if !input_has_audio(item) {
         return Ok(());
     }
-    let Some(model) = audio_model else {
+    if audio_model.is_none() {
         return Err(ApiError::bad_request(
             "audio input needs a speech-to-text model: pick one from GET {upstream}/models?kind=sst in the settings first",
         ));
-    };
-    let upstream = user_db(state, user, false, |connection| {
-        upstreams::account(connection)
-    })
-    .await?
-    .ok_or_else(|| {
-        ApiError::conflict("connect Norm first: paste a consumer key in Personal settings")
-    })?;
-    for (object, media_type, bytes) in stored {
-        let note = match transcribe_audio(state, &upstream, bytes, &media_type, &model, None, None)
-            .await
-        {
-            Ok((text, _)) => format!(
-                "[audio attachment ref={object} type={media_type}] provisional transcript ({model}):\n{text}\nCall normai_audio_transcription with this ref and prompt/keywords to re-extract terms the first pass missed."
-            ),
-            Err(error) => format!(
-                "[audio attachment ref={object} type={media_type}] the provisional transcript failed ({}); call normai_audio_transcription with this ref and prompt/keywords to transcribe it.",
-                error.message
-            ),
+    }
+    externalize_input_audio(data_dir, item)?;
+    Ok(())
+}
+
+/// Finds audio attachments in the Thread's current replay window that have
+/// neither a cached transcript nor an automatic-transcription attempt recorded
+/// after their input record.
+fn pending_input_audios(
+    connection: &Connection,
+    thread_id: &str,
+    source_record_idx: i64,
+) -> Result<Vec<(String, String)>, ApiError> {
+    if request_superseded(connection, thread_id, source_record_idx)?
+        || load_thread(connection, thread_id)?.status != "running"
+    {
+        return Err(ApiError::cancelled());
+    }
+    let tail = latest_protocol_record_id(connection, thread_id)?;
+    let head = context_idx_head(connection, thread_id, tail)?;
+    let mut statement = connection.prepare(
+        "SELECT id,payload FROM history_records
+         WHERE thread_id=? AND id>=? AND id<=? AND kind='input'
+         ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map(params![thread_id, head, tail], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut attachments = Vec::new();
+    for (record_id, payload) in rows {
+        let Ok(item) = serde_json::from_str::<Value>(&payload) else {
+            continue;
         };
-        attach_audio_note(item, &object, note);
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            let Some(object) = part.as_object() else {
+                continue;
+            };
+            if object.get("type").and_then(Value::as_str) != Some("input_audio") {
+                continue;
+            }
+            if object
+                .get("provisional_note")
+                .and_then(Value::as_str)
+                .is_some()
+            {
+                continue;
+            }
+            let Some(reference) = object.get("audio_ref").and_then(Value::as_str) else {
+                continue;
+            };
+            let media_type = object
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("audio/webm");
+            attachments.push((record_id, reference.to_owned(), media_type.to_owned()));
+        }
+    }
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let min_record_id = attachments[0].0;
+    let unique_refs: Vec<String> = {
+        let mut seen = HashSet::new();
+        attachments
+            .iter()
+            .filter(|(_, reference, _)| seen.insert(reference.clone()))
+            .map(|(_, reference, _)| reference.clone())
+            .collect()
+    };
+    let cached = load_audio_transcripts(connection, &unique_refs)?;
+    let mut attempted_stmt = connection.prepare(
+        "SELECT json_extract(payload,'$.audio_ref'),MAX(id)
+         FROM history_records
+         WHERE thread_id=? AND id>? AND kind='activity'
+           AND json_extract(payload,'$.type')='audio_transcription'
+         GROUP BY json_extract(payload,'$.audio_ref')",
+    )?;
+    let attempted_rows = attempted_stmt.query_map(params![thread_id, min_record_id], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut attempted = HashMap::new();
+    for row in attempted_rows {
+        if let (Some(reference), activity_id) = row? {
+            attempted.insert(reference, activity_id);
+        }
+    }
+    let mut pending = Vec::new();
+    let mut queued = HashSet::new();
+    for (record_id, reference, media_type) in attachments {
+        if cached.contains_key(&reference) {
+            continue;
+        }
+        if attempted
+            .get(&reference)
+            .is_some_and(|&activity_id| activity_id > record_id)
+        {
+            continue;
+        }
+        if queued.insert(reference.clone()) {
+            pending.push((reference, media_type));
+        }
+    }
+    Ok(pending)
+}
+
+/// Runs first-pass transcription inside the background turn for any uncached
+/// audio clip in the replay window, caching successful text in `audio_transcripts`
+/// and recording a controller activity so live polling updates the Thread UI.
+async fn ensure_input_audio_transcribed(
+    state: &AppState,
+    user: &User,
+    thread: &ThreadView,
+    upstream: &Upstream,
+    source_record_idx: i64,
+    cancellation: &mut watch::Receiver<bool>,
+) -> Result<(), ApiError> {
+    let Some(model) = effective_audio_transcription_model(thread) else {
+        return Ok(());
+    };
+    let thread_id = thread.id.clone();
+    let pending = user_db(state, user, false, move |connection| {
+        pending_input_audios(connection, &thread_id, source_record_idx)
+    })
+    .await?;
+    for (reference, media_type) in pending {
+        if *cancellation.borrow() {
+            return Err(ApiError::cancelled());
+        }
+        let outcome = match objects::read(state.data_dir.as_path(), &reference) {
+            Ok(bytes) => tokio::select! {
+                result = transcribe_audio(state, upstream, bytes, &media_type, &model, None, None) => result,
+                _ = cancellation.changed() => return Err(ApiError::cancelled()),
+            },
+            Err(error) => Err(error),
+        };
+        if *cancellation.borrow() {
+            return Err(ApiError::cancelled());
+        }
+        let thread_id = thread.id.clone();
+        let reference_for_db = reference.clone();
+        let model_for_db = model.clone();
+        user_db(state, user, true, move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let timestamp = now();
+            let payload = match outcome {
+                Ok((text, _)) => {
+                    save_audio_transcript(
+                        &transaction,
+                        &reference_for_db,
+                        &text,
+                        &model_for_db,
+                        timestamp,
+                    )?;
+                    json!({
+                        "type": "audio_transcription",
+                        "audio_ref": reference_for_db,
+                        "status": "completed",
+                        "text": text,
+                        "model": model_for_db,
+                    })
+                }
+                Err(error) => json!({
+                    "type": "audio_transcription",
+                    "audio_ref": reference_for_db,
+                    "status": "failed",
+                    "error": error.message,
+                    "model": model_for_db,
+                }),
+            };
+            if !request_superseded(&transaction, &thread_id, source_record_idx)? {
+                persist_history_record(
+                    &transaction,
+                    HistoryRecordInsert {
+                        thread_id: &thread_id,
+                        kind: "activity",
+                        payload: &payload,
+                        created_at: timestamp,
+                    },
+                )?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+        .await?;
     }
     Ok(())
 }
 
-/// Keeps the first-pass transcript on the audio part itself. The stored input
-/// then stays exactly what the user sent - a clip plus any typed text - while
-/// `audio_protocol_item` still hands the model the same note it used to read
-/// from a separate text part.
-fn attach_audio_note(item: &mut Value, reference: &str, note: String) {
-    let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for part in parts.iter_mut() {
-        if part.get("audio_ref").and_then(Value::as_str) != Some(reference) {
-            continue;
-        }
-        if let Some(object) = part.as_object_mut() {
-            object.insert("provisional_note".to_owned(), Value::String(note));
-        }
-        return;
-    }
-}
-
 /// Rewrites audio attachment parts for the request: upstream models take no
-/// audio, so the part becomes a text note naming the reference (the
-/// provisional transcript is a separate part) and the bytes stay cold.
-fn audio_protocol_item(item: &mut Value) {
+/// audio, so the part becomes a text note carrying the latest cached transcript
+/// (or a legacy note / failure notice) while the raw bytes stay cold.
+fn audio_protocol_item(
+    item: &mut Value,
+    cached: &HashMap<String, CachedAudioTranscript>,
+    failed: &HashMap<String, String>,
+) {
     let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
         return;
     };
@@ -917,13 +1251,20 @@ fn audio_protocol_item(item: &mut Value) {
             .and_then(Value::as_str)
             .unwrap_or("audio")
             .to_owned();
-        // The provisional transcript rides along on the stored part; a part
-        // stored before that existed still gets the bare reference note.
-        let note = object
-            .get("provisional_note")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("[audio attachment ref={reference} type={media_type}]"));
+        let note = if let Some(entry) = cached.get(&reference) {
+            format!(
+                "[audio attachment ref={reference} type={media_type}] provisional transcript ({}):\n{}\nCall normai_audio_transcription with this ref and prompt/keywords to re-extract terms the first pass missed.",
+                entry.model, entry.transcript
+            )
+        } else if let Some(legacy) = object.get("provisional_note").and_then(Value::as_str) {
+            legacy.to_owned()
+        } else if let Some(error) = failed.get(&reference) {
+            format!(
+                "[audio attachment ref={reference} type={media_type}] the provisional transcript failed ({error}); call normai_audio_transcription with this ref and prompt/keywords to transcribe it."
+            )
+        } else {
+            format!("[audio attachment ref={reference} type={media_type}]")
+        };
         *part = json!({"type":"input_text","text":note});
     }
 }
@@ -1056,6 +1397,19 @@ async fn audio_transcription_tool_output(
         Ok(result) => result,
         Err(error) => return Ok(json!({"error": error.message})),
     };
+    let reference_for_cache = reference.clone();
+    let text_for_cache = text.clone();
+    let model_for_cache = model.clone();
+    user_db(state, user, false, move |connection| {
+        save_audio_transcript(
+            connection,
+            &reference_for_cache,
+            &text_for_cache,
+            &model_for_cache,
+            now(),
+        )
+    })
+    .await?;
     Ok(json!({
         "status": "completed",
         "text": text,
@@ -1901,6 +2255,13 @@ CREATE TABLE IF NOT EXISTS manuals (
   sort_key TEXT NOT NULL DEFAULT '',
   trashed_at INTEGER,
   locked INTEGER NOT NULL DEFAULT 0
+);
+-- Latest successful speech-to-text transcript per stored audio object hash.
+CREATE TABLE IF NOT EXISTS audio_transcripts (
+  audio_ref TEXT PRIMARY KEY,
+  transcript TEXT NOT NULL,
+  model TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
 );
 "#;
 
@@ -5817,7 +6178,11 @@ async fn start_thread(
             .await?
         }
     };
-    prepare_input_audio(&state, &identity.user, audio_model, &mut message).await?;
+    stage_input_audio(
+        state.data_dir.as_path(),
+        audio_model.as_deref(),
+        &mut message,
+    )?;
     let model = model_id(input.model)?;
     let reasoning_effort = reasoning_effort(input.reasoning_effort)?;
     let thread = create_thread_for(
@@ -6210,6 +6575,7 @@ fn load_history(
     for record in &mut records {
         materialize_media(data_dir, &mut record.payload)?;
     }
+    attach_audio_transcripts(connection, &mut records)?;
     mark_screenshot_records(connection, id, &mut records)?;
     Ok(records)
 }
@@ -6279,6 +6645,7 @@ fn thread_history_tail(
     for record in &mut records {
         materialize_media(data_dir, &mut record.payload)?;
     }
+    attach_audio_transcripts(connection, &mut records)?;
     mark_screenshot_records(connection, id, &mut records)?;
     let has_older: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND id<?)",
@@ -6319,6 +6686,7 @@ fn thread_history_older_page(
     for record in &mut records {
         materialize_media(data_dir, &mut record.payload)?;
     }
+    attach_audio_transcripts(connection, &mut records)?;
     mark_screenshot_records(connection, id, &mut records)?;
     let has_older: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND id<?)",
@@ -6425,13 +6793,11 @@ async fn thread_input(
         move |connection| load_thread(connection, &id)
     })
     .await?;
-    prepare_input_audio(
-        &state,
-        &identity.user,
-        thread.audio_transcription_model.clone(),
+    stage_input_audio(
+        state.data_dir.as_path(),
+        thread.audio_transcription_model.as_deref(),
         &mut input,
-    )
-    .await?;
+    )?;
     Ok(Json(
         enqueue_request(state, identity.user, id, input).await?,
     ))
@@ -8092,10 +8458,27 @@ fn load_protocol_items(
         let screenshots = screenshot_output_record_ids(connection, thread_id)?;
         reinjected_screenshot_ids(&ordered_ids, &screenshots)
     };
-    let mut records = Vec::with_capacity(rows.len());
+    let mut parsed = Vec::with_capacity(rows.len());
     for (id, created_at, kind, payload) in rows {
-        let mut item: Value =
+        let item: Value =
             serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        parsed.push((id, created_at, kind, item));
+    }
+    let audio_refs = collect_input_audio_refs(
+        parsed
+            .iter()
+            .filter(|(_, _, kind, _)| kind == "input")
+            .map(|(_, _, _, item)| item),
+    );
+    let cached_transcripts = load_audio_transcripts(connection, &audio_refs)?;
+    let uncached_refs: Vec<String> = audio_refs
+        .into_iter()
+        .filter(|reference| !cached_transcripts.contains_key(reference))
+        .collect();
+    let failed_transcriptions =
+        load_failed_audio_transcriptions(connection, thread_id, &uncached_refs)?;
+    let mut records = Vec::with_capacity(parsed.len());
+    for (id, created_at, kind, mut item) in parsed {
         if let Some(notice) = manual_loads::notice_message(&item) {
             item = notice;
         }
@@ -8110,7 +8493,7 @@ fn load_protocol_items(
         } else {
             context_protocol_item(&mut item);
         }
-        audio_protocol_item(&mut item);
+        audio_protocol_item(&mut item, &cached_transcripts, &failed_transcriptions);
         materialize_media(data_dir, &mut item)?;
         degrade_unreplayable_media(data_dir, &mut item)?;
         records.push((id, created_at, kind, item));
@@ -8579,6 +8962,22 @@ async fn request_agent(
     // or through a call a restart left unanswered. It is spent by the next
     // compile, which is the only place the source range is known to be current.
     let mut pending_compaction = false;
+    state
+        .set_phase(user, &thread.id, source_record_idx, Phase::Kernel)
+        .await;
+    if *cancellation.borrow() {
+        return Err((thread.clone(), Box::new(ApiError::cancelled())));
+    }
+    ensure_input_audio_transcribed(
+        state,
+        user,
+        thread,
+        upstream,
+        source_record_idx,
+        cancellation,
+    )
+    .await
+    .map_err(|e| (thread.clone(), Box::new(e)))?;
     loop {
         state
             .set_phase(user, &thread.id, source_record_idx, Phase::Kernel)
@@ -12544,24 +12943,35 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn the_provisional_transcript_stays_on_the_audio_part() {
+    fn cached_transcript_overrides_legacy_provisional_note_for_the_model() {
         let reference = "c".repeat(64);
         let mut item = json!({
             "role": "user",
-            "content": [
-                {"type": "input_audio", "audio_ref": reference, "media_type": "audio/webm"},
-                {"type": "input_text", "text": "听一下"}
-            ]
+            "content": [{
+                "type": "input_audio",
+                "audio_ref": reference,
+                "media_type": "audio/webm",
+                "provisional_note": "stale first pass"
+            }]
         });
-        attach_audio_note(&mut item, &reference, "provisional note".to_owned());
-        let content = item["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2, "the note must not add a text part");
-        assert_eq!(content[0]["provisional_note"], "provisional note");
-        assert_eq!(content[1]["text"], "听一下");
+        let cached = HashMap::from([(
+            reference.clone(),
+            CachedAudioTranscript {
+                transcript: "corrected latest transcript".to_owned(),
+                model: "whisper-1".to_owned(),
+                updated_at: 100,
+            },
+        )]);
+        audio_protocol_item(&mut item, &cached, &HashMap::new());
+        assert_eq!(item["content"][0]["type"], "input_text");
+        let text = item["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("corrected latest transcript"));
+        assert!(text.contains("whisper-1"));
+        assert!(!text.contains("stale first pass"));
     }
 
     #[test]
-    fn the_model_still_reads_the_provisional_transcript() {
+    fn the_model_still_reads_legacy_provisional_transcript() {
         let reference = "d".repeat(64);
         let mut item = json!({
             "role": "user",
@@ -12572,7 +12982,7 @@ mod tests {
                 "provisional_note": "provisional note"
             }]
         });
-        audio_protocol_item(&mut item);
+        audio_protocol_item(&mut item, &HashMap::new(), &HashMap::new());
         assert_eq!(item["content"][0]["type"], "input_text");
         assert_eq!(item["content"][0]["text"], "provisional note");
     }
@@ -12584,7 +12994,7 @@ mod tests {
             "role": "user",
             "content": [{"type": "input_audio", "audio_ref": reference, "media_type": "audio/webm"}]
         });
-        audio_protocol_item(&mut item);
+        audio_protocol_item(&mut item, &HashMap::new(), &HashMap::new());
         assert_eq!(
             item["content"][0]["text"],
             format!("[audio attachment ref={reference} type=audio/webm]")
@@ -16715,5 +17125,418 @@ mod transcription_rejection_tests {
                 "x".repeat(MAX_TRANSCRIPTION_DETAIL_CHARS)
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod audio_transcript_cache_tests {
+    use super::tests::{insert_upstream, test_state};
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct MockUpstreamState {
+        stt_gate: Option<Arc<Notify>>,
+        stt_started: Arc<Notify>,
+        stt_calls: AtomicUsize,
+        stt_reply: Mutex<Result<String, (StatusCode, String)>>,
+        responses_inputs: Mutex<Vec<Value>>,
+    }
+
+    async fn spawn_mock_upstream(
+        gate: Option<Arc<Notify>>,
+        initial_text: &str,
+    ) -> (String, Arc<MockUpstreamState>) {
+        let state = Arc::new(MockUpstreamState {
+            stt_gate: gate,
+            stt_started: Arc::new(Notify::new()),
+            stt_calls: AtomicUsize::new(0),
+            stt_reply: Mutex::new(Ok(initial_text.to_owned())),
+            responses_inputs: Mutex::new(Vec::new()),
+        });
+        let router = Router::new()
+            .route(
+                "/v1/audio/transcriptions",
+                post({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let state = Arc::clone(&state);
+                        async move {
+                            state.stt_calls.fetch_add(1, Ordering::SeqCst);
+                            state.stt_started.notify_waiters();
+                            if let Some(gate) = &state.stt_gate {
+                                gate.notified().await;
+                            }
+                            let reply = state.stt_reply.lock().await.clone();
+                            match reply {
+                                Ok(text) => {
+                                    (StatusCode::OK, Json(json!({ "text": text }))).into_response()
+                                }
+                                Err((status, message)) => {
+                                    (status, Json(json!({ "error": { "message": message } })))
+                                        .into_response()
+                                }
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post({
+                    let state = Arc::clone(&state);
+                    move |Json(body): Json<Value>| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            state.responses_inputs.lock().await.push(body);
+                            let completed = json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_audio_test",
+                                    "status": "completed",
+                                    "output": [{
+                                        "id": "msg_audio_test",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "status": "completed",
+                                        "content": [{"type": "output_text", "text": "收到"}]
+                                    }],
+                                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                                }
+                            });
+                            let sse = format!("event: response.completed\ndata: {completed}\n\n");
+                            (
+                                [(
+                                    axum::http::header::CONTENT_TYPE,
+                                    "text/event-stream".to_owned(),
+                                )],
+                                sse,
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}/v1"), state)
+    }
+
+    fn audio_thread_input(model: Option<&str>) -> CreateThreadInput {
+        CreateThreadInput {
+            title: Some("Voice Test".to_owned()),
+            external_ref: None,
+            model: None,
+            reasoning_effort: None,
+            service_tier_fast: None,
+            initial_manual_ids: None,
+            context_budget_tokens: None,
+            minimal_mode: None,
+            image_generation_model: None,
+            max_loaded_manuals: None,
+            audio_transcription_model: model.map(str::to_owned),
+            search_model: None,
+            budget_usd_nanos: None,
+            preset: None,
+        }
+    }
+
+    fn caller(user: &User) -> axum::Extension<Caller> {
+        axum::Extension(Caller {
+            user: user.clone(),
+            credential: Credential::Session {
+                bearer: "audio-test-token".into(),
+            },
+        })
+    }
+
+    async fn wait_for_idle(state: &AppState, user: &User, thread_id: &str) {
+        for _ in 0..100 {
+            let thread = read_thread_for(state, user, thread_id.to_owned())
+                .await
+                .unwrap();
+            if thread.status != "running" {
+                assert_eq!(thread.status, "idle", "thread failed unexpectedly");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("thread did not settle to idle");
+    }
+
+    #[tokio::test]
+    async fn voice_send_returns_immediately_caches_transcript_and_updates_on_retranscription() {
+        let (_root, state) = test_state();
+        let user = user_for_subject(&state, "audio-fast-send").unwrap();
+        let gate = Arc::new(Notify::new());
+        let (base_url, mock) = spawn_mock_upstream(Some(Arc::clone(&gate)), "初版西比翁转写").await;
+        insert_upstream(&state, &user, "norm", &base_url).await;
+
+        let thread = create_thread_for(
+            &state,
+            &user,
+            audio_thread_input(Some("whisper-1")),
+            ThreadOrigin::Web,
+        )
+        .await
+        .unwrap();
+
+        let voice_url = "data:audio/webm;base64,T2dnUw==";
+        let expected_ref = hex::encode(Sha256::digest(b"OggS"));
+
+        // 1. Sending returns immediately even though `/audio/transcriptions` is blocked on `gate`.
+        let ack = tokio::time::timeout(
+            Duration::from_secs(2),
+            thread_input(
+                State(state.clone()),
+                caller(&user),
+                AxumPath(thread.id.clone()),
+                Json(InputRequest {
+                    input: String::new(),
+                    images: Vec::new(),
+                    audios: vec![voice_url.to_owned()],
+                }),
+            ),
+        )
+        .await
+        .expect("voice send must return immediately without waiting for transcription")
+        .unwrap()
+        .0;
+        assert_eq!(ack.status, "accepted");
+
+        // History immediately holds the staged input record with `audio_ref` and no transcript yet.
+        let initial_history = history_for(&state, &user, thread.id.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(initial_history.len(), 1);
+        assert_eq!(
+            initial_history[0].payload["content"][0]["audio_ref"],
+            expected_ref
+        );
+        assert!(
+            initial_history[0].payload["content"][0]
+                .get("transcript")
+                .is_none()
+        );
+
+        // Wait until the background turn reaches STT, then release the gate.
+        tokio::time::timeout(Duration::from_secs(2), mock.stt_started.notified())
+            .await
+            .expect("background turn should start transcription");
+        gate.notify_waiters();
+        wait_for_idle(&state, &user, &thread.id).await;
+
+        assert_eq!(mock.stt_calls.load(Ordering::SeqCst), 1);
+
+        // History & window endpoints now enrich `input_audio` with the cached transcript,
+        // and an `audio_transcription` controller activity was recorded for live polling.
+        let settled_history = history_for(&state, &user, thread.id.clone(), 0)
+            .await
+            .unwrap();
+        let input_part = &settled_history[0].payload["content"][0];
+        assert_eq!(input_part["transcript"], "初版西比翁转写");
+        assert_eq!(input_part["transcript_model"], "whisper-1");
+        assert!(input_part["transcript_updated_at"].as_i64().is_some());
+        assert!(settled_history.iter().any(|record| {
+            record.kind == "activity"
+                && record.payload["type"] == "audio_transcription"
+                && record.payload["status"] == "completed"
+                && record.payload["audio_ref"] == expected_ref
+                && record.payload["text"] == "初版西比翁转写"
+        }));
+
+        let window = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery { before: None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            window.records[0].payload["content"][0]["transcript"],
+            "初版西比翁转写"
+        );
+
+        // The model received the transcribed text in its inference request.
+        let sent_inputs = mock.responses_inputs.lock().await;
+        assert_eq!(sent_inputs.len(), 1);
+        let first_user_text = sent_inputs[0]["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(first_user_text.contains("初版西比翁转写"));
+        drop(sent_inputs);
+
+        // 2. Sending identical bytes in a second Thread reuses the cache with ZERO extra STT calls.
+        let second = create_thread_for(
+            &state,
+            &user,
+            audio_thread_input(Some("whisper-1")),
+            ThreadOrigin::Web,
+        )
+        .await
+        .unwrap();
+        let _ = thread_input(
+            State(state.clone()),
+            caller(&user),
+            AxumPath(second.id.clone()),
+            Json(InputRequest {
+                input: String::new(),
+                images: Vec::new(),
+                audios: vec![voice_url.to_owned()],
+            }),
+        )
+        .await
+        .unwrap();
+        wait_for_idle(&state, &user, &second.id).await;
+        assert_eq!(
+            mock.stt_calls.load(Ordering::SeqCst),
+            1,
+            "cache hit must skip first-pass transcription"
+        );
+        let second_history = history_for(&state, &user, second.id.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            second_history[0].payload["content"][0]["transcript"],
+            "初版西比翁转写"
+        );
+
+        // 3. Re-transcribing via `normai_audio_transcription` updates the per-audio cache.
+        *mock.stt_reply.lock().await = Ok("修正后的 Cybion 转写".to_owned());
+        let tool_task = tokio::spawn({
+            let state = state.clone();
+            let user = user.clone();
+            let thread = thread.clone();
+            let args = json!({
+                "audio_ref": expected_ref,
+                "keywords": ["Cybion"],
+                "model": "gpt-4o-transcribe"
+            })
+            .to_string();
+            async move { audio_transcription_tool_output(&state, &user, &thread, &args).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), mock.stt_started.notified())
+            .await
+            .unwrap();
+        gate.notify_waiters();
+        let tool_result = tool_task.await.unwrap().unwrap();
+        assert_eq!(tool_result["status"], "completed");
+        assert_eq!(tool_result["text"], "修正后的 Cybion 转写");
+
+        let refreshed = history_for(&state, &user, thread.id.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed[0].payload["content"][0]["transcript"],
+            "修正后的 Cybion 转写"
+        );
+        assert_eq!(
+            refreshed[0].payload["content"][0]["transcript_model"],
+            "gpt-4o-transcribe"
+        );
+
+        // 4. A failed re-transcription must preserve the last successful cached transcript.
+        *mock.stt_reply.lock().await =
+            Err((StatusCode::SERVICE_UNAVAILABLE, "overloaded".to_owned()));
+        let failed_task = tokio::spawn({
+            let state = state.clone();
+            let user = user.clone();
+            let thread = thread.clone();
+            let args = json!({ "audio_ref": expected_ref }).to_string();
+            async move { audio_transcription_tool_output(&state, &user, &thread, &args).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), mock.stt_started.notified())
+            .await
+            .unwrap();
+        gate.notify_waiters();
+        let failed_result = failed_task.await.unwrap().unwrap();
+        assert!(failed_result.get("error").is_some());
+
+        let after_failure = history_for(&state, &user, thread.id.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_failure[0].payload["content"][0]["transcript"],
+            "修正后的 Cybion 转写"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_thread_stages_voice_immediately_and_requires_stt_model() {
+        let (_root, state) = test_state();
+        let user = user_for_subject(&state, "audio-start-thread").unwrap();
+        let gate = Arc::new(Notify::new());
+        let (base_url, mock) = spawn_mock_upstream(Some(Arc::clone(&gate)), "新线程语音").await;
+        insert_upstream(&state, &user, "norm", &base_url).await;
+
+        let voice_url = "data:audio/webm;base64,UkVDRw==";
+
+        // Without an STT model, audio input is rejected immediately.
+        let rejected = start_thread(
+            State(state.clone()),
+            caller(&user),
+            Json(StartThreadInput {
+                input: String::new(),
+                images: Vec::new(),
+                audios: vec![voice_url.to_owned()],
+                model: DEFAULT_MODEL.to_owned(),
+                reasoning_effort: "medium".to_owned(),
+                service_tier_fast: false,
+                initial_manual_ids: None,
+                context_budget_tokens: None,
+                minimal_mode: None,
+                image_generation_model: None,
+                max_loaded_manuals: None,
+                audio_transcription_model: None,
+                search_model: None,
+                budget_usd_nanos: None,
+                preset: None,
+            }),
+        )
+        .await;
+        assert!(rejected.is_err());
+
+        // With an STT model, start_thread returns accepted immediately while STT is blocked.
+        let ack = tokio::time::timeout(
+            Duration::from_secs(2),
+            start_thread(
+                State(state.clone()),
+                caller(&user),
+                Json(StartThreadInput {
+                    input: String::new(),
+                    images: Vec::new(),
+                    audios: vec![voice_url.to_owned()],
+                    model: DEFAULT_MODEL.to_owned(),
+                    reasoning_effort: "medium".to_owned(),
+                    service_tier_fast: false,
+                    initial_manual_ids: None,
+                    context_budget_tokens: None,
+                    minimal_mode: None,
+                    image_generation_model: None,
+                    max_loaded_manuals: None,
+                    audio_transcription_model: Some("whisper-1".to_owned()),
+                    search_model: None,
+                    budget_usd_nanos: None,
+                    preset: None,
+                }),
+            ),
+        )
+        .await
+        .expect("start_thread must return immediately without waiting for STT")
+        .unwrap()
+        .0;
+        assert_eq!(ack.status, "accepted");
+
+        tokio::time::timeout(Duration::from_secs(2), mock.stt_started.notified())
+            .await
+            .unwrap();
+        gate.notify_waiters();
+        wait_for_idle(&state, &user, &ack.thread_id).await;
+
+        let history = history_for(&state, &user, ack.thread_id, 0).await.unwrap();
+        assert_eq!(history[0].payload["content"][0]["transcript"], "新线程语音");
     }
 }

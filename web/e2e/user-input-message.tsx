@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client"
 import { Message, MessageContent } from "../src/components/ui/message"
 import "../src/styles.css"
 import { UserInputMessage } from "@zccz14/cybion-components/internal"
+import { latestAudioTranscripts } from "@zccz14/cybion-components/logic"
 
 function tinyPng() {
   const canvas = document.createElement("canvas")
@@ -26,6 +27,15 @@ const longInput = `请把 DeepSeek-LB 迁成 NormAI 仓内的开源插件 \`plug
 
 const longTranscript = `这段转写没有标点也没有空格可以借助其中夹着 https://deepseek-internal-lb.us-east-1.ntnl.internal:8443/v1/chat/completions?model=deepseek-v4.1-flash 这样的地址以及 DEEPSEEK_LB_UPSTREAM_BASE_URL 这种不该把字幕撑宽的名字`
 const audioNote = `[audio attachment ref=${"0123456789abcdef".repeat(4)} type=audio/webm] provisional transcript (whisper-1):\n${longTranscript}\nCall normai_audio_transcription`
+const pendingAudioRef = "1".repeat(64)
+const updatedAudioRef = "2".repeat(64)
+const failedAudioRef = "3".repeat(64)
+const liveAudioTranscripts = latestAudioTranscripts([
+  { kind: "activity", created_at: 100, payload: { type: "audio_transcription", audio_ref: updatedAudioRef, status: "completed", text: "旧版西比翁转写", model: "whisper-1" } },
+  { kind: "response_output", created_at: 101, payload: { type: "function_call", call_id: "call_retranscribe", name: "normai_audio_transcription", arguments: JSON.stringify({ audio_ref: updatedAudioRef, keywords: ["Cybion"] }) } },
+  { kind: "tool_output", created_at: 102, payload: { type: "function_call_output", call_id: "call_retranscribe", output: JSON.stringify({ status: "completed", text: "最新缓存转写：请帮我把 Cybion 语音消息改成立即发送。", model: "gpt-4o-transcribe" }) } },
+  { kind: "activity", created_at: 103, payload: { type: "audio_transcription", audio_ref: failedAudioRef, status: "failed", error: "HTTP 503", model: "whisper-1" } },
+])
 
 function Fixture() {
   const [language, setLanguage] = useState<"zh" | "en">("zh")
@@ -51,6 +61,21 @@ function Fixture() {
       <UserInputMessage language={language} payload={{ role: "user", content: [
         { type: "input_audio", audio_url: "data:audio/webm;base64,AAAA", media_type: "audio/webm", provisional_note: audioNote },
       ] }} footer="#16 · 2026-01-02 12:34:56" />
+    </MessageContent></Message>
+    <Message align="end"><MessageContent>
+      <UserInputMessage language={language} threadRunning={true} payload={{ role: "user", content: [
+        { type: "input_audio", audio_ref: pendingAudioRef, media_type: "audio/webm" },
+      ] }} footer="#17 · 2026-01-02 12:34:57" />
+    </MessageContent></Message>
+    <Message align="end"><MessageContent>
+      <UserInputMessage language={language} audioTranscripts={liveAudioTranscripts} payload={{ role: "user", content: [
+        { type: "input_audio", audio_ref: updatedAudioRef, media_type: "audio/webm", transcript: "旧版西比翁转写", transcript_model: "whisper-1", transcript_updated_at: 100 },
+      ] }} footer="#18 · 2026-01-02 12:34:58" />
+    </MessageContent></Message>
+    <Message align="end"><MessageContent>
+      <UserInputMessage language={language} audioTranscripts={liveAudioTranscripts} threadRunning={true} payload={{ role: "user", content: [
+        { type: "input_audio", audio_ref: failedAudioRef, media_type: "audio/webm" },
+      ] }} footer="#19 · 2026-01-02 12:34:59" />
     </MessageContent></Message>
   </main>
 }

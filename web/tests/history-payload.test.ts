@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { historyPayloadText } from "@zccz14/cybion-components/logic"
-import { bashCallCountdown, bashFunctionCall, browserControlFunctionCall, computerUseFunctionCall, cybionToolFunctionCall, imageGenerationFunctionCall, userInputView, viewImageFunctionCall, webSearchFunctionCall } from "@zccz14/cybion-components/logic"
+import { bashCallCountdown, bashFunctionCall, browserControlFunctionCall, computerUseFunctionCall, cybionToolFunctionCall, imageGenerationFunctionCall, latestAudioTranscripts, resolveUserInputAudio, userInputView, viewImageFunctionCall, webSearchFunctionCall } from "@zccz14/cybion-components/logic"
 
 test("conversation text is derived from stored protocol payloads", () => {
   for (const [payload, expected] of [
@@ -69,7 +69,7 @@ test("user input splits typed text from pasted images and voice clips", () => {
   const png = "data:image/png;base64,AAAA"
   const jpeg = "data:image/jpeg;base64,BBBB"
   const voice = "data:audio/webm;base64,CCCC"
-  const silent = { transcript: null, transcriptModel: null }
+  const silent = { transcript: null, transcriptModel: null, transcriptUpdatedAt: null, transcriptFailed: false }
   assert.deepEqual(
     userInputView({ role: "user", content: [{ type: "input_text", text: "这个报错怎么回事？" }, { type: "input_image", image_url: png }, { type: "input_image", image_url: jpeg }] }),
     { text: "这个报错怎么回事？", images: [png, jpeg], audios: [] },
@@ -91,12 +91,17 @@ test("user input splits typed text from pasted images and voice clips", () => {
   const note = `[audio attachment ref=${reference} type=audio/webm] provisional transcript (${model}):\n你好，听得到吗\nCall normai_audio_transcription with this ref and prompt/keywords to re-extract terms the first pass missed.`
   assert.deepEqual(
     userInputView({ role: "user", content: [{ type: "input_audio", audio_ref: reference, media_type: "audio/webm", provisional_note: note }] }),
-    { text: "", images: [], audios: [{ audioUrl: null, audioRef: reference, mediaType: "audio/webm", transcript: "你好，听得到吗", transcriptModel: model }] },
+    { text: "", images: [], audios: [{ audioUrl: null, audioRef: reference, mediaType: "audio/webm", transcript: "你好，听得到吗", transcriptModel: model, transcriptUpdatedAt: null, transcriptFailed: false }] },
+  )
+  // Server-enriched cached transcripts override legacy provisional notes.
+  assert.deepEqual(
+    userInputView({ role: "user", content: [{ type: "input_audio", audio_ref: reference, media_type: "audio/webm", provisional_note: note, transcript: "修正后的字幕", transcript_model: "gpt-4o-transcribe", transcript_updated_at: 200 }] }),
+    { text: "", images: [], audios: [{ audioUrl: null, audioRef: reference, mediaType: "audio/webm", transcript: "修正后的字幕", transcriptModel: "gpt-4o-transcribe", transcriptUpdatedAt: 200, transcriptFailed: false }] },
   )
   // ...and older records keep the same note as its own text part.
   assert.deepEqual(
     userInputView({ role: "user", content: [{ type: "input_audio", audio_ref: reference, media_type: "audio/webm" }, { type: "input_text", text: note }] }),
-    { text: "", images: [], audios: [{ audioUrl: null, audioRef: reference, mediaType: "audio/webm", transcript: "你好，听得到吗", transcriptModel: model }] },
+    { text: "", images: [], audios: [{ audioUrl: null, audioRef: reference, mediaType: "audio/webm", transcript: "你好，听得到吗", transcriptModel: model, transcriptUpdatedAt: null, transcriptFailed: false }] },
   )
   // Stored history externalises the bytes: what comes back is a reference, and
   // the voice bar has to fetch the clip before it can play it.
@@ -105,12 +110,43 @@ test("user input splits typed text from pasted images and voice clips", () => {
     userInputView({ role: "user", content: [{ type: "input_audio", audio_ref: stored, media_type: "audio/webm" }] }),
     { text: "", images: [], audios: [{ audioUrl: null, audioRef: stored, mediaType: "audio/webm", ...silent }] },
   )
-  // A failed first pass leaves no subtitle behind.
+  // A failed legacy first pass marks transcriptFailed without a subtitle.
   assert.deepEqual(
     userInputView({ role: "user", content: [{ type: "input_audio", audio_ref: stored, media_type: "audio/webm", provisional_note: `[audio attachment ref=${stored} type=audio/webm] the provisional transcript failed (HTTP 500); call normai_audio_transcription with this ref and prompt/keywords to transcribe it.` }] }),
-    { text: "", images: [], audios: [{ audioUrl: null, audioRef: stored, mediaType: "audio/webm", ...silent }] },
+    { text: "", images: [], audios: [{ audioUrl: null, audioRef: stored, mediaType: "audio/webm", ...silent, transcriptFailed: true }] },
   )
   assert.deepEqual(userInputView(null), { text: "", images: [], audios: [] })
+})
+
+test("latestAudioTranscripts and resolveUserInputAudio track live updates and preserve newer cache", () => {
+  const ref = "f".repeat(64)
+  const pendingAudio = { audioUrl: null, audioRef: ref, mediaType: "audio/webm", transcript: null, transcriptModel: null, transcriptUpdatedAt: null, transcriptFailed: false }
+  assert.deepEqual(resolveUserInputAudio(pendingAudio, undefined, true), { status: "pending" })
+  assert.deepEqual(resolveUserInputAudio(pendingAudio, undefined, false), { status: "failed" })
+
+  const afterFailure = latestAudioTranscripts([
+    { kind: "activity", created_at: 100, payload: { type: "audio_transcription", audio_ref: ref, status: "failed", error: "HTTP 503", model: "whisper-1" } },
+  ])
+  assert.deepEqual(resolveUserInputAudio(pendingAudio, afterFailure.get(ref), true), { status: "failed" })
+
+  const afterRetranscribe = latestAudioTranscripts([
+    { kind: "activity", created_at: 100, payload: { type: "audio_transcription", audio_ref: ref, status: "completed", text: "初版西比翁", model: "whisper-1" } },
+    { kind: "response_output", created_at: 105, payload: { type: "function_call", call_id: "call_1", name: "normai_audio_transcription", arguments: JSON.stringify({ audio_ref: ref, keywords: ["Cybion"] }) } },
+    { kind: "tool_output", created_at: 106, payload: { type: "function_call_output", call_id: "call_1", output: JSON.stringify({ status: "completed", text: "修正后的 Cybion", model: "gpt-4o-transcribe" }) } },
+  ])
+  assert.deepEqual(resolveUserInputAudio(pendingAudio, afterRetranscribe.get(ref), false), {
+    status: "completed",
+    transcript: "修正后的 Cybion",
+    model: "gpt-4o-transcribe",
+  })
+
+  // A strictly newer server-cached transcript (e.g. from another Thread) beats an older local activity.
+  const cachedNewer = { ...pendingAudio, transcript: "跨线程最新字幕", transcriptModel: "gpt-4o-transcribe", transcriptUpdatedAt: 500 }
+  assert.deepEqual(resolveUserInputAudio(cachedNewer, afterRetranscribe.get(ref), false), {
+    status: "completed",
+    transcript: "跨线程最新字幕",
+    model: "gpt-4o-transcribe",
+  })
 })
 
 test("native search and image tool calls expose query, prompt and reference positions", () => {

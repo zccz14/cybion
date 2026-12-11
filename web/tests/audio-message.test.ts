@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { audioDurationLabel } from "@zccz14/cybion-components/logic"
+import { audioDurationLabel, latestAudioTranscripts } from "@zccz14/cybion-components/logic"
 import { createTestServer } from "./vite-server.ts"
 
 test("voice bars label their length and leave an unknown one open", () => {
@@ -53,6 +53,44 @@ test("a sent voice message renders as one playable bar instead of text", async (
     assert.ok(subtitled.indexOf('data-slot="audio-message"') < subtitled.indexOf("记得把发布也跟上"))
     // No transcript, no subtitle.
     assert.ok(!audioOnly.includes('data-slot="audio-transcript"'))
+
+    // Immediately after sending while the background turn is transcribing, the bar shows a transcribing indicator.
+    const transcribing = renderToStaticMarkup(createElement(UserInputMessage, {
+      language: "zh",
+      payload: { role: "user", content: [{ type: "input_audio", audio_ref: reference, media_type: "audio/webm" }] },
+      footer: "#2 · 12:00:01",
+      threadRunning: true,
+    }))
+    assert.ok(transcribing.includes('data-slot="audio-transcribing"'))
+    assert.ok(transcribing.includes("正在转写…"))
+    assert.ok(!transcribing.includes('data-slot="audio-untranscribed"'))
+
+    // Live updates from `normai_audio_transcription` replace the displayed subtitle with the latest text.
+    const liveMap = latestAudioTranscripts([
+      { kind: "activity", created_at: 10, payload: { type: "audio_transcription", audio_ref: referenceWithNote, status: "completed", text: "初版文字", model: "whisper-1" } },
+      { kind: "response_output", created_at: 11, payload: { type: "function_call", call_id: "c_audio", name: "normai_audio_transcription", arguments: JSON.stringify({ audio_ref: referenceWithNote }) } },
+      { kind: "tool_output", created_at: 12, payload: { type: "function_call_output", call_id: "c_audio", output: JSON.stringify({ status: "completed", text: "最新修正字幕", model: "gpt-4o-transcribe" }) } },
+    ])
+    const updated = renderToStaticMarkup(createElement(UserInputMessage, {
+      language: "zh",
+      payload: {
+        role: "user",
+        content: [{
+          type: "input_audio",
+          audio_ref: referenceWithNote,
+          media_type: "audio/webm",
+          transcript: "初版文字",
+          transcript_model: "whisper-1",
+          transcript_updated_at: 10,
+        }],
+      },
+      footer: "#3 · 12:00:02",
+      audioTranscripts: liveMap,
+      threadRunning: false,
+    }))
+    assert.ok(updated.includes('data-slot="audio-transcript"'))
+    assert.ok(updated.includes("最新修正字幕"))
+    assert.ok(!updated.includes("初版文字"))
   } finally {
     await server.close()
   }
