@@ -1,7 +1,6 @@
-import { useState } from "react"
 import { Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious } from "../ui/carousel"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../ui/dialog"
 import { threadHistoryRecordKey, threadImage, type HistoryRecord } from "../lib/thread-history"
+import { ImagePreview } from "./image-preview"
 
 const copy = {
   en: { open: "Open image", generated: "Generated image", screenshot: "Screenshot", viewed: "Viewed image" },
@@ -20,7 +19,7 @@ export function ThreadImageGroup({ language, images }: { language: "en" | "zh"; 
     <Carousel opts={{ align: "start" }}>
       <CarouselContent>
         {files.map((file) => <CarouselItem key={file.key}>
-          <ThreadImage language={language} label={file.label} source={file.source} />
+          <ImagePreview language={language} label={file.label} openLabel={text.open} source={file.source} />
         </CarouselItem>)}
       </CarouselContent>
       {files.length > 1 && <>
@@ -29,19 +28,4 @@ export function ThreadImageGroup({ language, images }: { language: "en" | "zh"; 
       </>}
     </Carousel>
   </div>
-}
-
-function ThreadImage({ language, label, source }: { language: "en" | "zh"; label: string; source: string }) {
-  const [open, setOpen] = useState(false)
-  return <>
-    <button type="button" aria-label={copy[language].open} className="cursor-zoom-in rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" onClick={() => setOpen(true)}>
-      <img src={source} alt={label} loading="lazy" decoding="async" className="block max-h-72 w-auto max-w-full rounded-lg border bg-muted" />
-    </button>
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="sm:max-w-3xl">
-        <DialogHeader><DialogTitle>{label}</DialogTitle></DialogHeader>
-        <img src={source} alt={label} className="max-h-[70vh] w-full object-contain" />
-      </DialogContent>
-    </Dialog>
-  </>
 }

@@ -3,14 +3,15 @@ import { Button } from "../ui/button"
 import { audioAttachmentSize } from "../lib/composer-audio"
 import { formatBytes } from "../lib/format"
 import type { ComposerFile } from "../lib/composer-files"
+import { ImagePreview } from "./image-preview"
 
 const copy = {
   en: {
-    image: "Pasted image", remove: "Remove image", audio: "Audio", removeAudio: "Remove audio",
+    image: "Pasted image", openImage: "Open image", remove: "Remove image", audio: "Audio", removeAudio: "Remove audio",
     removeFile: "Remove attachment", truncated: "cut to fit",
   },
   zh: {
-    image: "粘贴的图片", remove: "移除图片", audio: "音频", removeAudio: "移除音频",
+    image: "粘贴的图片", openImage: "查看图片", remove: "移除图片", audio: "音频", removeAudio: "移除音频",
     removeFile: "移除附件", truncated: "已截断",
   },
 } as const
@@ -40,7 +41,14 @@ export function ComposerAttachments({
   const t = copy[language]
   return <div className="flex flex-wrap items-center gap-2">
     {images.map((dataUrl, index) => <div className="relative" key={index}>
-      <img src={dataUrl} alt={t.image} className="h-16 w-28 rounded-md border bg-muted object-cover" />
+      <ImagePreview
+        language={language}
+        source={dataUrl}
+        label={t.image}
+        openLabel={t.openImage}
+        triggerClassName="block rounded-md"
+        imageClassName="h-16 w-28 max-h-none rounded-md border bg-muted object-cover"
+      />
       <Button type="button" size="icon-sm" variant="secondary" className="absolute -top-2 -right-2 size-5 rounded-full shadow-sm" aria-label={t.remove} onClick={() => onRemove(index)}>
         <XIcon className="size-3" />
       </Button>
