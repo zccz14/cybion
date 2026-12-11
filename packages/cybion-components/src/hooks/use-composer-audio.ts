@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { Dispatch, SetStateAction } from "react"
+import type { Dispatch, RefObject, SetStateAction } from "react"
 import { audioDataUrlTooLarge, audioFileDataUrl, audioTooLarge, maxAudioBytes, recordingFile } from "../lib/composer-audio"
 import { readAudioDrafts, writeAudioDrafts } from "../lib/composer-audio-drafts"
 
@@ -52,6 +52,7 @@ export function useComposerAudio(options: { scope?: string } = {}): {
   audios: string[]
   phase: ComposerAudioPhase
   recording: boolean
+  stream: RefObject<MediaStream | null>
   /// 正在录的这一段已经说了多少秒；录音按钮旁边那行计时用它。
   elapsed: number
   /// 录音没成功的原因；不解释清楚，这个按钮就是个哑巴。
@@ -291,6 +292,7 @@ export function useComposerAudio(options: { scope?: string } = {}): {
     audios,
     phase,
     recording: phase === "recording",
+    stream,
     elapsed,
     error,
     start,

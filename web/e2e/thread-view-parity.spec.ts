@@ -197,7 +197,12 @@ test("recording keeps text editable, disables text send, and sends voice plus dr
   await page.getByRole("button", { name: "录制语音", exact: true }).click()
   await expect(page.getByRole("button", { name: "发送语音", exact: true })).toBeVisible()
   await expect(composer(page)).toBeEditable()
-  await expect(page.getByRole("button", { name: "发送", exact: true })).toBeDisabled()
+  await expect(page.getByRole("button", { name: "发送", exact: true })).toBeHidden()
+  await composer(page).press("Enter")
+  await page.getByRole("button", { name: "取消录音" }).click()
+  await expect(composer(page)).toHaveValue("voice context")
+  expect(bodies).toHaveLength(0)
+  await page.getByRole("button", { name: "录制语音" }).click()
   await page.getByRole("button", { name: "发送语音", exact: true }).click()
   await expect(composer(page)).toHaveValue("")
   expect(bodies).toHaveLength(1)
@@ -240,4 +245,80 @@ test("a failed older page has its own retry next to the load control", async ({ 
   await expect(page.getByText("older page unavailable")).toHaveCount(0)
   await expect(page.getByRole("button", { name: "加载更早消息", exact: true })).toHaveCount(0)
   expect(fixture.unexpected).toEqual([])
+})
+
+test.describe("inset voice control", () => {
+  test.use({ hasTouch: true })
+  test("the microphone stays inside the field and away from compact on both composers", async ({ page }, info) => {
+    await setup(page)
+    await open(page)
+    const mic = page.getByRole("button", { name: "录制语音", exact: true })
+    for (const id of ["thread-input", "new-thread-input"]) {
+      if (id === "new-thread-input") await page.goto("/#/threads/new")
+      const field = page.locator(`#${id}`)
+      await expect(field).toBeVisible()
+      await expect(mic).toHaveCount(1)
+      for (const width of [390, 320, 1280]) {
+        await page.setViewportSize({ width, height: 844 })
+        await page.evaluate(() => document.fonts.ready)
+        const form = mic.locator("xpath=ancestor::form")
+        await form.screenshot({ path: info.outputPath(`${id}-${width}.png`), animations: "disabled" })
+        const { box, button } = await field.evaluate(el => ({
+          box: el.getBoundingClientRect().toJSON(),
+          button: el.parentElement!.querySelector("button")!.getBoundingClientRect().toJSON(),
+        }))
+        expect(button).toMatchObject({ width: 52, height: 52 })
+        expect(box.x + box.width - button.x - button.width).toBeCloseTo(13, 0)
+        expect(box.y + box.height - button.y - button.height).toBeCloseTo(13, 0)
+        expect(button.y).toBeGreaterThan(box.y)
+        expect(await field.evaluate(el => parseFloat(getComputedStyle(el).paddingRight))).toBeGreaterThanOrEqual(72)
+        if (id === "thread-input") {
+          const compact = (await page.getByRole("button", { name: "压缩", exact: true }).boundingBox())!
+          expect(compact.y - button.y - button.height).toBeGreaterThanOrEqual(24)
+          expect(compact.x + compact.width).toBeLessThan(button.x)
+        }
+        expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+      }
+    }
+  })
+
+  test("tapping the mic records one real browser take and never compacts", async ({ page }, info) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const { fixture } = await setup(page)
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator.mediaDevices, "getUserMedia", { value: async () => {
+        const context = new AudioContext()
+        const oscillator = context.createOscillator()
+        const gain = context.createGain()
+        const out = context.createMediaStreamDestination()
+        gain.gain.value = 0.25
+        gain.gain.linearRampToValueAtTime(0.8, context.currentTime + 0.4)
+        gain.gain.linearRampToValueAtTime(0.1, context.currentTime + 0.8)
+        gain.gain.linearRampToValueAtTime(0.6, context.currentTime + 1.2)
+        oscillator.connect(gain).connect(out)
+        oscillator.start()
+        return out.stream
+      } })
+    })
+    const bodies: { input: string; audios: string[] }[] = []
+    await page.route("**/api/threads/created-thread/inputs", route => {
+      bodies.push(route.request().postDataJSON())
+      return route.fulfill({ json: { thread_id: "created-thread", record_idx: 32, status: "accepted" } })
+    })
+    await open(page)
+    await page.getByRole("button", { name: "录制语音" }).tap()
+    await expect(page.getByRole("button", { name: "压缩", exact: true })).toHaveCount(0)
+    await expect(composer(page)).toBeHidden()
+    await expect(page.getByText(/正在录音 0:0[1-9]/)).toBeVisible()
+    const meter = page.locator("form canvas")
+    await expect.poll(() => meter.evaluate((el: HTMLCanvasElement) => el.getContext("2d")!.getImageData(0, 20, el.width, 1).data.some(byte => byte > 0))).toBe(true)
+    await meter.locator("xpath=ancestor::form").screenshot({ path: info.outputPath("recording.png") })
+    await page.getByRole("button", { name: "发送语音" }).tap()
+    await expect(page.getByRole("button", { name: "录制语音" })).toBeEnabled()
+    await expect.poll(() => bodies.length).toBe(1)
+    expect(bodies[0].input).toBe("")
+    expect(bodies[0].audios).toHaveLength(1)
+    expect(bodies[0].audios[0]).toMatch(/^data:audio\//)
+    expect(fixture.unexpected).toEqual([])
+  })
 })
