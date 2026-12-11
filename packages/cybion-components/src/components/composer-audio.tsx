@@ -1,5 +1,7 @@
-import { MicIcon, SendIcon, XIcon } from "lucide-react"
+import type { ReactNode, RefObject } from "react"
+import { MicIcon, SendIcon } from "lucide-react"
 
+import { VoiceWaveform } from "./voice-waveform"
 import { Button } from "../ui/button"
 import { Spinner } from "../ui/spinner"
 import { audioDurationLabel } from "../lib/composer-audio"
@@ -10,6 +12,7 @@ const copy = {
     record: "Record a voice message",
     send: "Send voice message",
     cancel: "Cancel recording",
+    cancelLabel: "Cancel",
     starting: "Waiting for the microphone…",
     finalizing: "Preparing the recording…",
     elapsed: (label: string) => `Recording ${label}`,
@@ -18,22 +21,16 @@ const copy = {
     record: "录制语音",
     send: "发送语音",
     cancel: "取消录音",
+    cancelLabel: "取消",
     starting: "正在请求麦克风…",
     finalizing: "正在处理录音…",
     elapsed: (label: string) => `正在录音 ${label}`,
   },
 } as const
 
-/// The composer's voice control: one microphone button that turns into a
-/// send/cancel pair while recording. It sits in the toolbar between the
-/// compaction button and the send button. Picking an audio file stays available
-/// through `useComposerAudio().add` for a future attachment entry point, so the
-/// composer no longer spends a second button on it.
-///
-/// Every phase says what it is doing. A silent button cannot tell "the browser
-/// is asking for permission" from "you are being recorded" from "nothing
-/// happened", and the cost of that confusion is a paragraph of lost speech.
 export function ComposerAudio({
+  children,
+  stream,
   language,
   recording,
   phase,
@@ -43,6 +40,8 @@ export function ComposerAudio({
   onSend,
   onCancel,
 }: {
+  children?: ReactNode
+  stream?: RefObject<MediaStream | null>
   language: "en" | "zh"
   recording: boolean
   /// Defaults to the legacy boolean so an older host still renders correctly.
@@ -55,36 +54,40 @@ export function ComposerAudio({
 }) {
   const t = copy[language]
   const current = phase ?? (recording ? "recording" : "idle")
-  if (current === "recording") return <>
-    <span role="status" className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
-      <span aria-hidden className="size-2 animate-pulse rounded-full bg-destructive" />
-      {t.elapsed(audioDurationLabel(elapsed))}
-    </span>
-    <Button type="button" size="icon" aria-label={t.send} title={t.send} onClick={onSend}>
-      <SendIcon />
+  if (current === "idle") {
+    const mic = <Button
+      type="button" size="icon" className="size-[52px] rounded-full touch-manipulation"
+      aria-label={t.record} title={t.record} disabled={disabled} onClick={() => void onStart()}
+    >
+      <MicIcon className="size-[26px]" />
     </Button>
-    <Button type="button" size="icon" variant="outline" aria-label={t.cancel} title={t.cancel} onClick={onCancel}>
-      <XIcon />
-    </Button>
-  </>
-  if (current === "starting" || current === "finalizing") return <>
-    <span role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
-      <Spinner className="size-3" />
-      {current === "starting" ? t.starting : t.finalizing}
-    </span>
-    <Button type="button" size="icon" variant="outline" aria-label={t.record} title={current === "starting" ? t.starting : t.finalizing} disabled>
-      <MicIcon />
-    </Button>
-  </>
-  return <Button
-    type="button"
-    size="icon"
-    variant="outline"
-    aria-label={t.record}
-    title={t.record}
-    disabled={disabled}
-    onClick={() => void onStart()}
-  >
-    <MicIcon />
-  </Button>
+    if (!children) return mic
+    return <div className="relative [&_textarea]:max-h-[35dvh] [&_textarea]:min-h-[78px] [&_textarea]:resize-none [&_textarea]:rounded-2xl [&_textarea]:bg-card [&_textarea]:py-3 [&_textarea]:pr-[76px] [&_textarea]:pl-3.5">
+      {children}
+      <div className="absolute right-[13px] bottom-[13px] flex">{mic}</div>
+    </div>
+  }
+  return <div className="flex min-w-0 flex-col gap-2 [&_textarea]:max-h-[25dvh] [&_textarea:placeholder-shown:not(:focus)]:hidden">
+    {children}
+    <div className="flex min-h-[78px] items-center gap-4 rounded-2xl border border-input bg-card px-3.5">
+      <span role="status" className="flex items-center gap-2 text-[15px] font-medium tabular-nums">
+        {current === "recording" ? <>
+          <span aria-hidden className="size-2.5 rounded-full bg-destructive motion-safe:animate-pulse" />
+          {t.elapsed(audioDurationLabel(elapsed))}
+        </> : <>
+          <Spinner className="size-4" />
+          {current === "starting" ? t.starting : t.finalizing}
+        </>}
+      </span>
+      {current === "recording" && stream && <VoiceWaveform stream={stream} />}
+    </div>
+    {current === "recording" && <div className="flex items-center justify-between gap-2">
+      <Button type="button" className="h-11 rounded-xl px-4 text-[15px]" variant="outline" aria-label={t.cancel} onClick={onCancel}>
+        {t.cancelLabel}
+      </Button>
+      <Button type="button" className="h-11 gap-2 rounded-xl px-4 text-[15px]" aria-label={t.send} disabled={disabled} onClick={onSend}>
+        <SendIcon className="size-[18px]" />{t.send}
+      </Button>
+    </div>}
+  </div>
 }

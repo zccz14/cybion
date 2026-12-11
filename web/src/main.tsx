@@ -1438,8 +1438,27 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
           {start.error && <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{help.startFailed}</AlertTitle><AlertDescription className="space-y-3"><p className="break-words">{errorMessage(start.error)}</p><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" disabled={start.isPending} onClick={() => submit()}>{help.retrySend}</Button><Button asChild size="sm" variant="outline"><Link to="/configuration">{help.modelAction}</Link></Button></div></AlertDescription></Alert>}
         </div>
       </div>
-      <form className="shrink-0 border-t bg-background p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); submit() }}>
-        <div className="mx-auto w-full max-w-3xl">{input === "" && <div className="mb-3"><ConversationExamples language={language} onChoose={(example) => { seed(example); inputRef.current?.focus() }} /></div>}<FieldGroup><Field><FieldLabel className="sr-only" htmlFor="new-thread-input">{t("newThreadPrompt")}</FieldLabel><Textarea id="new-thread-input" ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} placeholder={t("newThreadPrompt")} onKeyDown={handleChatInputKeyDown} onPaste={attachments.paste} disabled={!value || start.isPending} /><ComposerAttachments language={language} images={attachments.images} audios={audio.audios} files={files.files} onRemove={attachments.remove} onRemoveAudio={audio.remove} onRemoveFile={files.remove} /><ComposerFileNotice language={language} skipped={files.skipped} />{oversize && <ComposerLengthNotice language={language} chars={composed.length} limit={maxInputChars} />}<ComposerDraftNotice language={language} storageError={composer.storageError} /><ComposerAudioNotice language={language} error={audio.error} onDismiss={audio.dismissError} restored={audio.restored} onDismissRestored={audio.dismissRestored} onRetry={() => submit()} /></Field><div className="flex items-center gap-3"><ComposerAttach language={language} disabled={!value || start.isPending} onFiles={attach} />{value && <ThreadSettingsPopover value={value} onChange={edit} language={language} disabled={start.isPending} />}<div className="ml-auto flex items-center gap-2"><ComposerAudio language={language} recording={audio.recording} phase={audio.phase} elapsed={audio.elapsed} disabled={!value || start.isPending} onStart={audio.start} onSend={() => void audio.finish().then((dataUrl) => { if (!dataUrl) return; audio.attach(dataUrl); submit([dataUrl]) })} onCancel={audio.cancel} /><Button disabled={!value || (composed === "" && attachments.images.length === 0 && audio.audios.length === 0) || oversize || start.isPending || audio.recording}>{start.isPending ? <Spinner /> : <SendIcon data-icon="inline-start" />}{t("startThread")}</Button></div></div></FieldGroup></div>
+      <form className="shrink-0 border-t bg-background p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); if (audio.phase === "idle") submit() }}>
+        <div className="mx-auto w-full max-w-3xl">{input === "" && audio.phase === "idle" && <div className="mb-3"><ConversationExamples language={language} onChoose={(example) => { seed(example); inputRef.current?.focus() }} /></div>}
+          <FieldGroup className="gap-3.5">
+            <Field>
+              <FieldLabel className="sr-only" htmlFor="new-thread-input">{t("newThreadPrompt")}</FieldLabel>
+              <ComposerAudio language={language} recording={audio.recording} phase={audio.phase} elapsed={audio.elapsed} stream={audio.stream} disabled={!value || start.isPending} onStart={audio.start} onSend={() => void audio.finish().then((dataUrl) => { if (!dataUrl) return; audio.attach(dataUrl); submit([dataUrl]) })} onCancel={audio.cancel}>
+                <Textarea id="new-thread-input" ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} placeholder={t("newThreadPrompt")} onKeyDown={handleChatInputKeyDown} onPaste={attachments.paste} disabled={!value || start.isPending} />
+              </ComposerAudio>
+              <ComposerAttachments language={language} images={attachments.images} audios={audio.audios} files={files.files} onRemove={attachments.remove} onRemoveAudio={audio.remove} onRemoveFile={files.remove} />
+              <ComposerFileNotice language={language} skipped={files.skipped} />
+              {oversize && <ComposerLengthNotice language={language} chars={composed.length} limit={maxInputChars} />}
+              <ComposerDraftNotice language={language} storageError={composer.storageError} />
+              <ComposerAudioNotice language={language} error={audio.error} onDismiss={audio.dismissError} restored={audio.restored} onDismissRestored={audio.dismissRestored} onRetry={() => submit()} />
+            </Field>
+            {audio.phase === "idle" && <div className="flex items-center gap-3">
+              <ComposerAttach language={language} disabled={!value || start.isPending} onFiles={attach} />
+              {value && <ThreadSettingsPopover value={value} onChange={edit} language={language} disabled={start.isPending} />}
+              <Button className="ml-auto" disabled={!value || (composed === "" && attachments.images.length === 0 && audio.audios.length === 0) || oversize || start.isPending}>{start.isPending ? <Spinner /> : <SendIcon data-icon="inline-start" />}{t("startThread")}</Button>
+            </div>}
+          </FieldGroup>
+        </div>
       </form>
     </section>
   </main>

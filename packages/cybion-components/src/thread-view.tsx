@@ -423,23 +423,31 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
         <MessageScrollerButton behavior="auto" />
       </MessageScroller>
     </MessageScrollerProvider>
-    {writable && <form className="shrink-0 border-t bg-background p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); submitInput() }}>
-      <FieldGroup><Field><FieldLabel className="sr-only" htmlFor="thread-input">{t("input")}</FieldLabel><Textarea id="thread-input" value={input} onChange={(event) => setInput(event.target.value)} placeholder={t("input")} onKeyDown={handleChatInputKeyDown} onPaste={attachments.paste} disabled={busy} /><ComposerAttachments language={language} images={attachments.images} audios={audio.audios} files={files.files} onRemove={attachments.remove} onRemoveAudio={audio.remove} onRemoveFile={files.remove} /><ComposerFileNotice language={language} skipped={files.skipped} />{oversize && <ComposerLengthNotice language={language} chars={composed.length} limit={maxInputChars} />}<ComposerDraftNotice language={language} storageError={composer.storageError} /><ComposerAudioNotice language={language} error={audio.error} onDismiss={audio.dismissError} restored={audio.restored} onDismissRestored={audio.dismissRestored} onRetry={() => submitInput()} /></Field>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <ComposerAttach language={language} disabled={busy} onFiles={attach} />
-            {ownedThread && <ThreadSettingsButton threadId={threadId} value={ownedThread} disabled={busy} />}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="ghost" disabled={running || busy || !hasHistory} title={t("compactThreadHint")} onClick={() => control.mutate("compact")}>{control.isPending && control.variables === "compact" ? <Spinner data-icon="inline-start" /> : <Minimize2Icon data-icon="inline-start" />}{t("compactThread")}</Button>
-            <ComposerAudio language={language} recording={audio.recording} phase={audio.phase} elapsed={audio.elapsed} disabled={busy} onStart={audio.start} onSend={() => void sendVoice()} onCancel={audio.cancel} />
+    {writable && <form className="shrink-0 border-t bg-background p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); if (audio.phase === "idle") submitInput() }}>
+      <FieldGroup className="gap-3.5">
+        <Field>
+          <FieldLabel className="sr-only" htmlFor="thread-input">{t("input")}</FieldLabel>
+          <ComposerAudio language={language} recording={audio.recording} phase={audio.phase} elapsed={audio.elapsed} stream={audio.stream} disabled={busy} onStart={audio.start} onSend={() => void sendVoice()} onCancel={audio.cancel}>
+            <Textarea id="thread-input" value={input} onChange={(event) => setInput(event.target.value)} placeholder={t("input")} onKeyDown={handleChatInputKeyDown} onPaste={attachments.paste} disabled={busy} />
+          </ComposerAudio>
+          <ComposerAttachments language={language} images={attachments.images} audios={audio.audios} files={files.files} onRemove={attachments.remove} onRemoveAudio={audio.remove} onRemoveFile={files.remove} />
+          <ComposerFileNotice language={language} skipped={files.skipped} />
+          {oversize && <ComposerLengthNotice language={language} chars={composed.length} limit={maxInputChars} />}
+          <ComposerDraftNotice language={language} storageError={composer.storageError} />
+          <ComposerAudioNotice language={language} error={audio.error} onDismiss={audio.dismissError} restored={audio.restored} onDismissRestored={audio.dismissRestored} onRetry={() => submitInput()} />
+        </Field>
+        {audio.phase === "idle" && <div className="flex min-w-0 items-center gap-2">
+          <ComposerAttach language={language} disabled={busy} onFiles={attach} />
+          {ownedThread && <ThreadSettingsButton threadId={threadId} value={ownedThread} disabled={busy} className="max-w-[42%] overflow-hidden @max-[350px]/field-group:[&>span:last-child]:hidden" />}
+          <Button type="button" variant="ghost" disabled={running || busy || !hasHistory} title={t("compactThreadHint")} onClick={() => control.mutate("compact")}>{control.isPending && control.variables === "compact" ? <Spinner data-icon="inline-start" /> : <Minimize2Icon data-icon="inline-start" />}{t("compactThread")}</Button>
+          <div className="ml-auto flex">
             {action === "send"
-              ? <Button disabled={busy || audio.recording || oversize}>{submit.isPending ? <Spinner /> : <SendIcon data-icon="inline-start" />}{t("send")}</Button>
+              ? <Button disabled={busy || oversize}>{submit.isPending ? <Spinner /> : <SendIcon data-icon="inline-start" />}{t("send")}</Button>
               : action === "stop"
                 ? <Button type="button" variant="outline" disabled={busy} title={t("stopThreadHint")} onClick={() => control.mutate("cancel")}>{control.isPending && control.variables === "cancel" ? <Spinner data-icon="inline-start" /> : <SquareIcon data-icon="inline-start" />}{t("stopThread")}</Button>
                 : <Button type="button" variant="outline" disabled={busy || !hasHistory} title={t("continueThreadHint")} onClick={() => control.mutate("continue")}>{control.isPending && control.variables === "continue" ? <Spinner data-icon="inline-start" /> : <PlayIcon data-icon="inline-start" />}{t("continueThread")}</Button>}
           </div>
-        </div>
+        </div>}
       </FieldGroup>
     </form>}
   </section>
