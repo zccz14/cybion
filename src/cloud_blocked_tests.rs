@@ -39,19 +39,7 @@ fn insert_record(connection: &Connection, thread_id: &str, kind: &str) -> i64 {
 }
 
 fn display_status(connection: &Connection, id: &str) -> String {
-    connection
-        .query_row(
-            &format!(
-                "{THREAD_VIEW_SELECT}
-                LEFT JOIN ({THREAD_USAGE_SELECT} WHERE thread_id=?1 GROUP BY thread_id) usage
-                  ON usage.thread_id=t.id
-                WHERE t.id=?1"
-            ),
-            [id],
-            thread_from_row,
-        )
-        .unwrap()
-        .display_status
+    load_thread(connection, id).unwrap().display_status
 }
 
 #[test]

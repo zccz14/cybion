@@ -57,7 +57,7 @@ export function ThreadStatusBadge({ status, language, runningSummary }: StatusPr
 }
 
 export function ThreadLink({ thread, language, to, badge }: {
-  thread: { created_by?: "web" | "api"; external_ref?: string | null; id: string; title: string; display_status: ThreadDisplayStatus; running_summary?: string | null; updated_at: number; usage: ThreadUsage; branches?: number }
+  thread: { created_by?: "web" | "api"; external_ref?: string | null; id: string; title: string; display_status: ThreadDisplayStatus; running_summary?: string | null; updated_at: number; usage: ThreadUsage; subtree_usage?: ThreadUsage; branches?: number }
   language: StatusProps["language"]
   /** Where the row points. Defaults to this account's own Thread; a shared row
    * points at the owner's copy instead. */
@@ -72,6 +72,7 @@ export function ThreadLink({ thread, language, to, badge }: {
   const summary = status === "running" ? thread.running_summary?.trim() ?? "" : ""
   const { hint } = threadStatusText(status, language)
   const branches = thread.branches ?? 0
+  const displayedUsage = thread.subtree_usage ?? thread.usage
   return <Tooltip>
     <TooltipTrigger asChild>
       <NavLink to={to ?? { pathname: `/threads/${thread.id}`, search: location.search }} data-thread-status={status} className="flex min-w-0 items-start gap-2.5 rounded-lg px-3 py-2 text-sm ring-1 ring-inset ring-transparent hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-accent aria-[current=page]:ring-border">
@@ -87,7 +88,7 @@ export function ThreadLink({ thread, language, to, badge }: {
           {/* The row has one secondary line: usage numbers and the branch count share
               it and wrap together, so neither ever takes a column of its own. */}
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
-            <ThreadUsageSummary usage={thread.usage} language={language} />
+            <ThreadUsageSummary usage={displayedUsage} language={language} />
             {branches > 0 && <span data-slot="thread-branches" title={branchesCopy[language].replace("{count}", String(branches))} className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap">
               <GitBranchIcon aria-hidden="true" className="size-3" />{branches}
             </span>}
@@ -100,7 +101,7 @@ export function ThreadLink({ thread, language, to, badge }: {
       {summary !== "" && <span className="max-w-full break-words">{summary}</span>}
       <span>{hint}</span>
       {thread.created_by === "api" && <span className="max-w-full break-words">{language === "zh" ? "由集成 API 创建" : "Created via the integration API"}{thread.external_ref ? ` · ${thread.external_ref}` : ""}</span>}
-      <div className="mt-2 w-full border-t border-current/20 pt-2"><ThreadUsageDetails usage={thread.usage} language={language} /></div>
+      <div className="mt-2 w-full border-t border-current/20 pt-2"><ThreadUsageDetails usage={displayedUsage} language={language} /></div>
     </TooltipContent>
   </Tooltip>
 }

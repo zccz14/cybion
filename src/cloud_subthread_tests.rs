@@ -760,3 +760,123 @@ fn running_and_blocked_children_sort_ahead_of_settled_ones() {
         ]
     );
 }
+
+#[test]
+fn load_thread_rolls_up_subtree_usage_across_descendants() {
+    let connection = connection();
+    thread(&connection, "root", None, Some(10_000_000_000));
+    thread(&connection, "child", Some("root"), Some(4_000_000_000));
+    thread(
+        &connection,
+        "grandchild",
+        Some("child"),
+        Some(2_000_000_000),
+    );
+    thread(&connection, "sibling", Some("root"), Some(3_000_000_000));
+
+    // Seed explicit token + cost audits at every level.
+    for (tid, in_tok, out_tok, cache_tok, cost) in [
+        ("root", 1_000i64, 100i64, 500i64, 100_000_000i64),
+        ("child", 2_000, 200, 1_500, 250_000_000),
+        ("grandchild", 3_000, 300, 2_000, 400_000_000),
+        ("sibling", 4_000, 400, 4_000, 500_000_000),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO reasoning_audits(thread_id,model,status,started_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+                 VALUES(?, 'model', 'completed', 100, ?, ?, ?, ?)",
+                params![tid, in_tok, out_tok, cache_tok, cost],
+            )
+            .unwrap();
+    }
+
+    let root = load_thread(&connection, "root").unwrap();
+    assert_eq!(root.usage.cost_usd_nanos, 100_000_000);
+    assert_eq!(root.usage.total_tokens, 1_100);
+    assert_eq!(root.subtree_usage.input_tokens, 10_000);
+    assert_eq!(root.subtree_usage.output_tokens, 1_000);
+    assert_eq!(root.subtree_usage.total_tokens, 11_000);
+    assert_eq!(root.subtree_usage.cached_tokens, 8_000);
+    assert_eq!(root.subtree_usage.cache_hit_rate, Some(0.8));
+    assert_eq!(root.subtree_usage.cost_usd_nanos, 1_250_000_000);
+    assert_eq!(root.subtree_usage.cost_settled_requests, 4);
+
+    // Matches subthreads::tree pool.subtree_spent_usd exactly.
+    let tree = subthreads::tree(&connection, "root", 3).unwrap();
+    assert!((tree.pool.subtree_spent_usd - 1.25).abs() < 1e-9);
+
+    // Intermediate branch sums itself + grandchild only.
+    let child = load_thread(&connection, "child").unwrap();
+    assert_eq!(child.usage.cost_usd_nanos, 250_000_000);
+    assert_eq!(child.subtree_usage.cost_usd_nanos, 650_000_000);
+    assert_eq!(child.subtree_usage.total_tokens, 5_500);
+
+    // Leaf thread subtree_usage equals its own usage.
+    let leaf = load_thread(&connection, "grandchild").unwrap();
+    assert_eq!(leaf.subtree_usage, leaf.usage);
+}
+
+#[tokio::test]
+async fn list_threads_and_read_thread_expose_subtree_usage_rollup() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "subtree-usage-rollup").unwrap();
+    insert_upstream(&state, &user, "fixture", "http://127.0.0.1:1").await;
+    let root = create_thread_for(
+        &state,
+        &user,
+        serde_json::from_value(json!({
+            "title": "Master",
+            "budget_usd_nanos": 10_000_000_000i64,
+        }))
+        .unwrap(),
+        ThreadOrigin::Web,
+    )
+    .await
+    .unwrap();
+    let child = create_thread_for(
+        &state,
+        &user,
+        serde_json::from_value(json!({
+            "title": "Worker",
+            "budget_usd_nanos": 5_000_000_000i64,
+        }))
+        .unwrap(),
+        ThreadOrigin::Child {
+            parent_thread_id: root.id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let root_id = root.id.clone();
+    let child_id = child.id.clone();
+    user_db(&state, &user, true, move |conn| {
+        conn.execute(
+            "INSERT INTO reasoning_audits(thread_id,model,status,started_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES(?, 'model', 'completed', 100, 500, 50, 250, 200000000)",
+            [&root_id],
+        )?;
+        conn.execute(
+            "INSERT INTO reasoning_audits(thread_id,model,status,started_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES(?, 'model', 'completed', 101, 1500, 150, 1250, 1800000000)",
+            [&child_id],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let read = read_thread_for(&state, &user, root.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(read.usage.cost_usd_nanos, 200_000_000);
+    assert_eq!(read.subtree_usage.cost_usd_nanos, 2_000_000_000);
+    assert_eq!(read.subtree_usage.total_tokens, 2_200);
+
+    let page = list_threads_for(&state, &user, ThreadListFilter::default(), 50, None)
+        .await
+        .unwrap();
+    let listed_root = page.items.iter().find(|t| t.id == root.id).unwrap();
+    assert_eq!(listed_root.usage.cost_usd_nanos, 200_000_000);
+    assert_eq!(listed_root.subtree_usage.cost_usd_nanos, 2_000_000_000);
+}

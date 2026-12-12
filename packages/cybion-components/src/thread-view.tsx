@@ -91,7 +91,7 @@ export type CybionThreadViewProps = {
  * reader may see, so the fields a source cannot vouch for stay optional instead
  * of being invented.
  */
-export type CybionThreadSummary = Pick<Thread, "id" | "title" | "status" | "display_status" | "running_summary" | "usage"> &
+export type CybionThreadSummary = Pick<Thread, "id" | "title" | "status" | "display_status" | "running_summary" | "usage" | "subtree_usage"> &
   Partial<Pick<Thread, "created_by" | "external_ref" | "archived_at" | "context_tokens" | "context_budget_tokens" | "minimal_mode">>
 
 /**
@@ -274,7 +274,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   const raiseBudget = useMutation({
     mutationFn: (addedUsdNanos: number) => transport.request<Thread>(`/api/threads/${encodeURIComponent(threadId)}`, {
       method: "PATCH",
-      body: JSON.stringify({ budget_usd_nanos: (thread.data?.usage.cost_usd_nanos ?? 0) + addedUsdNanos }),
+      body: JSON.stringify({ budget_usd_nanos: (thread.data?.subtree_usage?.cost_usd_nanos ?? thread.data?.usage.cost_usd_nanos ?? 0) + addedUsdNanos }),
     }).then(() => transport.request<unknown>(`/api/threads/${encodeURIComponent(threadId)}/continue`, { method: "POST" })),
     onSuccess: async () => {
       await Promise.all([
@@ -393,7 +393,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
       </div>}
       {headerActions}
     </div>
-    <ThreadUsagePanel usage={current.usage} language={language} />
+    <ThreadUsagePanel usage={current.subtree_usage ?? current.usage} language={language} />
     {submit.error && <div className="shrink-0 p-3"><RequestError error={submit.error} onRetry={() => submitInput()} /></div>}
     {control.error && <div className="shrink-0 p-3"><RequestError error={control.error} /></div>}
     {generateTitle.error && <div className="shrink-0 p-3"><RequestError error={generateTitle.error} onRetry={() => generateTitle.mutate()} /></div>}

@@ -22,6 +22,7 @@ export type ThreadListItem = {
   running_summary: string | null
   updated_at: number
   usage: ThreadUsage
+  subtree_usage?: ThreadUsage
   branches: number
 }
 
