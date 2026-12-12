@@ -33,6 +33,8 @@ export type Thread = {
   archived_at: number | null
   context_tokens: number | null
   usage: ThreadUsage
+  /** Usage of this Thread and every Thread below it; equals `usage` for a leaf Thread. */
+  subtree_usage?: ThreadUsage
   created_at: number
   updated_at: number
 }

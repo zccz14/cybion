@@ -64,5 +64,5 @@ test("a row's child Thread count is part of its secondary line, not a column of 
   assert.doesNotMatch(list, /GitBranchIcon/)
   // The count rides inside the row's own link, on the line the usage numbers use.
   assert.match(row, /data-slot="thread-branches"/)
-  assert.match(row, /<ThreadUsageSummary usage=\{thread\.usage\} language=\{language\} \/>\s*\{branches > 0 && <span data-slot="thread-branches"/)
+  assert.match(row, /<ThreadUsageSummary usage=\{displayedUsage\} language=\{language\} \/>\s*\{branches > 0 && <span data-slot="thread-branches"/)
 })

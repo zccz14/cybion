@@ -3707,6 +3707,8 @@ struct ThreadView {
     /// the Thread is read; `None` whenever no Worker call is in flight.
     running_summary: Option<String>,
     usage: ThreadUsage,
+    /// Usage of this Thread and every Thread below it; equals `usage` for a leaf Thread.
+    subtree_usage: ThreadUsage,
     created_at: i64,
     updated_at: i64,
 }
@@ -4425,6 +4427,26 @@ fn gateway_request_id(headers: &HeaderMap) -> Option<String> {
     .map(str::to_owned)
 }
 
+fn build_thread_usage(
+    input_tokens: i64,
+    output_tokens: i64,
+    cached_tokens: i64,
+    missing_cache_requests: i64,
+    cost_usd_nanos: i64,
+    cost_settled_requests: i64,
+) -> ThreadUsage {
+    ThreadUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens: input_tokens.saturating_add(output_tokens),
+        cached_tokens,
+        cache_hit_rate: (input_tokens > 0 && missing_cache_requests == 0)
+            .then(|| cached_tokens as f64 / input_tokens as f64),
+        cost_usd_nanos,
+        cost_settled_requests,
+    }
+}
+
 fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
     let input_tokens: i64 = row.get(9)?;
     let output_tokens: i64 = row.get(10)?;
@@ -4447,6 +4469,12 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
     let budget_usd_nanos: i64 = row.get::<_, Option<i64>>(27)?.unwrap_or(0);
     let parent_thread_id: Option<String> = row.get(28)?;
     let raw_search_model: Option<String> = row.get(31)?;
+    let subtree_input_tokens: i64 = row.get(32)?;
+    let subtree_output_tokens: i64 = row.get(33)?;
+    let subtree_cached_tokens: i64 = row.get(34)?;
+    let subtree_missing_cache_requests: i64 = row.get(35)?;
+    let subtree_cost_usd_nanos: i64 = row.get(36)?;
+    let subtree_cost_settled_requests: i64 = row.get(37)?;
     let search_model = raw_search_model
         .as_deref()
         .map(normalize_search_model)
@@ -4479,16 +4507,22 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
         initial_manual_ids: manual_loads::parse_initial_ids(initial_manual_ids.as_deref()),
         audio_transcription_model,
         archived_at: row.get(17)?,
-        usage: ThreadUsage {
+        usage: build_thread_usage(
             input_tokens,
             output_tokens,
-            total_tokens: input_tokens.saturating_add(output_tokens),
             cached_tokens,
-            cache_hit_rate: (input_tokens > 0 && missing_cache_requests == 0)
-                .then(|| cached_tokens as f64 / input_tokens as f64),
+            missing_cache_requests,
             cost_usd_nanos,
             cost_settled_requests,
-        },
+        ),
+        subtree_usage: build_thread_usage(
+            subtree_input_tokens,
+            subtree_output_tokens,
+            subtree_cached_tokens,
+            subtree_missing_cache_requests,
+            subtree_cost_usd_nanos,
+            subtree_cost_settled_requests,
+        ),
     })
 }
 
@@ -5382,7 +5416,10 @@ SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.cr
        -- The Thread this one was subcontracted from, by name: a child that
        -- opened from its own URL has no list row to read it from.
        (SELECT title FROM threads p WHERE p.id=t.parent_thread_id),
-       t.search_model
+       t.search_model,
+       COALESCE(subtree_usage.input_tokens,0),COALESCE(subtree_usage.output_tokens,0),
+       COALESCE(subtree_usage.cached_tokens,0),COALESCE(subtree_usage.missing_cache_requests,0),
+       COALESCE(subtree_usage.cost_usd_nanos,0),COALESCE(subtree_usage.cost_settled_requests,0)
 FROM threads t
 LEFT JOIN history_records boundary ON boundary.id=(
   SELECT MAX(id) FROM (
@@ -5409,14 +5446,38 @@ SELECT thread_id,SUM(input_tokens) AS input_tokens,SUM(output_tokens) AS output_
 FROM reasoning_audits
 "#;
 
+// Subtree rollup over a CTE `sub(root_id, id)` mapping each queried root to
+// itself and every descendant Thread. Keeps one authoritative spend/token
+// total inside Cybion for both single-thread reads and paginated lists.
+const SUBTREE_USAGE_SELECT: &str = r#"
+SELECT sub.root_id AS thread_id,
+       SUM(a.input_tokens) AS input_tokens,SUM(a.output_tokens) AS output_tokens,
+       SUM(a.cached_tokens) AS cached_tokens,
+       SUM(CASE WHEN a.input_tokens > 0 AND a.cached_tokens IS NULL THEN 1
+                WHEN a.input_tokens IS NULL AND a.cached_tokens IS NOT NULL THEN 1
+                ELSE 0 END) AS missing_cache_requests,
+       COALESCE(SUM(a.cost_usd_nanos),0) AS cost_usd_nanos,
+       SUM(CASE WHEN a.cost_usd_nanos IS NOT NULL THEN 1 ELSE 0 END) AS cost_settled_requests
+FROM sub
+JOIN reasoning_audits a ON a.thread_id=sub.id
+GROUP BY sub.root_id
+"#;
+
 fn load_thread(connection: &Connection, id: &str) -> Result<ThreadView, ApiError> {
     connection
         .query_row(
             &format!(
-                "{THREAD_VIEW_SELECT}
-                LEFT JOIN ({THREAD_USAGE_SELECT} WHERE thread_id=?1 GROUP BY thread_id) usage
-                  ON usage.thread_id=t.id
-                WHERE t.id=?1"
+                "WITH RECURSIVE sub(root_id,id) AS (
+                   SELECT ?1,?1
+                   UNION ALL
+                   SELECT sub.root_id,c.id FROM sub JOIN threads c ON c.parent_thread_id=sub.id
+                 )
+                 {THREAD_VIEW_SELECT}
+                 LEFT JOIN ({THREAD_USAGE_SELECT} WHERE thread_id=?1 GROUP BY thread_id) usage
+                   ON usage.thread_id=t.id
+                 LEFT JOIN ({SUBTREE_USAGE_SELECT}) subtree_usage
+                   ON subtree_usage.thread_id=t.id
+                 WHERE t.id=?1"
             ),
             [id],
             thread_from_row,
@@ -5577,6 +5638,7 @@ async fn create_thread_for(
             display_status: "ready".to_owned(),
             running_summary: None,
             usage: ThreadUsage::default(),
+            subtree_usage: ThreadUsage::default(),
             created_at: now(),
             updated_at: now(),
         };
@@ -5724,13 +5786,20 @@ async fn list_threads_for(
         }
         values.push(rusqlite::types::Value::Integer(limit as i64 + 1));
         let mut statement = connection.prepare(&format!(
-            "WITH page AS MATERIALIZED (
+            "WITH RECURSIVE page AS MATERIALIZED (
                  SELECT t.id FROM threads t WHERE {}
                  ORDER BY t.updated_at DESC,t.id DESC LIMIT ?
+             ),
+             sub(root_id,id) AS (
+                 SELECT id,id FROM page
+                 UNION ALL
+                 SELECT sub.root_id,c.id FROM sub JOIN threads c ON c.parent_thread_id=sub.id
              )
              {THREAD_VIEW_SELECT}
              LEFT JOIN ({THREAD_USAGE_SELECT} WHERE thread_id IN (SELECT id FROM page)
                         GROUP BY thread_id) usage ON usage.thread_id=t.id
+             LEFT JOIN ({SUBTREE_USAGE_SELECT}) subtree_usage
+               ON subtree_usage.thread_id=t.id
              WHERE t.id IN (SELECT id FROM page)
              ORDER BY t.updated_at DESC,t.id DESC",
             conditions.join(" AND ")
@@ -7595,6 +7664,7 @@ async fn process_request(
                 display_status: "failed".to_owned(),
                 running_summary: None,
                 usage: ThreadUsage::default(),
+                subtree_usage: ThreadUsage::default(),
                 created_at: now(),
                 updated_at: now(),
             },
