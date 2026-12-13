@@ -17,7 +17,7 @@ test("each row shows compact lifetime usage and the header exposes exact totals 
   await expect(page.getByRole("tooltip").locator("dt")).toHaveCount(6)
   await expect(page.getByRole("tooltip").locator("p")).toHaveCount(1)
   await page.keyboard.press("Escape")
-  const panel = page.locator('[data-slot="thread-usage-panel"]')
+  const panel = page.locator('[data-testid="leaf-panel"] [data-slot="thread-usage-panel"]')
   await expect(panel.locator("summary")).toContainText("累计 Token 1,234,567")
   await panel.locator("summary").focus()
   await page.keyboard.press("Enter")
@@ -40,9 +40,47 @@ test("each row shows compact lifetime usage and the header exposes exact totals 
   }
 })
 
+test("threads with subtrees distinguish Self and Subtree for every metric in panel and tooltip", async ({ page }) => {
+  await page.goto("/e2e/thread-usage.html#/threads/branch")
+  const branchRow = page.getByRole("link", { name: /未来场理论/ })
+  await expect(branchRow).toContainText("520.5M tokens")
+  await expect(branchRow).toContainText("缓存 80.5%")
+  await expect(branchRow).toContainText("$428.5946")
+  await branchRow.focus()
+  const tooltip = page.getByRole("tooltip")
+  await expect(tooltip.locator("thead th")).toHaveText(["", "本线程", "含子树"])
+  await expect(tooltip.locator("tbody tr")).toHaveCount(6)
+  await expect(tooltip).toContainText("10,234,567")
+  await expect(tooltip).toContainText("520,484,138")
+  await page.keyboard.press("Escape")
+
+  const panel = page.locator('[data-testid="branch-panel"] [data-slot="thread-usage-panel"]')
+  await panel.locator("summary").click()
+  for (const [language, selfHeader, subtreeHeader] of [
+    ["zh", "本线程", "含子树"],
+    ["en", "Self", "Subtree"],
+  ] as const) {
+    if (language === "en") await page.getByRole("button", { name: "Language", exact: true }).click()
+    await expect(panel.locator("summary")).toContainText("10,234,567")
+    await expect(panel.locator("summary")).toContainText("520,484,138")
+    await expect(panel.locator('[data-slot="thread-usage-scope"]')).toHaveText(`(${selfHeader} / ${subtreeHeader})`)
+    await expect(panel.locator("thead th")).toHaveText(["", selfHeader, subtreeHeader])
+    await expect(panel.locator("tbody tr")).toHaveCount(6)
+    await expect(panel.locator("tbody td")).toHaveText([
+      "10,234,567", "520,484,138",
+      "10,000,000", "511,726,107",
+      "234,567", "8,758,031",
+      "7,920,000", "411,698,345",
+      "79.2%", "80.5%",
+      "$8.1234", "$428.5946",
+    ])
+  }
+})
+
 test("usage stays visible in narrow light/dark layouts and both languages", async ({ page }) => {
   await page.goto("/e2e/thread-usage.html#/threads/measured")
-  await page.locator('[data-slot="thread-usage-panel"] summary').click()
+  await page.locator('[data-testid="leaf-panel"] [data-slot="thread-usage-panel"] summary').click()
+  await page.locator('[data-testid="branch-panel"] [data-slot="thread-usage-panel"] summary').click()
   for (const language of ["zh", "en"]) {
     if (language === "en") await page.getByRole("button", { name: "Language", exact: true }).click()
     for (const dark of [false, true]) {
@@ -60,7 +98,7 @@ test("usage stays visible in narrow light/dark layouts and both languages", asyn
 
 test("the header shows the latest context size against the compaction budget", async ({ page }) => {
   await page.goto("/e2e/thread-usage.html#/threads/measured")
-  const chip = page.locator('[data-slot="thread-context-usage"]')
+  const chip = page.locator('[data-testid="leaf-panel"] [data-slot="thread-context-usage"]')
   await expect(chip).toContainText("上下文 411.3K / 200K")
   await expect(chip).toHaveClass(/text-destructive/)
   await page.getByRole("button", { name: "Language", exact: true }).click()

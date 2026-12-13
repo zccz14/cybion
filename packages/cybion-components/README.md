@@ -56,7 +56,8 @@ import "@zccz14/cybion-components/styles.css"
 
 | 组件 | Props |
 | --- | --- |
-| `ThreadUsagePanel` / `ThreadUsageSummary` / `ThreadUsageDetails` | `usage: ThreadUsage` |
+| `ThreadUsagePanel` / `ThreadUsageDetails` | `usage: ThreadUsage` · `subtreeUsage?: ThreadUsage` |
+| `ThreadUsageSummary` | `usage: ThreadUsage` |
 | `ThreadStatusBadge` | `status: ThreadDisplayStatus` · `runningSummary?: string \| null` |
 
 ### 输入区

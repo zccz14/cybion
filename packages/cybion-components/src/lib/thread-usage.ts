@@ -30,3 +30,15 @@ export function threadCost(usage: ThreadUsage, language: "en" | "zh") {
   const digits = usd >= 0.01 ? 4 : 6
   return `$${usd.toLocaleString(language === "zh" ? "zh-CN" : "en", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
 }
+
+export function sameThreadUsage(a: ThreadUsage, b: ThreadUsage): boolean {
+  return (
+    a.input_tokens === b.input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.total_tokens === b.total_tokens &&
+    a.cached_tokens === b.cached_tokens &&
+    a.cache_hit_rate === b.cache_hit_rate &&
+    a.cost_usd_nanos === b.cost_usd_nanos &&
+    a.cost_settled_requests === b.cost_settled_requests
+  )
+}

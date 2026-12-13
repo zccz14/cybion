@@ -393,7 +393,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
       </div>}
       {headerActions}
     </div>
-    <ThreadUsagePanel usage={current.subtree_usage ?? current.usage} language={language} />
+    <ThreadUsagePanel usage={current.usage} subtreeUsage={current.subtree_usage} language={language} />
     {submit.error && <div className="shrink-0 p-3"><RequestError error={submit.error} onRetry={() => submitInput()} /></div>}
     {control.error && <div className="shrink-0 p-3"><RequestError error={control.error} /></div>}
     {generateTitle.error && <div className="shrink-0 p-3"><RequestError error={generateTitle.error} onRetry={() => generateTitle.mutate()} /></div>}

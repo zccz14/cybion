@@ -996,3 +996,31 @@ async fn supervisor_recovers_unsynced_grants_and_deletion_without_source_history
         1
     );
 }
+
+#[test]
+fn shared_view_exposes_both_self_and_subtree_usage() {
+    let (root, mut a, _, _) = fixture();
+    let child = "00000000-0000-4000-8000-000000000009";
+    a.execute(
+        "INSERT INTO threads(id,title,model,status,parent_thread_id,created_at,updated_at) VALUES(?,'Child','model','idle',?,1,1)",
+        params![child, THREAD],
+    )
+    .unwrap();
+    a.execute(
+        "INSERT INTO reasoning_audits(thread_id,model,status,started_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos) VALUES(?,'model','completed',10,1000,100,500,100000000),(?,'model','completed',11,3000,300,2500,400000000)",
+        params![THREAD, child],
+    )
+    .unwrap();
+    let _g = grant_b(&mut a);
+    let source = root.path().join("a.sqlite3");
+    let view = read_source(&source, "b", THREAD, None, |c, g| {
+        shared_view(c, "a", THREAD, g)
+    })
+    .unwrap();
+    assert_eq!(view.usage.total_tokens, 1_100);
+    assert_eq!(view.usage.cost_usd_nanos, 100_000_000);
+    assert_eq!(view.subtree_usage.total_tokens, 4_400);
+    assert_eq!(view.subtree_usage.cached_tokens, 3_000);
+    assert_eq!(view.subtree_usage.cache_hit_rate, Some(0.75));
+    assert_eq!(view.subtree_usage.cost_usd_nanos, 500_000_000);
+}
