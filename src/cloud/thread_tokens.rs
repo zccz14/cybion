@@ -32,6 +32,21 @@ pub(super) const ISSUER: &str = "https://cybion.ntnl.io";
 /// that a copy left in a Thread's archive is worthless before anyone reads it —
 /// which is what makes it safe to show in the conversation or hand to a command.
 const TTL_SECONDS: i64 = 60;
+/// Environment variable automatically populated for owned-device `bash` calls.
+pub(super) const ENV_VAR: &str = "CYBION_THREAD_TOKEN";
+const MIN_BASH_TTL_SECONDS: i64 = 60;
+const MAX_BASH_TTL_SECONDS: i64 = 600;
+const BASH_TTL_GRACE_SECONDS: i64 = 30;
+
+/// Aligns an injected `bash` token's lifetime with the command's own timeout,
+/// keeping a small grace window without minting long-lived credentials.
+pub(super) fn bash_ttl_seconds(timeout_seconds: Option<i64>) -> i64 {
+    timeout_seconds
+        .filter(|seconds| *seconds >= 1)
+        .unwrap_or(DEFAULT_WORKER_CALL_TIMEOUT_SECONDS)
+        .saturating_add(BASH_TTL_GRACE_SECONDS)
+        .clamp(MIN_BASH_TTL_SECONDS, MAX_BASH_TTL_SECONDS)
+}
 
 /// One signing key. The private half never leaves the operator database, and the
 /// `kid` is derived from the public half so a verifier never sees a silent swap.
@@ -129,8 +144,18 @@ impl Issuer {
 
     /// Signs one token for one Thread and its owning user with the current key.
     pub(super) fn issue(&self, thread_id: &str, user_id: &str) -> (String, i64) {
+        self.issue_with_ttl(thread_id, user_id, TTL_SECONDS)
+    }
+
+    /// Signs one token for one Thread and its owning user with an explicit TTL.
+    pub(super) fn issue_with_ttl(
+        &self,
+        thread_id: &str,
+        user_id: &str,
+        ttl_seconds: i64,
+    ) -> (String, i64) {
         let issued_at = now();
-        let expires_at = issued_at + TTL_SECONDS;
+        let expires_at = issued_at + ttl_seconds.max(1);
         let header = json!({"alg":"EdDSA","kid":self.current.kid,"typ":"JWT"}).to_string();
         let claims = json!({
             "iss": ISSUER,
@@ -254,4 +279,32 @@ pub(super) async fn rotate(
     let jwks = rotated.jwks();
     *state.thread_tokens.lock().await = rotated;
     Ok(Json(jwks))
+}
+
+/// Mints a fresh Thread token sized for an outbound owned-device `bash` call.
+pub(super) async fn issue_for_bash(
+    state: &AppState,
+    thread_id: &str,
+    user_id: &str,
+    timeout_seconds: Option<i64>,
+) -> String {
+    let ttl = bash_ttl_seconds(timeout_seconds);
+    state
+        .thread_tokens
+        .lock()
+        .await
+        .issue_with_ttl(thread_id, user_id, ttl)
+        .0
+}
+
+/// Inserts `CYBION_THREAD_TOKEN` into an outbound `bash` arguments object's
+/// `env` map in memory, never mutating what is stored in SQLite.
+pub(super) fn inject_bash_env(arguments: &mut Value, token: String) {
+    let Some(object) = arguments.as_object_mut() else {
+        return;
+    };
+    let env = object.entry("env".to_owned()).or_insert_with(|| json!({}));
+    if let Some(map) = env.as_object_mut() {
+        map.insert(ENV_VAR.to_owned(), Value::String(token));
+    }
 }

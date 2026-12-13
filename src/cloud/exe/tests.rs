@@ -36,6 +36,8 @@ fn pending(name: &str, arguments: Value) -> PendingCall {
     PendingCall {
         id: "call".into(),
         worker_id: "worker".into(),
+        thread_id: "thread-1".into(),
+        is_shared: false,
         address: "address".into(),
         name: name.into(),
         arguments_json: arguments.to_string(),
@@ -188,16 +190,19 @@ fn a_sealed_call_opens_only_for_its_device() {
 
 #[test]
 fn every_worker_tool_maps_onto_its_exe_verb_without_controller_fields() {
-    let encoded = encode_call(&pending(
-        "bash",
-        json!({
-            "worker_id": "worker",
-            "command": "uname -a",
-            "cwd": "/tmp",
-            "timeout_seconds": 30,
-            "summary": "inspect the device"
-        }),
-    ))
+    let encoded = encode_call(
+        &pending(
+            "bash",
+            json!({
+                "worker_id": "worker",
+                "command": "uname -a",
+                "cwd": "/tmp",
+                "timeout_seconds": 30,
+                "summary": "inspect the device"
+            }),
+        ),
+        Some("signed.jwt.token"),
+    )
     .expect("bash maps onto shell");
     let plaintext: Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(plaintext["name"], "shell");
@@ -205,14 +210,18 @@ fn every_worker_tool_maps_onto_its_exe_verb_without_controller_fields() {
     assert_eq!(args["command"], "uname -a");
     assert_eq!(args["cwd"], "/tmp");
     assert_eq!(args["timeout_seconds"], 30);
+    assert_eq!(args["env"][thread_tokens::ENV_VAR], "signed.jwt.token");
     assert!(args.get("worker_id").is_none());
     assert!(args.get("summary").is_none());
 
     let image: Value = serde_json::from_str(
-        &encode_call(&pending(
-            "view_image",
-            json!({"worker_id":"w","summary":"see","path":"/tmp/pic.png"}),
-        ))
+        &encode_call(
+            &pending(
+                "view_image",
+                json!({"worker_id":"w","summary":"see","path":"/tmp/pic.png"}),
+            ),
+            Some("unused.token"),
+        )
         .expect("view_image encodes"),
     )
     .unwrap();
@@ -220,9 +229,12 @@ fn every_worker_tool_maps_onto_its_exe_verb_without_controller_fields() {
     let iargs: Value = serde_json::from_str(image["args"].as_str().unwrap()).unwrap();
     assert_eq!(iargs, json!({"path":"/tmp/pic.png"}));
 
-    assert!(encode_call(&pending("unknown_tool", json!({"action":"status"}))).is_none());
-    assert!(encode_call(&pending("bash", json!({"command":"echo hi"}))).is_some());
-    assert!(encode_call(&pending("bash", json!({"note":"no command"}))).is_none());
+    assert!(encode_call(&pending("unknown_tool", json!({"action":"status"})), None).is_none());
+    let plain_bash = encode_call(&pending("bash", json!({"command":"echo hi"})), None).unwrap();
+    let plain_outer: Value = serde_json::from_str(&plain_bash).unwrap();
+    let plain_args: Value = serde_json::from_str(plain_outer["args"].as_str().unwrap()).unwrap();
+    assert!(plain_args.get("env").is_none());
+    assert!(encode_call(&pending("bash", json!({"note":"no command"})), None).is_none());
 }
 
 #[test]

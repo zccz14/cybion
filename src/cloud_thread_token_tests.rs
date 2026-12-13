@@ -209,3 +209,13 @@ fn rotating_promotes_the_standby_every_verifier_already_has() {
         published_keys(&published_after)
     );
 }
+
+#[test]
+fn bash_token_ttl_aligns_with_timeout_within_bounds() {
+    assert_eq!(thread_tokens::bash_ttl_seconds(None), 600);
+    assert_eq!(thread_tokens::bash_ttl_seconds(Some(0)), 600);
+    assert_eq!(thread_tokens::bash_ttl_seconds(Some(10)), 60);
+    assert_eq!(thread_tokens::bash_ttl_seconds(Some(90)), 120);
+    assert_eq!(thread_tokens::bash_ttl_seconds(Some(300)), 330);
+    assert_eq!(thread_tokens::bash_ttl_seconds(Some(3600)), 600);
+}

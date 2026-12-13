@@ -192,7 +192,7 @@ pub(super) fn replay(
     id: &str,
 ) -> Result<Option<WorkerCall>, ApiError> {
     let tx = c.unchecked_transaction()?;
-    let call = tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json FROM worker_calls WHERE id=? AND worker_id=? AND status='delivered' AND worker_boot_id=? AND received_at IS NULL AND dispatch_retry_at<=?",params![id,worker,boot,now()],call_row).optional()?;
+    let call = tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json,caller_user_id IS NOT NULL FROM worker_calls WHERE id=? AND worker_id=? AND status='delivered' AND worker_boot_id=? AND received_at IS NULL AND dispatch_retry_at<=?",params![id,worker,boot,now()],call_row).optional()?;
     if call.is_some() && !worker_sharing::gate(&tx, id)? {
         tx.commit()?;
         return Ok(None);
@@ -208,6 +208,7 @@ fn call_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerCall> {
         input_record_id: r.get(2)?,
         name: r.get(3)?,
         arguments: serde_json::from_str(&arguments).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        is_shared: r.get(5)?,
     })
 }
 
@@ -243,7 +244,7 @@ pub(super) fn claim(
     // time lets due retries compete ahead of later arrivals, rather than
     // putting every new (retry_at=0) job ahead of retries forever.
     for _ in 0..DISPATCH_BATCH {
-        let call=tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json FROM worker_calls INDEXED BY worker_calls_queued WHERE worker_id=? AND status='queued' AND MAX(created_at,dispatch_retry_at)<=? ORDER BY MAX(created_at,dispatch_retry_at),created_at,id LIMIT 1",params![worker,now()],call_row).optional()?;
+        let call=tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json,caller_user_id IS NOT NULL FROM worker_calls INDEXED BY worker_calls_queued WHERE worker_id=? AND status='queued' AND MAX(created_at,dispatch_retry_at)<=? ORDER BY MAX(created_at,dispatch_retry_at),created_at,id LIMIT 1",params![worker,now()],call_row).optional()?;
         let Some(call) = call else {
             break;
         };
@@ -306,6 +307,27 @@ pub(super) fn next_call(
     }
 }
 
+enum OutboundEvent {
+    Raw(&'static str, Value),
+    ToolCall(WorkerCall),
+}
+
+/// Signs and injects `CYBION_THREAD_TOKEN` into an outbound owned-device `bash`
+/// call just before delivery. Shared-worker calls (`is_shared`) and non-thread
+/// calls are never given a token, and SQLite never stores it.
+async fn prepare_outbound_call(state: &AppState, user: &User, mut call: WorkerCall) -> WorkerCall {
+    if call.name == "bash" && !call.is_shared && !call.thread_id.is_empty() {
+        let timeout = call
+            .arguments
+            .get("timeout_seconds")
+            .and_then(Value::as_i64)
+            .filter(|seconds| *seconds >= 1);
+        let token = thread_tokens::issue_for_bash(state, &call.thread_id, &user.id, timeout).await;
+        thread_tokens::inject_bash_env(&mut call.arguments, token);
+    }
+    call
+}
+
 pub(super) async fn events(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -334,9 +356,9 @@ pub(super) async fn events(
                 move |c| {
                     allow_report(c,&worker,boot.as_deref())?;
                     let event = if let Some(upgrade)=ready_upgrade(c,&worker,boot.as_deref())? {
-                        Some(("upgrade",upgrade))
+                        Some(OutboundEvent::Raw("upgrade",upgrade))
                     } else if let Some(cancelled)=cancel_notice(c,&worker,boot.as_deref())? {
-                        Some(("cancel",json!({"id":cancelled})))
+                        Some(OutboundEvent::Raw("cancel",json!({"id":cancelled})))
                     } else {
                         // Refresh the rotation every second: calls claimed
                         // during this connection would otherwise only be
@@ -344,7 +366,7 @@ pub(super) async fn events(
                         for id in pending_call_ids(c,&worker,boot.as_deref())? {
                             if !ids.contains(&id) {ids.push_back(id);}
                         }
-                        next_call(c,&worker,boot.as_deref(),&mut ids,replay_first)?.map(|call|("tool_call",serde_json::to_value(call).expect("Worker call serializes")))
+                        next_call(c,&worker,boot.as_deref(),&mut ids,replay_first)?.map(OutboundEvent::ToolCall)
                     };
                     Ok((event,ids))
                 }
@@ -352,8 +374,17 @@ pub(super) async fn events(
             match result {
                 Ok((event,ids)) => {
                     replay_ids=ids;
-                    if let Some((name,payload))=event {yield Ok(Event::default().event(name).data(payload.to_string()));}
-                    else {yield Ok(Event::default().event("heartbeat").data("{}"));}
+                    match event {
+                        Some(OutboundEvent::Raw(name,payload)) => {
+                            yield Ok(Event::default().event(name).data(payload.to_string()));
+                        }
+                        Some(OutboundEvent::ToolCall(call)) => {
+                            let call = prepare_outbound_call(&state, &user, call).await;
+                            let payload = serde_json::to_value(call).expect("Worker call serializes");
+                            yield Ok(Event::default().event("tool_call").data(payload.to_string()));
+                        }
+                        None => {yield Ok(Event::default().event("heartbeat").data("{}"));}
+                    }
                 },
                 Err(error) => {tracing::warn!(error=%error.message,"Worker event stream ended");break;}
             }

@@ -56,4 +56,4 @@ Cybion 是 Agent Harness 平台产品，底层由 **Norm**（`norm.ntnl.io`）�
 
 ## Cybion Thread Token
 
-Cybion 作为 Agent Harness 基础设施，提供了统一的 API 接口，方便 Agent 开发者调用和集成。反过来说，当前线程有可能是通过 API 创建和管理的。当本线程需要调用外部服务时，需要鉴权。出于安全原因，Cybion 提供了 `create_thread_token` 工具来签发一次性的短时线程令牌（`sub` 为本线程 ID，`user_id` 为所属用户 ID），线程可以使用该令牌向支持验证 Cybion Thread Token 的目标服务发送请求。注意，令牌会在极短时间内过期，每次请求都应重新签发并立即发送至目标服务。
+Cybion 作为 Agent Harness 基础设施，提供了统一的 API 接口，方便 Agent 开发者调用和集成。反过来说，当前线程有可能是通过 API 创建和管理的。当本线程需要调用外部服务时，需要鉴权。出于安全原因，Cybion 使用短时线程令牌（EdDSA JWT，`sub` 为本线程 ID，`user_id` 为所属用户 ID，`iss` 为 `https://cybion.ntnl.io`，公钥发布在 `/.well-known/jwks.json`）证明本线程身份。在自有设备（`access: "owner"`）上执行 `bash` 时，控制器会在派发瞬间自动签发并注入环境变量 `$CYBION_THREAD_TOKEN`（有效期随 `timeout_seconds` 对齐，60–600 秒），命令或 CLI 直接读取 `$CYBION_THREAD_TOKEN` 即可，不必再先调 `create_thread_token`。共享设备（`access: "shared"`）不会自动注入；仅在共享设备、对话中直接展示或长脚本续签时，再调用 `create_thread_token` 手动签发（60 秒有效）。

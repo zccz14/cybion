@@ -871,6 +871,8 @@ pub(super) async fn add_device(
 struct PendingCall {
     id: String,
     worker_id: String,
+    thread_id: String,
+    is_shared: bool,
     address: String,
     name: String,
     arguments_json: String,
@@ -883,7 +885,7 @@ struct PendingCall {
 
 fn pending_calls(c: &Connection) -> Result<Vec<PendingCall>, ApiError> {
     let mut statement = c.prepare(
-        "SELECT c.id,c.worker_id,w.exe_address,c.name,c.arguments_json,c.status,c.exe_call_id,c.exe_envelope,c.cancel_requested_at,c.cancel_notified_at
+        "SELECT c.id,c.worker_id,c.thread_id,c.caller_user_id IS NOT NULL,w.exe_address,c.name,c.arguments_json,c.status,c.exe_call_id,c.exe_envelope,c.cancel_requested_at,c.cancel_notified_at
          FROM worker_calls c INDEXED BY worker_calls_exe_pending JOIN workers w ON w.id=c.worker_id
          WHERE w.kind='exe' AND w.deleted_at IS NULL
            AND (c.status IN ('queued','delivered') OR (c.cancel_requested_at IS NOT NULL AND c.cancel_notified_at IS NULL))
@@ -893,14 +895,16 @@ fn pending_calls(c: &Connection) -> Result<Vec<PendingCall>, ApiError> {
         Ok(PendingCall {
             id: r.get(0)?,
             worker_id: r.get(1)?,
-            address: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            name: r.get(3)?,
-            arguments_json: r.get(4)?,
-            status: r.get(5)?,
-            exe_call_id: r.get(6)?,
-            envelope: r.get(7)?,
-            cancel_requested_at: r.get(8)?,
-            cancel_notified_at: r.get(9)?,
+            thread_id: r.get(2)?,
+            is_shared: r.get(3)?,
+            address: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            name: r.get(5)?,
+            arguments_json: r.get(6)?,
+            status: r.get(7)?,
+            exe_call_id: r.get(8)?,
+            envelope: r.get(9)?,
+            cancel_requested_at: r.get(10)?,
+            cancel_notified_at: r.get(11)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1033,7 +1037,20 @@ impl Driver {
         call: &PendingCall,
         identity: &Identity,
     ) -> Result<(), ApiError> {
-        let Some(plaintext) = encode_call(call) else {
+        let thread_token = if call.name == "bash" && !call.is_shared && !call.thread_id.is_empty() {
+            Some(
+                thread_tokens::issue_for_bash(
+                    state,
+                    &call.thread_id,
+                    &user.id,
+                    Some(call.timeout_seconds()),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let Some(plaintext) = encode_call(call, thread_token.as_deref()) else {
             self.failures.remove(&call.id);
             let message = format!("{} could not be encoded for an eXe device", call.name);
             return self
@@ -1306,20 +1323,26 @@ pub(super) fn supports_tool(name: &str) -> bool {
 
 /// Maps one Cybion Worker tool call onto the corresponding eXe `SealedCall`.
 /// A device never sees the worker id, the summary, or any controller-only field.
-fn encode_call(call: &PendingCall) -> Option<String> {
+fn encode_call(call: &PendingCall, thread_token: Option<&str>) -> Option<String> {
     let arguments: Value = serde_json::from_str(&call.arguments_json).ok()?;
     match call.name.as_str() {
-        "bash" => encode_bash(&arguments),
+        "bash" => encode_bash(&arguments, thread_token),
         "view_image" => encode_view_image(&arguments),
         _ => None,
     }
 }
 
-fn encode_bash(arguments: &Value) -> Option<String> {
+fn encode_bash(arguments: &Value, thread_token: Option<&str>) -> Option<String> {
     let command = arguments.get("command")?.as_str()?;
     let mut ask = json!({ "command": command });
     if let Some(cwd) = arguments.get("cwd").and_then(Value::as_str) {
         ask["cwd"] = json!(cwd);
+    }
+    if let Some(env) = arguments.get("env").and_then(Value::as_object) {
+        ask["env"] = Value::Object(env.clone());
+    }
+    if let Some(token) = thread_token {
+        thread_tokens::inject_bash_env(&mut ask, token.to_owned());
     }
     let timeout = arguments
         .get("timeout_seconds")
