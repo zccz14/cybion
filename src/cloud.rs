@@ -4347,6 +4347,8 @@ struct WorkerCall {
     input_record_id: Option<i64>,
     name: String,
     arguments: Value,
+    #[serde(skip)]
+    is_shared: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
