@@ -105,6 +105,6 @@ function SharedThreadReader({ language, sessionId, userId, ownerId, threadId, re
 function summarize(thread: SharedThread): CybionThreadSummary {
   return {
     id: thread.id, title: thread.title, status: thread.status, display_status: thread.display_status,
-    running_summary: thread.running_summary, usage: thread.usage,
+    running_summary: thread.running_summary, usage: thread.usage, subtree_usage: thread.subtree_usage,
   }
 }

@@ -96,12 +96,12 @@ export function ThreadLink({ thread, language, to, badge }: {
         </span>
       </NavLink>
     </TooltipTrigger>
-    <TooltipContent side="right" className="max-w-72 flex-col items-start motion-reduce:animate-none">
+    <TooltipContent side="right" className="max-w-80 flex-col items-start motion-reduce:animate-none">
       <span className="max-w-full break-words font-medium">{thread.title}</span>
       {summary !== "" && <span className="max-w-full break-words">{summary}</span>}
       <span>{hint}</span>
       {thread.created_by === "api" && <span className="max-w-full break-words">{language === "zh" ? "由集成 API 创建" : "Created via the integration API"}{thread.external_ref ? ` · ${thread.external_ref}` : ""}</span>}
-      <div className="mt-2 w-full border-t border-current/20 pt-2"><ThreadUsageDetails usage={displayedUsage} language={language} /></div>
+      <div className="mt-2 w-full border-t border-current/20 pt-2"><ThreadUsageDetails usage={thread.usage} subtreeUsage={thread.subtree_usage} language={language} /></div>
     </TooltipContent>
   </Tooltip>
 }
