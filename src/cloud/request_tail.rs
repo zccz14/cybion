@@ -101,6 +101,12 @@ struct Spend {
     /// How long that last request took. None when it never finished: an
     /// aborted attempt is not a pace to report.
     last_request_seconds: Option<i64>,
+    /// Current context tokens against the compaction budget: the newest
+    /// inference audit's reported input when no checkpoint superseded it, or
+    /// the estimated post-checkpoint replay size until an inference settles.
+    context_tokens: Option<i64>,
+    /// True when `context_tokens` is estimated from the post-checkpoint range.
+    context_estimated: bool,
     /// The user message that opened the current turn, and how many inference
     /// requests this Thread has begun since it.
     turn_started_at: Option<i64>,
@@ -150,7 +156,7 @@ fn read_spend(connection: &Connection, thread_id: &str) -> Result<Spend, ApiErro
     )?;
     let last = connection
         .query_row(
-            "SELECT input_tokens,cost_usd_nanos,started_at,finished_at FROM reasoning_audits
+            "SELECT input_tokens,cost_usd_nanos,started_at,finished_at,idx_tail FROM reasoning_audits
              WHERE thread_id=? AND request_kind='inference' AND input_tokens IS NOT NULL
              ORDER BY id DESC LIMIT 1",
             [thread_id],
@@ -160,10 +166,53 @@ fn read_spend(connection: &Connection, thread_id: &str) -> Result<Spend, ApiErro
                     row.get::<_, Option<i64>>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             },
         )
         .optional()?;
+    let latest_checkpoint: Option<(i64, i64)> = connection
+        .query_row(
+            "SELECT id,created_at FROM history_records
+             WHERE thread_id=? AND kind='checkpoint'
+             ORDER BY id DESC LIMIT 1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let last_pre_checkpoint = match (latest_checkpoint, last) {
+        (
+            Some((checkpoint_id, checkpoint_created_at)),
+            Some((_, _, started, finished, idx_tail)),
+        ) => match idx_tail {
+            Some(tail) => tail < checkpoint_id,
+            None => finished.unwrap_or(started) < checkpoint_created_at,
+        },
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let (context_tokens, context_estimated) = if let Some((checkpoint_id, _)) = latest_checkpoint
+        && last_pre_checkpoint
+    {
+        let protocol_tail: Option<i64> = connection.query_row(
+            &format!(
+                "SELECT MAX(id) FROM history_records WHERE thread_id=? AND {PROTOCOL_RECORDS}"
+            ),
+            [thread_id],
+            |row| row.get(0),
+        )?;
+        match protocol_tail {
+            Some(tail) if tail >= checkpoint_id => {
+                let bytes = estimate_range_bytes(connection, thread_id, checkpoint_id, tail)?;
+                let estimated = (bytes + CONTEXT_ESTIMATE_BYTES_PER_TOKEN - 1)
+                    / CONTEXT_ESTIMATE_BYTES_PER_TOKEN;
+                (Some(estimated), true)
+            }
+            _ => (None, false),
+        }
+    } else {
+        (last.and_then(|(input, _, _, _, _)| input), false)
+    };
     // Two point lookups over indexes this schema already keeps: the newest user
     // record opens the turn, the record before it says how long the Thread was
     // silent. The count since that message is one index range. All three are
@@ -213,10 +262,12 @@ fn read_spend(connection: &Connection, thread_id: &str) -> Result<Spend, ApiErro
         cached_tokens: usage.3,
         cost_usd_nanos: usage.4,
         settled: usage.5,
-        last_input_tokens: last.and_then(|(input, _, _, _)| input),
-        last_cost_usd_nanos: last.and_then(|(_, cost, _, _)| cost),
+        last_input_tokens: last.and_then(|(input, _, _, _, _)| input),
+        last_cost_usd_nanos: last.and_then(|(_, cost, _, _, _)| cost),
         last_request_seconds: last
-            .and_then(|(_, _, started, finished)| finished.map(|f| (f - started).max(0))),
+            .and_then(|(_, _, started, finished, _)| finished.map(|f| (f - started).max(0))),
+        context_tokens,
+        context_estimated,
         turn_started_at: turn.map(|(_, created_at)| created_at),
         turn_requests,
         quiet_seconds,
@@ -317,17 +368,18 @@ impl Spend {
     /// when its budget is nearly gone: automatic compaction is about to replace
     /// the conversation, so the model should write down what matters first.
     fn context(&self) -> Option<String> {
-        let input = self.last_input_tokens?;
+        let input = self.context_tokens?;
         let budget = self.budget?;
+        let prefix = if self.context_estimated { "~" } else { "" };
         if budget <= 0 {
             return Some(format!(
-                "Context {} tokens; automatic compaction is off.",
+                "Context {prefix}{} tokens; automatic compaction is off.",
                 tokens(input)
             ));
         }
         let share = (i128::from(input) * 100 / i128::from(budget)).max(0);
         let mut line = format!(
-            "Context {} of the {} budget ({share}%).",
+            "Context {prefix}{} of the {} budget ({share}%).",
             tokens(input),
             tokens(budget)
         );
@@ -631,7 +683,7 @@ pub(super) fn append(
             "cached_tokens": spend.cached_tokens,
             "cost_usd_nanos": spend.cost_usd_nanos,
             "cost_settled_requests": spend.settled,
-            "context_tokens": spend.last_input_tokens,
+            "context_tokens": spend.context_tokens,
             "context_budget_tokens": spend.budget,
             "last_request_seconds": spend.last_request_seconds,
             "turn_started_at": spend.turn_started_at,

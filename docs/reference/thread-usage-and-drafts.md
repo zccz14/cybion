@@ -31,7 +31,8 @@ time — no rollup table, no triggers to keep in step — because the aggregate 
 cheap and because the rows behind it keep changing while their requests run.
 
 The conversation header separately shows the latest context: the input Tokens of
-the most recent inference request (`context_tokens`) against the effective
+the most recent inference request (`context_tokens`, cleared to `null` after a
+newer checkpoint until a post-checkpoint inference settles) against the effective
 automatic compaction budget (`context_budget_tokens` on the thread, falling back
 to the user's default). The chip turns warning-colored once the recorded context
 reaches the budget, and reads "auto-compaction off" when the budget is 0.

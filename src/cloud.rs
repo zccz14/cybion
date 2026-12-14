@@ -5360,7 +5360,21 @@ SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.cr
        COALESCE(usage.input_tokens,0),COALESCE(usage.output_tokens,0),
        COALESCE(usage.cached_tokens,0),COALESCE(usage.missing_cache_requests,0),
        t.context_budget_tokens,
-       (SELECT ra.input_tokens FROM reasoning_audits ra
+       (SELECT CASE
+                 WHEN ra.idx_tail IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM history_records cp INDEXED BY history_records_thread_kind_created
+                     WHERE cp.thread_id=t.id AND cp.kind='checkpoint' AND cp.id>ra.idx_tail
+                  )
+                 THEN NULL
+                 WHEN ra.idx_tail IS NULL
+                  AND COALESCE((SELECT cp.created_at FROM history_records cp INDEXED BY history_records_thread_kind_created
+                                 WHERE cp.thread_id=t.id AND cp.kind='checkpoint'
+                                 ORDER BY cp.id DESC LIMIT 1), -1) > COALESCE(ra.finished_at, ra.started_at)
+                 THEN NULL
+                 ELSE ra.input_tokens
+               END
+          FROM reasoning_audits ra
          WHERE ra.thread_id=t.id AND ra.request_kind='inference' AND ra.input_tokens IS NOT NULL
          ORDER BY ra.id DESC LIMIT 1),
        t.minimal_mode,t.purpose,t.archived_at,t.created_by,t.external_ref,

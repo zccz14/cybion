@@ -114,7 +114,11 @@ free: the line names how many requests have an amount and how many do not, and a
 Thread whose upstream does not settle cost says so instead of reporting `$0.00`.
 And the context sentence is the one place the model is warned before an automatic
 compaction replaces the conversation; at 80% of the budget it adds a sentence
-asking for narrow reads and for what matters to be written into the reply.
+asking for `compact_context` instead of ending the turn early. Right after a
+checkpoint, before any post-checkpoint inference has settled, the context
+sentence and `payload.spend.context_tokens` use the estimated post-checkpoint
+replay range (rendered with a `~` prefix) instead of the stale pre-compaction
+inference input.
 
 `payload.spend` carries the same numbers structurally, so a browser can render
 them without parsing the sentence.
