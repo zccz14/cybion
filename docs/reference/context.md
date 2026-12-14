@@ -318,9 +318,12 @@ A Thread can also be told which Manuals it must hold from the start. Presets
 `initial_manual_ids`; creating a Thread copies the chosen preset's list onto
 `threads.initial_manual_ids`, and the thread settings popover edits that
 Thread's own list directly. Creating a Thread copies the list into
-`thread_manual_loads` before the first input compiles, which is the whole
-promise: the first request of the Thread already carries every copy as a
-developer message, and no turn is spent calling `load_manual`. The list is
+`thread_manual_loads` before the first input arrives, and the Controller
+appends their `manual_loaded` records ahead of the Thread's first protocol
+record (`input` or `context`). Every Thread started from the same preset
+therefore replays the same developer-message prefix in the same order before
+its own prompt — hitting the upstream prompt cache — and no turn is spent
+calling `load_manual`. The list is
 stored as a JSON array of ids, and an id that no longer resolves — deleted, or
 hidden by the trash — is skipped instead of failing the creation.
 

@@ -951,3 +951,308 @@ async fn the_initial_manual_picker_lists_the_common_root_and_the_users_manuals()
         "a picker entry carries no body"
     );
 }
+
+/// Initial Manuals are persisted ahead of the Thread's first user input so two
+/// Threads created from the same preset with different prompts replay a
+/// byte-identical developer prefix before their inputs — hitting the upstream
+/// prompt cache — without duplicating deliveries on the first compile.
+#[tokio::test]
+async fn initial_manuals_precede_the_first_input_so_same_preset_threads_share_a_cache_prefix() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "initial-prefix-cache").unwrap();
+    let first = "80000000-0000-4000-8000-000000000001";
+    let second = "80000000-0000-4000-8000-000000000002";
+    user_db(&state, &user, true, move |connection| {
+        insert_manual(connection, first, "公共前缀手册甲");
+        insert_manual(connection, second, "公共前缀手册乙");
+        set_user_initial(connection, &[first, second]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let thread_a = create_test_thread(&state, &user).await;
+    let thread_b = create_test_thread(&state, &user).await;
+
+    // Before the first input, the Thread remains empty: no history records have
+    // been frozen yet, loaded view has no replay range, and Continue is refused.
+    assert!(
+        history_for(&state, &user, thread_a.id.clone(), 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let loaded_before = loaded_manuals_for(&state, &user, thread_a.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(loaded_before.head, None);
+    assert_eq!(loaded_before.tail, None);
+    assert_eq!(loaded_before.loaded, vec![first, second]);
+    let continue_error = user_db(&state, &user, true, {
+        let id = thread_a.id.clone();
+        let data_dir = state.data_dir.clone();
+        move |connection| {
+            thread_controls::record_request(
+                connection,
+                &data_dir,
+                &id,
+                thread_controls::RequestInput::Continue,
+            )
+        }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(continue_error.status, StatusCode::CONFLICT);
+
+    let compile_first_turn = |thread_id: String, prompt: &'static str| {
+        let state = state.clone();
+        let user = user.clone();
+        let data_dir = state.data_dir.clone();
+        async move {
+            user_db(&state, &user, true, move |connection| {
+                let (input_id, operation) = thread_controls::record_request(
+                    connection,
+                    &data_dir,
+                    &thread_id,
+                    thread_controls::RequestInput::Prompt(json!({
+                        "role": "user",
+                        "content": prompt,
+                    })),
+                )?;
+                assert_eq!(operation, thread_controls::RequestOperation::Inference);
+                let compiled =
+                    recovery::current_context(connection, &data_dir, &thread_id, input_id, None)?;
+                let manual_loaded_ids: Vec<i64> = connection
+                    .prepare(
+                        "SELECT id FROM history_records
+                         WHERE thread_id=? AND kind='activity'
+                           AND json_extract(payload,'$.type')='manual_loaded'
+                         ORDER BY id",
+                    )?
+                    .query_map([&thread_id], |row| row.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let window = thread_history_tail(connection, &data_dir, &thread_id)?;
+                Ok((input_id, compiled.items, manual_loaded_ids, window))
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    let (input_a, items_a, loaded_ids_a, window_a) =
+        compile_first_turn(thread_a.id.clone(), "线程甲的独立任务").await;
+    let (input_b, items_b, loaded_ids_b, _window_b) =
+        compile_first_turn(thread_b.id.clone(), "线程乙的独立任务").await;
+
+    assert_eq!(
+        loaded_ids_a.len(),
+        2,
+        "no duplicate manual_loaded after input"
+    );
+    assert_eq!(
+        loaded_ids_b.len(),
+        2,
+        "no duplicate manual_loaded after input"
+    );
+    assert!(
+        loaded_ids_a.iter().all(|id| *id < input_a),
+        "opening manual_loaded records must precede the first input record"
+    );
+    assert!(
+        loaded_ids_b.iter().all(|id| *id < input_b),
+        "opening manual_loaded records must precede the first input record"
+    );
+
+    // Replay order: [Manual 1, Manual 2, User Input, Request Tail].
+    assert_eq!(items_a[0]["role"], "developer");
+    assert!(
+        items_a[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("公共前缀手册甲")
+    );
+    assert_eq!(items_a[1]["role"], "developer");
+    assert!(
+        items_a[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("公共前缀手册乙")
+    );
+    assert_eq!(items_a[2]["role"], "user");
+    assert_eq!(items_a[2]["content"], "线程甲的独立任务");
+    assert_eq!(items_b[2]["role"], "user");
+    assert_eq!(items_b[2]["content"], "线程乙的独立任务");
+
+    // Byte-identical prefix across Threads created from the same preset.
+    assert_eq!(
+        serde_json::to_string(&items_a[..2]).unwrap(),
+        serde_json::to_string(&items_b[..2]).unwrap(),
+        "same-preset Threads must produce a byte-identical prefix before User Input"
+    );
+
+    // Opening manual records belong to the first turn in history/window, so a
+    // single-turn Thread exposes no spurious load-earlier button.
+    assert!(!window_a.has_older);
+    assert!(window_a.records.iter().any(|r| r.id == loaded_ids_a[0]));
+    assert!(window_a.records.iter().any(|r| r.id == input_a));
+}
+
+/// An integration that attaches background context (`POST /api/threads/{id}/context`)
+/// before sending the first human message still gets initial Manuals first, so
+/// per-ticket context does not bust the preset's shared Manual cache prefix.
+#[tokio::test]
+async fn initial_manuals_precede_integration_context_and_are_not_duplicated_on_first_input() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "initial-before-context").unwrap();
+    let first = "81000000-0000-4000-8000-000000000001";
+    let second = "81000000-0000-4000-8000-000000000002";
+    user_db(&state, &user, true, move |connection| {
+        insert_manual(connection, first, "集成手册甲");
+        insert_manual(connection, second, "集成手册乙");
+        set_user_initial(connection, &[first, second]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let thread = create_test_thread(&state, &user).await;
+    let ack = thread_context(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(thread.id.clone()),
+        Json(ThreadContextInput {
+            content: "工单 #42：订单回调延迟".to_owned(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+
+    let data_dir = state.data_dir.clone();
+    let thread_id = thread.id.clone();
+    let (items, manual_loaded_count) = user_db(&state, &user, true, move |connection| {
+        let (input_id, _) = thread_controls::record_request(
+            connection,
+            &data_dir,
+            &thread_id,
+            thread_controls::RequestInput::Prompt(json!({
+                "role": "user",
+                "content": "请排查原因",
+            })),
+        )?;
+        assert!(ack.record_idx < input_id);
+        let compiled =
+            recovery::current_context(connection, &data_dir, &thread_id, input_id, None)?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE thread_id=? AND kind='activity'
+               AND json_extract(payload,'$.type')='manual_loaded'",
+            [&thread_id],
+            |row| row.get(0),
+        )?;
+        Ok((compiled.items, count))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(manual_loaded_count, 2);
+    assert_eq!(items[0]["role"], "developer");
+    assert!(items[0]["content"].as_str().unwrap().contains("集成手册甲"));
+    assert_eq!(items[1]["role"], "developer");
+    assert!(items[1]["content"].as_str().unwrap().contains("集成手册乙"));
+    assert_eq!(items[2]["role"], "developer");
+    assert_eq!(items[2]["content"], "工单 #42：订单回调延迟");
+    assert_eq!(items[3]["role"], "user");
+    assert_eq!(items[3]["content"], "请排查原因");
+}
+
+/// Deferring opening `manual_loaded` persistence until the first protocol record
+/// means an idle Thread (e.g. a repair Thread or newly created Thread) whose
+/// initial list or Manual content changes before its first input starts with a
+/// single fresh prefix and zero stale copies or unload notices.
+#[tokio::test]
+async fn editing_initial_manuals_or_body_before_first_input_delivers_clean_fresh_prefix() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "initial-edit-before-input").unwrap();
+    let kept = "82000000-0000-4000-8000-000000000001";
+    let dropped = "82000000-0000-4000-8000-000000000002";
+    let added = "82000000-0000-4000-8000-000000000003";
+    user_db(&state, &user, true, move |connection| {
+        insert_manual(connection, kept, "旧版正文");
+        insert_manual(connection, dropped, "将被移除");
+        insert_manual(connection, added, "新加入手册");
+        set_user_initial(connection, &[kept, dropped]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let thread = create_test_thread(&state, &user).await;
+    // Edit the Manual body and change the Thread's initial list before the first input.
+    user_db(&state, &user, true, move |connection| {
+        connection.execute("UPDATE manuals SET content='新版正文' WHERE id=?", [kept])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let _ = update_thread(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(thread.id.clone()),
+        Json(UpdateThreadInput {
+            search_model: None,
+            budget_usd_nanos: None,
+            title: None,
+            model: None,
+            reasoning_effort: None,
+            service_tier_fast: None,
+            context_budget_tokens: None,
+            minimal_mode: None,
+            image_generation_model: None,
+            max_loaded_manuals: None,
+            initial_manual_ids: Some(vec![kept.to_owned(), added.to_owned()]),
+            audio_transcription_model: None,
+            archived: None,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let data_dir = state.data_dir.clone();
+    let thread_id = thread.id.clone();
+    let (items, unloaded_count) = user_db(&state, &user, true, move |connection| {
+        let (input_id, _) = thread_controls::record_request(
+            connection,
+            &data_dir,
+            &thread_id,
+            thread_controls::RequestInput::Prompt(json!({
+                "role": "user",
+                "content": "开始执行",
+            })),
+        )?;
+        let compiled =
+            recovery::current_context(connection, &data_dir, &thread_id, input_id, None)?;
+        let unloaded: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE thread_id=? AND kind='activity'
+               AND json_extract(payload,'$.type')='manual_unloaded'",
+            [&thread_id],
+            |row| row.get(0),
+        )?;
+        Ok((compiled.items, unloaded))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        unloaded_count, 0,
+        "dropped Manual was never delivered, so no unload notice"
+    );
+    assert_eq!(items[0]["role"], "developer");
+    assert!(items[0]["content"].as_str().unwrap().contains("新版正文"));
+    assert!(!items[0]["content"].as_str().unwrap().contains("旧版正文"));
+    assert_eq!(items[1]["role"], "developer");
+    assert!(items[1]["content"].as_str().unwrap().contains("新加入手册"));
+    assert_eq!(items[2]["role"], "user");
+    assert_eq!(items[2]["content"], "开始执行");
+}

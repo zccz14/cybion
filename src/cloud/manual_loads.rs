@@ -7,12 +7,14 @@
 //! and the model forgetting that it ever read them.
 //!
 //! The copy travels as an `activity` record the compiler replays as a developer
-//! message. Records are only ever appended: the first compile after a load, the
-//! first compile after an edit, and the first compile after a checkpoint each
-//! append one, and every earlier request's replay prefix stays byte-identical —
-//! which is what keeps the provider's prefix cache working. Nothing is rewritten
-//! and nothing is removed, so a superseded copy stays visible as evidence and
-//! retires with the next checkpoint instead of costing a cache reset.
+//! message. Records are only ever appended: a Thread's initial Manuals are
+//! appended ahead of its first protocol record (`input` or `context`) so
+//! Threads created from the same preset share a byte-identical replay prefix
+//! for upstream prompt caching, and later loads, edits, and post-checkpoint
+//! compiles each append at the tail so every earlier request's prefix stays
+//! byte-identical. Nothing is rewritten and nothing is removed, so a superseded
+//! copy stays visible as evidence and retires with the next checkpoint instead
+//! of costing a cache reset.
 //!
 //! `unload_manual` deletes the row and nothing else. The copy already in the
 //! conversation is deliberately left in place; the next compile appends one
@@ -268,6 +270,27 @@ fn injections(
     Ok(newest)
 }
 
+/// Appends the Thread's initial bound Manuals before its first protocol record
+/// (`input` or `context`) so Threads started from the same preset share a
+/// byte-identical replay prefix for upstream prompt caching. Does nothing once
+/// the Thread already holds any protocol record.
+pub(super) fn append_opening_injections(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<i64>, ApiError> {
+    let has_protocol: bool = connection.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND {PROTOCOL_RECORDS})"
+        ),
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    if has_protocol {
+        return Ok(None);
+    }
+    append_injections_against(connection, thread_id, &HashMap::new())
+}
+
 /// Brings the range that is about to replay in line with the Thread's bindings,
 /// appending only what it does not already say. Returns the newest appended
 /// record, or `None` when the range was already current — the common case, and
@@ -277,9 +300,17 @@ pub(super) fn append_injections(
     thread_id: &str,
     tail: i64,
 ) -> Result<Option<i64>, ApiError> {
-    let loaded = loaded_ids(connection, thread_id)?;
     let head = context_idx_head(connection, thread_id, tail)?;
     let known = injections(connection, thread_id, head, tail)?;
+    append_injections_against(connection, thread_id, &known)
+}
+
+fn append_injections_against(
+    connection: &Connection,
+    thread_id: &str,
+    known: &HashMap<String, Injection>,
+) -> Result<Option<i64>, ApiError> {
+    let loaded = loaded_ids(connection, thread_id)?;
     let bound = loaded.iter().map(String::as_str).collect::<HashSet<_>>();
     // Bound Manuals in load order first, then whatever the range still carries
     // a copy of but this Thread no longer holds.

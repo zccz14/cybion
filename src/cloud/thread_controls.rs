@@ -76,6 +76,9 @@ pub(super) fn record_request(
     let (record_idx, operation) = match input {
         RequestInput::Prompt(mut input) => {
             externalize_input_images(data_dir, &mut input)?;
+            // Deliver initial Manuals ahead of the Thread's first input so
+            // Threads created from the same preset share a cacheable prefix.
+            manual_loads::append_opening_injections(&transaction, thread_id)?;
             let id = persist_history_record(
                 &transaction,
                 HistoryRecordInsert {
