@@ -621,6 +621,18 @@ fn recover_user_requests(path: &Path) -> Result<()> {
 const AUDIO_TRANSCRIPTION_SUFFIX: &str = "/audio/transcriptions";
 const MAX_INPUT_AUDIOS: usize = 4;
 const MAX_INPUT_AUDIO_CHARS: usize = 28 * 1024 * 1024;
+/// Request body ceiling for routes that carry image and audio data URLs
+/// (`POST /api/threads/start` and `POST /api/threads/{id}/inputs`).
+///
+/// Axum's default 2 MiB `DefaultBodyLimit` rejects even a single ~1.5 MiB audio
+/// clip once base64-encoded (~2 MiB JSON) with HTTP 413 before the handler's
+/// own attachment caps run. Size the transport ceiling to cover the full
+/// attachment budget (`MAX_INPUT_AUDIOS` × `MAX_INPUT_AUDIO_CHARS` plus
+/// `MAX_INPUT_IMAGES` × `MAX_INPUT_IMAGE_CHARS` plus text/JSON overhead) while
+/// leaving other console routes at Axum's 2 MiB default.
+const MAX_INPUT_REQUEST_BODY_BYTES: usize = MAX_INPUT_AUDIOS * MAX_INPUT_AUDIO_CHARS
+    + MAX_INPUT_IMAGES * MAX_INPUT_IMAGE_CHARS
+    + 1024 * 1024;
 const AUDIO_MEDIA_TYPES: [&str; 7] = [
     "audio/webm",
     "audio/mp4",
@@ -1432,7 +1444,10 @@ fn app(state: AppState) -> Router {
                 .delete(delete_thread_preset),
         )
         .route("/api/threads", get(list_threads).post(create_thread))
-        .route("/api/threads/start", post(start_thread))
+        .route(
+            "/api/threads/start",
+            post(start_thread).layer(DefaultBodyLimit::max(MAX_INPUT_REQUEST_BODY_BYTES)),
+        )
         .route(
             "/api/threads/{id}",
             get(read_thread).patch(update_thread).delete(delete_thread),
@@ -1444,7 +1459,10 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/threads/{id}/history/loaded", get(thread_manual_loads))
         .route("/api/threads/{id}/response", get(thread_response))
-        .route("/api/threads/{id}/inputs", post(thread_input))
+        .route(
+            "/api/threads/{id}/inputs",
+            post(thread_input).layer(DefaultBodyLimit::max(MAX_INPUT_REQUEST_BODY_BYTES)),
+        )
         .route("/api/threads/{id}/context", post(thread_context))
         .route("/api/threads/{id}/cancel", post(thread_controls::cancel))
         .route("/api/threads/{id}/branches", get(thread_branches))
@@ -17610,5 +17628,130 @@ mod audio_transcript_cache_tests {
 
         let history = history_for(&state, &user, ack.thread_id, 0).await.unwrap();
         assert_eq!(history[0].payload["content"][0]["transcript"], "新线程语音");
+    }
+
+    #[tokio::test]
+    async fn http_accepts_multi_megabyte_audio_attachments() {
+        let (_root, state) = test_state();
+        let user = user_for_subject(&state, "audio-http-large").unwrap();
+        let (base_url, _mock) = spawn_mock_upstream(None, "长语音转写成功").await;
+        insert_upstream(&state, &user, "norm", &base_url).await;
+        let created = create_api_key(
+            State(state.clone()),
+            caller(&user),
+            Json(CreateApiKeyInput {
+                label: "audio-http-key".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn({
+            let state = state.clone();
+            async move { axum::serve(listener, app(state)).await.unwrap() }
+        });
+
+        // 2 MiB raw audio becomes ~2.67 MiB as a base64 data URL, which exceeds
+        // Axum's 2 MiB default DefaultBodyLimit when a route does not raise it.
+        let raw_audio = vec![0x55u8; 2 * 1024 * 1024];
+        let voice_url = format!(
+            "data:audio/mp4;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw_audio)
+        );
+        let expected_ref = hex::encode(Sha256::digest(&raw_audio));
+        let client = reqwest::Client::new();
+
+        // 1. POST /api/threads/start with a 2 MiB audio attachment.
+        let start_response = client
+            .post(format!("{base}/api/threads/start"))
+            .bearer_auth(&created.secret)
+            .json(&json!({
+                "input": "",
+                "images": [],
+                "audios": [voice_url],
+                "model": DEFAULT_MODEL,
+                "reasoning_effort": "medium",
+                "service_tier_fast": false,
+                "audio_transcription_model": "whisper-1",
+            }))
+            .send()
+            .await
+            .unwrap();
+        let start_status = start_response.status();
+        let start_body = start_response.text().await.unwrap();
+        assert_eq!(
+            start_status,
+            StatusCode::OK,
+            "POST /api/threads/start failed with {start_status}: {start_body}"
+        );
+        let start_ack: Value = serde_json::from_str(&start_body).unwrap();
+        let thread_id = start_ack["thread_id"].as_str().unwrap().to_owned();
+        wait_for_idle(&state, &user, &thread_id).await;
+        let start_history = history_for(&state, &user, thread_id.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            start_history[0].payload["content"][0]["audio_ref"],
+            expected_ref
+        );
+        assert_eq!(
+            start_history[0].payload["content"][0]["transcript"],
+            "长语音转写成功"
+        );
+
+        // 2. POST /api/threads/{id}/inputs with a 2 MiB audio attachment.
+        let input_response = client
+            .post(format!("{base}/api/threads/{thread_id}/inputs"))
+            .bearer_auth(&created.secret)
+            .json(&json!({
+                "input": "",
+                "images": [],
+                "audios": [voice_url],
+            }))
+            .send()
+            .await
+            .unwrap();
+        let input_status = input_response.status();
+        let input_body = input_response.text().await.unwrap();
+        assert_eq!(
+            input_status,
+            StatusCode::OK,
+            "POST /api/threads/{{id}}/inputs failed with {input_status}: {input_body}"
+        );
+        wait_for_idle(&state, &user, &thread_id).await;
+
+        // 3. Unauthenticated large uploads still fail at auth before buffering.
+        let unauth_response = client
+            .post(format!("{base}/api/threads/start"))
+            .json(&json!({
+                "input": "",
+                "images": [],
+                "audios": [voice_url],
+                "model": DEFAULT_MODEL,
+                "reasoning_effort": "medium",
+                "service_tier_fast": false,
+                "audio_transcription_model": "whisper-1",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_response.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Other console routes still keep Axum's 2 MiB default body limit.
+        let oversized_other = client
+            .post(format!("{base}/api/threads"))
+            .bearer_auth(&created.secret)
+            .json(&json!({
+                "title": "x".repeat(2 * 1024 * 1024 + 1024),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized_other.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        server.abort();
     }
 }
