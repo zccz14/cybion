@@ -6727,15 +6727,22 @@ fn thread_history_tail(
     data_dir: &Path,
     id: &str,
 ) -> Result<ThreadHistoryWindow, ApiError> {
-    // ASSUMPTION: every thread writes an input record before inference starts, so the newest
-    // input record is the first record of the thread's last turn. If a thread held records but
-    // no input, the anchor falls back to 0 and the window degrades to a full read; the response
-    // stays correct, it just stops being bounded.
-    let anchor: i64 = connection.query_row(
+    // Anchor the live window on the newest input, except on the opening turn
+    // (when no earlier input exists): records persisted before the first input
+    // — initial loaded Manuals and integration background context — belong to
+    // the opening turn rather than an orphan load-earlier page above it.
+    let latest_input: i64 = connection.query_row(
         "SELECT COALESCE(MAX(id),0) FROM history_records WHERE thread_id=? AND kind='input'",
         [id],
         |row| row.get(0),
     )?;
+    let has_earlier_input: bool = latest_input > 0
+        && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND kind='input' AND id<?)",
+            params![id, latest_input],
+            |row| row.get(0),
+        )?;
+    let anchor = if has_earlier_input { latest_input } else { 0 };
     let mut statement = connection.prepare(
         "SELECT id,thread_id,kind,payload,created_at
          FROM history_records WHERE thread_id=? AND id>=? ORDER BY id",
@@ -6767,16 +6774,21 @@ fn thread_history_older_page(
     if before < 1 {
         return Err(ApiError::bad_request("before must be a positive record id"));
     }
-    // ASSUMPTION: every turn starts with an input record, so anchoring the page on the newest
-    // input older than the cursor lands on the previous turn's first record and one load-earlier
-    // step reveals exactly one whole turn. A thread without an older input — not produced by the
-    // current protocol — falls back to anchor 0 and the page degrades to a read of everything
-    // older than the cursor; the response stays correct, it just stops being turn-bounded.
-    let start: i64 = connection.query_row(
+    // Anchor the page on the previous turn's input, or 0 when that input is the
+    // Thread's first input so opening records (initial loaded Manuals and
+    // integration context) load with the first turn in one step.
+    let previous_input: i64 = connection.query_row(
         "SELECT COALESCE(MAX(id),0) FROM history_records WHERE thread_id=? AND kind='input' AND id<?",
         params![id, before],
         |row| row.get(0),
     )?;
+    let has_earlier_input: bool = previous_input > 0
+        && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND kind='input' AND id<?)",
+            params![id, previous_input],
+            |row| row.get(0),
+        )?;
+    let start = if has_earlier_input { previous_input } else { 0 };
     let mut statement = connection.prepare(
         "SELECT id,thread_id,kind,payload,created_at
          FROM history_records WHERE thread_id=? AND id>=? AND id<? ORDER BY id",
@@ -12568,9 +12580,13 @@ async fn thread_context(
     let payload = json!({ "type": "context", "content": content });
     let thread_id = id.clone();
     let record_idx = user_db(&state, &identity.user, false, move |connection| {
-        load_thread(connection, &thread_id)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        load_thread(&transaction, &thread_id)?;
+        // Deliver initial Manuals ahead of an integration's opening context so
+        // Threads created from the same preset still share a cacheable prefix.
+        manual_loads::append_opening_injections(&transaction, &thread_id)?;
         let record = persist_history_record(
-            connection,
+            &transaction,
             HistoryRecordInsert {
                 thread_id: &thread_id,
                 kind: "activity",
@@ -12578,10 +12594,11 @@ async fn thread_context(
                 created_at: now(),
             },
         )?;
-        connection.execute(
+        transaction.execute(
             "UPDATE threads SET updated_at=? WHERE id=?",
             params![now(), &thread_id],
         )?;
+        transaction.commit()?;
         Ok(record)
     })
     .await?;
@@ -14689,8 +14706,11 @@ mod tests {
         assert!(fallback_page.records.is_empty());
         assert!(!fallback_page.has_older);
 
-        // The same defense on the other side: records older than the first input still load,
-        // and the page anchored on that input falls back to them instead of hiding rows.
+        // Records persisted ahead of the first input (opening initial Manuals or
+        // integration background context) belong to the opening turn: a single-turn
+        // Thread loads them in the tail window with no phantom load-earlier page,
+        // and once a second turn starts, one load-earlier step reveals the opening
+        // records together with the first turn.
         let (input_id, response_id) = user_db(&state, &user, false, {
             let thread_id = thread.id.clone();
             move |connection| {
@@ -14720,8 +14740,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(record_ids(&tail.records), vec![input_id, response_id]);
-        assert!(tail.has_older);
+        assert_eq!(
+            record_ids(&tail.records),
+            vec![note_id, input_id, response_id]
+        );
+        assert!(!tail.has_older);
         let head = history_window_for(
             &state,
             &user,
@@ -14734,6 +14757,56 @@ mod tests {
         .unwrap();
         assert_eq!(record_ids(&head.records), vec![note_id]);
         assert!(!head.has_older);
+
+        let (second_input_id, second_response_id) = user_db(&state, &user, false, {
+            let thread_id = thread.id.clone();
+            move |connection| {
+                Ok((
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "input",
+                        json!({"role":"user","content":"follow-up"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "response_output",
+                        json!({"type":"message"}),
+                    ),
+                ))
+            }
+        })
+        .await
+        .unwrap();
+        let second_tail = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery { before: None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            record_ids(&second_tail.records),
+            vec![second_input_id, second_response_id]
+        );
+        assert!(second_tail.has_older);
+        let first_turn_page = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery {
+                before: Some(second_input_id),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            record_ids(&first_turn_page.records),
+            vec![note_id, input_id, response_id]
+        );
+        assert!(!first_turn_page.has_older);
 
         let invalid_before = history_window_for(
             &state,
