@@ -1,5 +1,7 @@
 import { test, expect, type Page } from "@playwright/test"
+import { readFileSync } from "node:fs"
 
+const EXE_RELEASE = JSON.parse(readFileSync(new URL("../../exe-release.json", import.meta.url), "utf8"))
 const ADDRESS = "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9"
 const DEVICES = [
   { worker_id: "exe-1", label: "客厅 Mac mini", address: "GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse", status: "online", last_seen_at: 1_770_000_000, platform: "macos", version: "0.8.0" },
@@ -18,6 +20,7 @@ async function fixture(page: Page) {
     if (path === "/api/me") return route.fulfill({ json: { user_id: "stable-owner" } })
     if (path === "/api/workers") return route.fulfill({ json: [WORKER] })
     if (path === "/api/worker-release") return route.fulfill({ json: { version: "v0.6.32", release_url: "", platforms: [] } })
+    if (path === "/api/exe-release") return route.fulfill({ json: EXE_RELEASE })
     if (path === "/api/exe") return route.fulfill({ json: { address: ADDRESS, created_at: 1_770_000_000, devices } })
     if (path === "/api/exe/devices" && request.method() === "POST") {
       const body = JSON.parse(request.postData() ?? "{}")
@@ -54,7 +57,7 @@ async function fixture(page: Page) {
   return { requests }
 }
 
-test("shows the account address, the trust command and every connected eXe device", async ({ page }) => {
+test("shows the account address, the trust command, connected eXe devices, and opens proxied desktop download guide", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 1100 })
   await fixture(page)
   await page.goto("/e2e/exe-devices.html#/workers")
@@ -71,7 +74,15 @@ test("shows the account address, the trust command and every connected eXe devic
   await card.getByRole("button", { name: "运行连接检查" }).first().click()
   await card.getByRole("button", { name: "运行连接检查" }).nth(1).click()
   await expect(card.getByText("命令执行已验证，可开始使用")).toBeVisible()
+  // Legacy Cybion Worker management remains available below eXe without any Worker install guide.
+  await expect(page.getByText("Cybion Worker（旧版）", { exact: true })).toBeVisible()
+  await expect(page.getByRole("link", { name: "下载 Worker" })).toHaveCount(0)
   await page.screenshot({ path: "test-results/exe-devices-desktop-zh.png", fullPage: true })
+  // Opening the install guide promotes the eXe desktop app with Cybion-proxied links.
+  await card.getByRole("button", { name: "下载 / 安装 eXe" }).click()
+  await expect(card.getByRole("tab", { name: "桌面客户端（推荐）", selected: true })).toBeVisible()
+  await expect(card.getByRole("link", { name: "下载桌面版" })).toHaveCount(4)
+  await expect(card.getByRole("link", { name: "下载桌面版" }).first()).toHaveAttribute("href", new RegExp(`/exe-release/${EXE_RELEASE.version}/exe-app-aarch64-apple-darwin\\.zip$`))
 })
 
 test("connects a device by address, refuses a malformed one, and removes it", async ({ page }) => {
@@ -109,5 +120,6 @@ test("stays readable in English, dark mode and a narrow viewport", async ({ page
   const card = page.getByRole("region", { name: "eXe devices" })
   await expect(card.getByText("An eXe device supports shell commands, browser control, desktop control, image reading, and connection checks", { exact: false })).toBeVisible()
   await expect(card.getByText(ADDRESS, { exact: true }).first()).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   await page.screenshot({ path: "test-results/exe-devices-mobile-en-dark.png", fullPage: true })
 })

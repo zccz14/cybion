@@ -199,11 +199,15 @@ test("the tools page groups the shared tool catalog by responsible party", () =>
   }
 })
 
-test("the management surfaces expose integration keys and SQLite-free Worker pairing", () => {
+test("the management surfaces expose integration keys, eXe onboarding and legacy Worker management", () => {
   assert.match(source, /\/api\/api-keys/)
   assert.match(source, /\/api\/workers/)
   const connections = readFileSync(new URL("../src/components/worker-connections.tsx", import.meta.url), "utf8")
-  for (const key of ["controller_url", "user_id", "machine_id", "access_token"]) assert.ok(connections.includes(key))
+  assert.match(connections, /ExeDevices/)
+  assert.match(connections, /\/api\/worker-pairings\//)
+  const exeDevices = readFileSync(new URL("../src/components/exe-devices.tsx", import.meta.url), "utf8")
+  assert.match(exeDevices, /\/api\/exe-release/)
+  assert.match(exeDevices, /\/api\/exe\/devices/)
   assert.doesNotMatch(source, /tenant_id|\/turn|run_id|turn_index/)
 })
 

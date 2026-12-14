@@ -1,0 +1,17 @@
+{
+  "version": "v0.12.1",
+  "release_url": "https://github.com/zccz14/eXe/releases/tag/v0.12.1",
+  "desktop": [
+    {"id":"aarch64-apple-darwin","label":"macOS · Apple Silicon","stack":"SwiftUI · .app","asset":"exe-app-aarch64-apple-darwin.zip"},
+    {"id":"x86_64-apple-darwin","label":"macOS · Intel","stack":"SwiftUI · .app","asset":"exe-app-x86_64-apple-darwin.zip"},
+    {"id":"x86_64-pc-windows-msvc","label":"Windows · x86_64","stack":"WPF · Fluent","asset":"exe-app-x86_64-pc-windows-msvc.zip"},
+    {"id":"x86_64-unknown-linux-gnu","label":"Linux · x86_64","stack":"GTK4 · libadwaita","asset":"exe-app-x86_64-unknown-linux-gnu.tar.gz"}
+  ],
+  "cli": [
+    {"id":"aarch64-apple-darwin","label":"macOS · Apple Silicon","asset":"exe-aarch64-apple-darwin.tar.gz"},
+    {"id":"x86_64-apple-darwin","label":"macOS · Intel","asset":"exe-x86_64-apple-darwin.tar.gz"},
+    {"id":"x86_64-unknown-linux-gnu","label":"Linux · x86_64","asset":"exe-x86_64-unknown-linux-gnu.tar.gz"},
+    {"id":"aarch64-unknown-linux-gnu","label":"Linux · ARM64","asset":"exe-aarch64-unknown-linux-gnu.tar.gz"},
+    {"id":"x86_64-pc-windows-msvc","label":"Windows · x86_64","asset":"exe-x86_64-pc-windows-msvc.zip"}
+  ]
+}

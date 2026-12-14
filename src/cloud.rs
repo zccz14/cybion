@@ -90,6 +90,7 @@ const LINKIT_API_URL: &str = "https://linkit.ntnl.io";
 const WORKER_RELEASE_BASE_URL: &str = "https://github.com/zccz14/cybion-worker/releases/download";
 const WORKER_ANDROID_RELEASE_BASE_URL: &str =
     "https://github.com/zccz14/cybion-worker-for-android/releases/download";
+const EXE_RELEASE_BASE_URL: &str = "https://github.com/zccz14/eXe/releases/download";
 const INTEGRATION_NAME: &str = "Cybion";
 const DEFAULT_MODEL: &str = "deepseek-flash";
 /// How long one user-database connection waits for a writer outside Cybion's
@@ -215,6 +216,7 @@ struct AppState {
     exe_api_url: String,
     worker_release_base: String,
     worker_android_release_base: String,
+    exe_release_base: String,
     auth: Arc<OnceCell<AuthMiniLayer>>,
     integration_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     worker_pairing_lock: Arc<Mutex<()>>,
@@ -496,6 +498,7 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
         exe_api_url: exe::API_URL.to_owned(),
         worker_release_base: WORKER_RELEASE_BASE_URL.to_owned(),
         worker_android_release_base: WORKER_ANDROID_RELEASE_BASE_URL.to_owned(),
+        exe_release_base: EXE_RELEASE_BASE_URL.to_owned(),
         auth: Arc::new(OnceCell::new()),
         integration_locks: Arc::new(Mutex::new(HashMap::new())),
         worker_pairing_lock: Arc::new(Mutex::new(())),
@@ -1620,6 +1623,11 @@ fn app(state: AppState) -> Router {
         .route(
             "/worker-release/{version}/{asset}",
             get(worker_onboarding::release_asset),
+        )
+        .route("/api/exe-release", get(worker_onboarding::exe_release))
+        .route(
+            "/exe-release/{version}/{asset}",
+            get(worker_onboarding::exe_release_asset),
         )
         .route("/health", get(health))
         .route("/api/config", get(public_config))
@@ -13144,6 +13152,7 @@ mod tests {
                 exe_api_url: exe::API_URL.to_owned(),
                 worker_release_base: WORKER_RELEASE_BASE_URL.to_owned(),
                 worker_android_release_base: WORKER_ANDROID_RELEASE_BASE_URL.to_owned(),
+                exe_release_base: EXE_RELEASE_BASE_URL.to_owned(),
                 auth: Arc::new(OnceCell::new()),
                 integration_locks: Arc::new(Mutex::new(HashMap::new())),
                 worker_pairing_lock: Arc::new(Mutex::new(())),

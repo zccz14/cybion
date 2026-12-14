@@ -18,6 +18,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(value).encode())
+    def serve_asset(self, content_type, data):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.wfile.write(data)
     def handle_request(self):
         if self.headers.get("User-Agent") != "cybion-release-smoke/1.0":
             return self.reply(403, {"error": "explicit monitor identity required"})
@@ -25,38 +30,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"version": "fixture"})
         if self.path == "/api/worker-release":
             return self.reply(200, {"version": "v0.1.4", "platforms": [1, 2, 3, 4, 5], "android": {"version": "v0.3.1", "release_url": "https://github.com/zccz14/cybion-worker-for-android/releases/tag/v0.3.1"}})
+        if self.path == "/api/exe-release":
+            return self.reply(200, {"version": "v0.12.1", "release_url": "https://github.com/zccz14/eXe/releases/tag/v0.12.1", "desktop": [1, 2, 3, 4], "cli": [1, 2, 3, 4, 5]})
         if self.path.startswith("/worker-release/"):
-            asset = "cybion-worker-linux-x86_64.tar.gz"
-            archive = b"fixture-release-archive"
-            if self.path == "/worker-release/v0.1.4/" + asset:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.end_headers()
-                self.wfile.write(archive)
-                return
-            if self.path == "/worker-release/v0.1.4/" + asset + ".sha256":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                digest = hashlib.sha256(archive).hexdigest()
-                self.wfile.write(f"{digest}  {asset}\n".encode())
-                return
-            android_asset = "cybion-worker-android-aarch64.apk"
-            apk = b"fixture-android-apk"
-            if self.path == "/worker-release/v0.3.1/" + android_asset:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.android.package-archive")
-                self.end_headers()
-                self.wfile.write(apk)
-                return
-            if self.path == "/worker-release/v0.3.1/" + android_asset + ".sha256":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                digest = hashlib.sha256(apk).hexdigest()
-                self.wfile.write(f"{digest}  {android_asset}\n".encode())
-                return
+            assets = {
+                "/worker-release/v0.1.4/cybion-worker-linux-x86_64.tar.gz": ("application/octet-stream", "cybion-worker-linux-x86_64.tar.gz", b"fixture-release-archive"),
+                "/worker-release/v0.3.1/cybion-worker-android-aarch64.apk": ("application/vnd.android.package-archive", "cybion-worker-android-aarch64.apk", b"fixture-android-apk"),
+            }
+            for route, (ctype, name, payload) in assets.items():
+                if self.path == route:
+                    return self.serve_asset(ctype, payload)
+                if self.path == route + ".sha256":
+                    return self.serve_asset("text/plain", f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode())
             return self.reply(404, {"error": "unknown release asset"})
+        if self.path.startswith("/exe-release/"):
+            assets = {
+                "/exe-release/v0.12.1/exe-app-aarch64-apple-darwin.zip": ("application/zip", "exe-app-aarch64-apple-darwin.zip", b"fixture-exe-desktop"),
+                "/exe-release/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz": ("application/gzip", "exe-x86_64-unknown-linux-gnu.tar.gz", b"fixture-exe-cli"),
+            }
+            for route, (ctype, name, payload) in assets.items():
+                if self.path == route:
+                    return self.serve_asset(ctype, payload)
+                if self.path == route + ".sha256":
+                    return self.serve_asset("text/plain", f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode())
+            return self.reply(404, {"error": "unknown eXe release asset"})
         if self.path == "/worker/v1/pairings" and self.command == "POST":
             value = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             Handler.device_secret = value["device_secret"]
@@ -77,6 +74,9 @@ try:
     assert summary["release_download"] == "verified"
     assert summary["android_download"] == "verified"
     assert summary["android_version"] == "v0.3.1"
+    assert summary["exe_version"] == "v0.12.1"
+    assert summary["exe_desktop_download"] == "verified"
+    assert summary["exe_cli_download"] == "verified"
     assert summary["unauthorized_approval"] == "rejected"
     assert summary["wrong_device_proof"] == "rejected"
     print("Public smoke regression passed: explicit user agent on every request")

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
-import { ANDROID_PLATFORM, normalizeCode, validCode, deviceStatus, checkReady, downloadUrl, installCommand, platformOptions, platformVersion, releaseNotes, type Device, type Check, type Release } from "../src/lib/worker-onboarding.ts"
+import { ANDROID_PLATFORM, normalizeCode, validCode, deviceStatus, checkReady, downloadUrl, installCommand, platformOptions, platformVersion, releaseNotes, exeDownloadUrl, exeCliInstallCommand, type Device, type Check, type Release, type ExeRelease } from "../src/lib/worker-onboarding.ts"
 const release: Release = JSON.parse(readFileSync(new URL("../../worker-release.json", import.meta.url), "utf8"))
 const origin = "https://cybion.ntnl.io"
 test("release manifest drives all five platform downloads and checksum commands", () => {
@@ -55,8 +55,11 @@ test("the guide is bilingual, requires explicit consent, and does not persist cr
   assert.match(source, /disabled=\{!confirmed/)
   assert.match(source, /await navigator.clipboard.writeText/)
   assert.doesNotMatch(source, /(?:localStorage|sessionStorage)\.setItem/)
-  assert.match(source, /target === "remote"/)
   assert.match(source, /automatic && device.status === "online"/)
+  const exeSource = readFileSync(new URL("../src/components/exe-devices.tsx", import.meta.url), "utf8")
+  assert.match(exeSource, /mode === "desktop"/)
+  assert.match(exeSource, /mode === "cli"/)
+  assert.doesNotMatch(exeSource, /(?:localStorage|sessionStorage)\.setItem/)
 })
 test("late approval updates only the code actually approved, not the currently open guide", () => {
   const source = readFileSync(new URL("../src/components/worker-connections.tsx", import.meta.url), "utf8")
@@ -94,4 +97,26 @@ test("device-specific upgrade targets follow the android app release", async () 
 test("the upgrade button shows the device-specific target version", () => {
   const source = readFileSync(new URL("../src/components/worker-connections.tsx", import.meta.url), "utf8")
   assert.match(source, /upgradeTargetVersion\(device, release\.data\)/)
+})
+
+test("eXe release manifest drives proxied desktop and CLI downloads and trust install commands", () => {
+  const exeRelease: ExeRelease = JSON.parse(readFileSync(new URL("../../exe-release.json", import.meta.url), "utf8"))
+  assert.equal(exeRelease.desktop.length, 4)
+  assert.equal(exeRelease.cli.length, 5)
+  for (const app of exeRelease.desktop) {
+    const url = exeDownloadUrl(exeRelease, app.asset, origin)
+    assert.equal(url, `${origin}/exe-release/${exeRelease.version}/${app.asset}`)
+    assert.equal(exeDownloadUrl(exeRelease, `${app.asset}.sha256`, `${origin}//`), `${url}.sha256`)
+  }
+  const addr = "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9"
+  for (const cli of exeRelease.cli) {
+    const url = exeDownloadUrl(exeRelease, cli.asset, origin)
+    assert.ok(url.startsWith(`${origin}/exe-release/${exeRelease.version}/exe-`))
+    const cmd = exeCliInstallCommand(exeRelease, cli, origin, addr)
+    assert.match(cmd, /sha256|SHA256/)
+    assert.ok(cmd.includes(`--trust '${addr}'`))
+    assert.ok(cmd.includes(url))
+  }
+  assert.throws(() => exeDownloadUrl(exeRelease, "exe-plan9-x86_64.tar.gz", origin))
+  assert.throws(() => exeDownloadUrl({ ...exeRelease, version: "0.12.1" }, exeRelease.desktop[0].asset, origin))
 })
