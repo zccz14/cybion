@@ -1758,3 +1758,261 @@ async fn context_estimate_prefers_the_measured_anchor_and_resets_after_a_checkpo
     );
     assert!(after_checkpoint < anchored);
 }
+
+async fn reply_function_call_with_usage(
+    socket: &mut tokio::net::TcpStream,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) {
+    let body = json!({
+        "id": "response",
+        "output": [{
+            "type": "function_call",
+            "id": "fc",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments
+        }],
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens
+        }
+    })
+    .to_string();
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn reply_completed_with_usage(
+    socket: &mut tokio::net::TcpStream,
+    text: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) {
+    let body = json!({
+        "id": "response",
+        "end_turn": true,
+        "output": [{
+            "type": "message",
+            "id": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]
+        }],
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens
+        }
+    })
+    .to_string();
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn first_request_tail_after_compaction_reports_fresh_context_not_stale_pre_compaction_usage()
+{
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "post-compact-tail-user").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    let id = thread.id.clone();
+    user_db(&state, &user, false, move |connection| {
+        connection.execute(
+            "UPDATE threads SET context_budget_tokens=1000 WHERE id=?",
+            [&id],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    bind_model(&state, &user, &thread, listener.local_addr().unwrap()).await;
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_json_request(&mut socket).await;
+            match index {
+                0 => {
+                    reply_function_call_with_usage(
+                        &mut socket,
+                        "call-compact",
+                        "compact_context",
+                        "{}",
+                        850,
+                        20,
+                    )
+                    .await
+                }
+                1 => reply(&mut socket, &checkpoint_body("fresh")).await,
+                _ => reply_completed_with_usage(&mut socket, "kept working", 180, 15).await,
+            }
+            requests.push(request);
+        }
+        requests
+    });
+    enqueue(
+        state.clone(),
+        user.clone(),
+        thread.id.clone(),
+        RequestInput::Prompt(user_text("please continue")),
+    )
+    .await
+    .unwrap();
+    wait_finished(&state, &user, &thread).await;
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+
+    // The very first inference sent after compaction must receive a fresh
+    // post-checkpoint context estimate in its request tail, never the stale 85%
+    // pre-compaction reading or the compaction pressure warning.
+    let post_tail_text = requests[2]["input"]
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|item| item["content"].as_str())
+        .expect("post-compaction request carries a tail");
+    assert!(
+        post_tail_text.contains("Context ~") && post_tail_text.contains("of the 1.0k budget"),
+        "{post_tail_text}"
+    );
+    assert!(!post_tail_text.contains("85%"), "{post_tail_text}");
+    assert!(
+        !post_tail_text.contains("Compaction is close"),
+        "{post_tail_text}"
+    );
+
+    // The durable request_tail record written immediately after the checkpoint
+    // carries the same small post-compaction context_tokens structurally.
+    let history = history_for(&state, &user, thread.id.clone(), 0)
+        .await
+        .unwrap();
+    let cp_pos = history
+        .iter()
+        .position(|record| record.kind == "checkpoint")
+        .expect("checkpoint persisted");
+    let post_tail_record = history[cp_pos + 1..]
+        .iter()
+        .find(|record| {
+            record.kind == "activity"
+                && record.payload.get("type").and_then(Value::as_str) == Some("request_tail")
+        })
+        .expect("request_tail pushed right after checkpoint");
+    let context_tokens = post_tail_record.payload["spend"]["context_tokens"]
+        .as_i64()
+        .expect("numeric context_tokens");
+    assert!(
+        context_tokens > 0 && context_tokens < 300,
+        "expected small post-checkpoint context_tokens, got {context_tokens}"
+    );
+    assert_eq!(
+        read_thread_for(&state, &user, thread.id.clone())
+            .await
+            .unwrap()
+            .context_tokens,
+        Some(180)
+    );
+}
+
+#[tokio::test]
+async fn thread_view_clears_stale_context_tokens_immediately_after_manual_compaction() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "manual-compact-context-user").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    bind_model(&state, &user, &thread, listener.local_addr().unwrap()).await;
+    let server = tokio::spawn(async move {
+        for index in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_json_request(&mut socket).await;
+            match index {
+                0 => reply_completed_with_usage(&mut socket, "first reply", 850, 20).await,
+                1 => reply(&mut socket, &checkpoint_body("manual")).await,
+                _ => reply_completed_with_usage(&mut socket, "after compact", 150, 10).await,
+            }
+        }
+    });
+
+    enqueue(
+        state.clone(),
+        user.clone(),
+        thread.id.clone(),
+        RequestInput::Prompt(user_text("first")),
+    )
+    .await
+    .unwrap();
+    wait_finished(&state, &user, &thread).await;
+    assert_eq!(
+        read_thread_for(&state, &user, thread.id.clone())
+            .await
+            .unwrap()
+            .context_tokens,
+        Some(850)
+    );
+
+    enqueue(
+        state.clone(),
+        user.clone(),
+        thread.id.clone(),
+        RequestInput::Compact,
+    )
+    .await
+    .unwrap();
+    wait_finished(&state, &user, &thread).await;
+    assert_eq!(
+        read_thread_for(&state, &user, thread.id.clone())
+            .await
+            .unwrap()
+            .context_tokens,
+        None,
+        "detail view must not report pre-compaction context_tokens after a checkpoint"
+    );
+    let listed = list_all_threads(&state, &user, ThreadListFilter::active()).await;
+    assert_eq!(
+        listed
+            .iter()
+            .find(|item| item.id == thread.id)
+            .unwrap()
+            .context_tokens,
+        None,
+        "list view must not report pre-compaction context_tokens after a checkpoint"
+    );
+
+    enqueue(
+        state.clone(),
+        user.clone(),
+        thread.id.clone(),
+        RequestInput::Prompt(user_text("second")),
+    )
+    .await
+    .unwrap();
+    wait_finished(&state, &user, &thread).await;
+    server.await.unwrap();
+    assert_eq!(
+        read_thread_for(&state, &user, thread.id.clone())
+            .await
+            .unwrap()
+            .context_tokens,
+        Some(150)
+    );
+}

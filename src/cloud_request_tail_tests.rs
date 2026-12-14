@@ -941,3 +941,162 @@ fn stream_retry_notice_survives_continue_and_clears_after_progress_or_completion
         compile_thread_context(&connection, directory.path(), "th", after_ok_tail).unwrap();
     assert!(!tail_text(&compiled.items).contains("[Runtime retry notice"));
 }
+
+#[test]
+fn a_checkpoint_resets_the_reported_context_until_a_post_checkpoint_inference_settles() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    connection
+        .execute(
+            "UPDATE threads SET context_budget_tokens=1000 WHERE id='th'",
+            [],
+        )
+        .unwrap();
+    record(&connection, "input", json!({"role":"user","content":"go"}));
+    let pre_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,
+                                          finished_at,idx_head,idx_tail,input_tokens,output_tokens,cached_tokens)
+             VALUES('th','inference','model','completed',100,110,1,?,850,20,0)",
+            params![pre_tail],
+        )
+        .unwrap();
+
+    // Before compaction, the tail reports the 85% measured usage and warns.
+    let before_cp = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let before_compiled =
+        compile_thread_context(&connection, directory.path(), "th", before_cp).unwrap();
+    let before_text = tail_text(&before_compiled.items);
+    assert!(
+        before_text.contains("Context 850 of the 1.0k budget (85%)."),
+        "{before_text}"
+    );
+    assert!(before_text.contains("Compaction is close"), "{before_text}");
+
+    // Compaction writes a small checkpoint and the controller re-injects loaded Manuals.
+    let checkpoint = record(
+        &connection,
+        "checkpoint",
+        json!({"role":"developer","content":"# Durable working context\nshort summary"}),
+    );
+    let reloaded_manual = record(
+        &connection,
+        "activity",
+        json!({"type":"manual_loaded","manual_id":"m1","text":"manual body"}),
+    );
+    let expected_bytes =
+        estimate_range_bytes(&connection, "th", checkpoint, reloaded_manual).unwrap();
+    let expected_tokens =
+        (expected_bytes + CONTEXT_ESTIMATE_BYTES_PER_TOKEN - 1) / CONTEXT_ESTIMATE_BYTES_PER_TOKEN;
+    let expected_share = expected_tokens * 100 / 1000;
+    assert!(
+        expected_tokens < 200,
+        "expected small post-checkpoint estimate, got {expected_tokens}"
+    );
+
+    // The very first tail frozen after compaction must report the small post-checkpoint
+    // estimate instead of the stale pre-compaction 85% reading.
+    let post_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let post_compiled =
+        compile_thread_context(&connection, directory.path(), "th", post_tail).unwrap();
+    let post_text = tail_text(&post_compiled.items);
+    assert!(
+        post_text.contains(&format!(
+            "Context ~{expected_tokens} of the 1.0k budget ({expected_share}%)."
+        )),
+        "{post_text}"
+    );
+    assert!(!post_text.contains("85%"), "{post_text}");
+    assert!(!post_text.contains("Compaction is close"), "{post_text}");
+    let post_payload: Value = serde_json::from_str(
+        &connection
+            .query_row(
+                "SELECT payload FROM history_records WHERE id=?",
+                [post_tail],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(post_payload["spend"]["context_tokens"], expected_tokens);
+
+    // Once a post-checkpoint inference reports its actual input tokens, the tail
+    // returns to reporting the exact measured number.
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,
+                                          finished_at,idx_head,idx_tail,input_tokens,output_tokens,cached_tokens)
+             VALUES('th','inference','model','completed',200,210,?,?,140,15,0)",
+            params![checkpoint, post_tail],
+        )
+        .unwrap();
+    let measured_tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let measured_compiled =
+        compile_thread_context(&connection, directory.path(), "th", measured_tail).unwrap();
+    let measured_text = tail_text(&measured_compiled.items);
+    assert!(
+        measured_text.contains("Context 140 of the 1.0k budget (14%)."),
+        "{measured_text}"
+    );
+    assert!(!measured_text.contains("Context ~"), "{measured_text}");
+    let measured_payload: Value = serde_json::from_str(
+        &connection
+            .query_row(
+                "SELECT payload FROM history_records WHERE id=?",
+                [measured_tail],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(measured_payload["spend"]["context_tokens"], 140);
+}
+
+#[test]
+fn a_checkpoint_supersedes_a_legacy_inference_audit_without_idx_tail() {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    connection
+        .execute(
+            "UPDATE threads SET context_budget_tokens=1000 WHERE id='th'",
+            [],
+        )
+        .unwrap();
+    record_at(
+        &connection,
+        "input",
+        json!({"role":"user","content":"go"}),
+        100,
+    );
+    // Legacy row with idx_tail=NULL that finished before the checkpoint.
+    audit_at(&connection, 110, 5, 900);
+    let checkpoint = record_at(
+        &connection,
+        "checkpoint",
+        json!({"role":"developer","content":"# Durable working context\ncompact"}),
+        200,
+    );
+    let tail = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let compiled = compile_thread_context(&connection, directory.path(), "th", tail).unwrap();
+    let text = tail_text(&compiled.items);
+    let expected_bytes = estimate_range_bytes(&connection, "th", checkpoint, checkpoint).unwrap();
+    let expected_tokens =
+        (expected_bytes + CONTEXT_ESTIMATE_BYTES_PER_TOKEN - 1) / CONTEXT_ESTIMATE_BYTES_PER_TOKEN;
+    assert!(
+        text.contains(&format!("Context ~{expected_tokens} of the 1.0k budget")),
+        "{text}"
+    );
+    assert!(!text.contains("90%"), "{text}");
+    assert!(!text.contains("Compaction is close"), "{text}");
+}
