@@ -325,6 +325,13 @@ pub(super) async fn release() -> Json<Value> {
     )
 }
 
+pub(super) async fn exe_release() -> Json<Value> {
+    Json(
+        serde_json::from_str(include_str!("../../exe-release.json"))
+            .expect("eXe release manifest is validated in tests"),
+    )
+}
+
 /// Official release assets the Controller mirrors. CLI platforms are
 /// archives from `cybion-worker`; the Android APK is published by
 /// `cybion-worker-for-android` from a separate upstream base.
@@ -369,6 +376,45 @@ const WORKER_RELEASE_PLATFORMS: [ReleasePlatform; 6] = [
     },
 ];
 
+/// Official eXe desktop apps, CLI binaries, checksums and release scripts
+/// published by `zccz14/eXe` and mirrored through Cybion.
+const EXE_RELEASE_PATTERNS: [(&str, &[&str]); 9] = [
+    ("exe-app-aarch64-apple-darwin", &[".zip", ".zip.sha256"]),
+    ("exe-app-x86_64-apple-darwin", &[".zip", ".zip.sha256"]),
+    ("exe-app-x86_64-pc-windows-msvc", &[".zip", ".zip.sha256"]),
+    (
+        "exe-app-x86_64-unknown-linux-gnu",
+        &[".tar.gz", ".tar.gz.sha256"],
+    ),
+    (
+        "exe-aarch64-apple-darwin",
+        &[".tar.gz", ".tar.gz.sha256", ".bin"],
+    ),
+    (
+        "exe-x86_64-apple-darwin",
+        &[".tar.gz", ".tar.gz.sha256", ".bin"],
+    ),
+    (
+        "exe-x86_64-unknown-linux-gnu",
+        &[".tar.gz", ".tar.gz.sha256", ".bin"],
+    ),
+    (
+        "exe-aarch64-unknown-linux-gnu",
+        &[".tar.gz", ".tar.gz.sha256", ".bin"],
+    ),
+    (
+        "exe-x86_64-pc-windows-msvc",
+        &[".zip", ".zip.sha256", ".bin"],
+    ),
+];
+
+const EXE_RELEASE_STATIC_FILES: [&str; 4] = [
+    "install.sh",
+    "install.ps1",
+    "manifest.json",
+    "manifest.json.sig",
+];
+
 fn release_version_ok(version: &str) -> bool {
     let Some(numbers) = version.strip_prefix('v') else {
         return false;
@@ -388,30 +434,29 @@ fn release_asset_platform(asset: &str) -> Option<&'static ReleasePlatform> {
     })
 }
 
-/// Serve official Worker release assets through the Controller so devices on
-/// networks that cannot reach GitHub can still install and upgrade. Only the
-/// published CLI archives, the Android APK and their checksum files are
-/// mirrored; anything else is rejected before any upstream request is made.
-pub(super) async fn release_asset(
-    State(state): State<AppState>,
-    AxumPath((version, asset)): AxumPath<(String, String)>,
+fn exe_release_asset_allowed(asset: &str) -> bool {
+    EXE_RELEASE_STATIC_FILES.contains(&asset)
+        || EXE_RELEASE_PATTERNS.iter().any(|(prefix, suffixes)| {
+            asset
+                .strip_prefix(prefix)
+                .is_some_and(|rest| suffixes.contains(&rest))
+        })
+}
+
+async fn stream_release_asset(
+    state: &AppState,
+    base: &str,
+    version: &str,
+    asset: &str,
+    label: &str,
 ) -> Result<Response, ApiError> {
-    if !release_version_ok(&version) {
-        return Err(ApiError::not_found("unknown Worker release asset"));
-    }
-    let Some(platform) = release_asset_platform(&asset) else {
-        return Err(ApiError::not_found("unknown Worker release asset"));
-    };
-    let base = if platform.android {
-        &state.worker_android_release_base
-    } else {
-        &state.worker_release_base
-    };
     let mut url = url::Url::parse(base).map_err(ApiError::internal)?;
     url.path_segments_mut()
-        .map_err(|_| ApiError::internal("Worker release base must support path segments"))?
+        .map_err(|_| {
+            ApiError::internal(format!("{label} release base must support path segments"))
+        })?
         .pop_if_empty()
-        .extend([version.as_str(), asset.as_str()]);
+        .extend([version, asset]);
     let upstream = state
         .client
         .get(url.clone())
@@ -420,16 +465,20 @@ pub(super) async fn release_asset(
         .send()
         .await
         .map_err(|error| {
-            ApiError::unavailable(format!("Worker release download failed for {url}: {error}"))
+            ApiError::unavailable(format!(
+                "{label} release download failed for {url}: {error}"
+            ))
         })?;
     match upstream.status() {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND => {
-            return Err(ApiError::not_found("Worker release asset is not published"));
+            return Err(ApiError::not_found(format!(
+                "{label} release asset is not published"
+            )));
         }
         status => {
             return Err(ApiError::unavailable(format!(
-                "Worker release download failed for {url} (HTTP {})",
+                "{label} release download failed for {url} (HTTP {})",
                 status.as_u16()
             )));
         }
@@ -458,6 +507,41 @@ pub(super) async fn release_asset(
             .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     }
     Ok(response)
+}
+
+/// Serve official Worker release assets through the Controller so devices on
+/// networks that cannot reach GitHub can still install and upgrade. Only the
+/// published CLI archives, the Android APK and their checksum files are
+/// mirrored; anything else is rejected before any upstream request is made.
+pub(super) async fn release_asset(
+    State(state): State<AppState>,
+    AxumPath((version, asset)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    if !release_version_ok(&version) {
+        return Err(ApiError::not_found("unknown Worker release asset"));
+    }
+    let Some(platform) = release_asset_platform(&asset) else {
+        return Err(ApiError::not_found("unknown Worker release asset"));
+    };
+    let base = if platform.android {
+        &state.worker_android_release_base
+    } else {
+        &state.worker_release_base
+    };
+    stream_release_asset(&state, base, &version, &asset, "Worker").await
+}
+
+/// Serve official eXe desktop app packages, CLI binaries, checksums and
+/// installers through the Controller so users on networks that cannot reach
+/// GitHub can still download and install eXe directly from Cybion.
+pub(super) async fn exe_release_asset(
+    State(state): State<AppState>,
+    AxumPath((version, asset)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    if !release_version_ok(&version) || !exe_release_asset_allowed(&asset) {
+        return Err(ApiError::not_found("unknown eXe release asset"));
+    }
+    stream_release_asset(&state, &state.exe_release_base, &version, &asset, "eXe").await
 }
 
 #[derive(Debug, Serialize, Deserialize)]

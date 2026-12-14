@@ -995,3 +995,220 @@ async fn revocation_cancels_a_partially_provisioned_reservation_before_retry() {
         .is_err()
     );
 }
+
+async fn mock_exe_release_mirror(uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    if path == "/v0.12.1/exe-app-aarch64-apple-darwin.zip" {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/zip")],
+            b"exe-app-zip-bytes".to_vec(),
+        )
+            .into_response()
+    } else if path == "/v0.12.1/exe-app-aarch64-apple-darwin.zip.sha256" {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain")],
+            b"exe-app-checksum".to_vec(),
+        )
+            .into_response()
+    } else if path == "/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz" {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/gzip")],
+            b"exe-cli-tar-bytes".to_vec(),
+        )
+            .into_response()
+    } else if path == "/v0.12.1/exe-x86_64-unknown-linux-gnu.bin" {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            b"exe-cli-bin-bytes".to_vec(),
+        )
+            .into_response()
+    } else if path == "/v0.12.1/manifest.json" {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            br#"{"version":"0.12.1"}"#.to_vec(),
+        )
+            .into_response()
+    } else if path == "/v0.12.1/exe-aarch64-unknown-linux-gnu.tar.gz" {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[tokio::test]
+async fn exe_release_downloads_mirror_official_assets_and_validate_requests() {
+    let (_root, mut state) = test_state();
+    let mirror = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.exe_release_base = format!("http://{}", mirror.local_addr().unwrap());
+    let mirror_server = tokio::spawn(async move {
+        axum::serve(
+            mirror,
+            axum::Router::new().fallback(mock_exe_release_mirror),
+        )
+        .await
+        .unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    let manifest: Value = client
+        .get(format!("{base}/api/exe-release"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manifest["desktop"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["cli"].as_array().unwrap().len(), 5);
+
+    let desktop = client
+        .get(format!(
+            "{base}/exe-release/v0.12.1/exe-app-aarch64-apple-darwin.zip"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(desktop.status(), StatusCode::OK);
+    assert_eq!(
+        desktop.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/zip"
+    );
+    assert_eq!(
+        desktop.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=3600"
+    );
+    assert_eq!(
+        &desktop.bytes().await.unwrap()[..],
+        "exe-app-zip-bytes".as_bytes()
+    );
+
+    let checksum = client
+        .get(format!(
+            "{base}/exe-release/v0.12.1/exe-app-aarch64-apple-darwin.zip.sha256"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checksum.status(), StatusCode::OK);
+    assert_eq!(checksum.text().await.unwrap(), "exe-app-checksum");
+
+    let cli_tar = client
+        .get(format!(
+            "{base}/exe-release/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cli_tar.status(), StatusCode::OK);
+    assert_eq!(
+        &cli_tar.bytes().await.unwrap()[..],
+        "exe-cli-tar-bytes".as_bytes()
+    );
+
+    let cli_bin = client
+        .get(format!(
+            "{base}/exe-release/v0.12.1/exe-x86_64-unknown-linux-gnu.bin"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cli_bin.status(), StatusCode::OK);
+    assert_eq!(
+        &cli_bin.bytes().await.unwrap()[..],
+        "exe-cli-bin-bytes".as_bytes()
+    );
+
+    let signed_manifest = client
+        .get(format!("{base}/exe-release/v0.12.1/manifest.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_manifest.status(), StatusCode::OK);
+
+    for path in [
+        "exe-release/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz.exe",
+        "exe-release/0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz",
+        "exe-release/v0.12.1.1/exe-x86_64-unknown-linux-gnu.tar.gz",
+        "exe-release/v0.12.1/exe-plan9-x86_64.tar.gz",
+        "exe-release/v0.12.1/exe-app-aarch64-unknown-linux-gnu.tar.gz",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}/{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{path} must be rejected"
+        );
+    }
+
+    let unpublished = client
+        .get(format!(
+            "{base}/exe-release/v0.99.9/exe-app-aarch64-apple-darwin.zip"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unpublished.status(), StatusCode::NOT_FOUND);
+
+    let upstream_error = client
+        .get(format!(
+            "{base}/exe-release/v0.12.1/exe-aarch64-unknown-linux-gnu.tar.gz"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upstream_error.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    server.abort();
+    mirror_server.abort();
+}
+
+#[test]
+fn exe_release_manifest_and_validation() {
+    let manifest: Value = serde_json::from_str(include_str!("../../../exe-release.json")).unwrap();
+    let version = manifest["version"].as_str().unwrap();
+    assert!(release_version_ok(version));
+    assert_eq!(
+        manifest["release_url"].as_str().unwrap(),
+        format!("https://github.com/zccz14/eXe/releases/tag/{version}")
+    );
+    let desktop = manifest["desktop"].as_array().unwrap();
+    let cli = manifest["cli"].as_array().unwrap();
+    assert_eq!(desktop.len(), 4);
+    assert_eq!(cli.len(), 5);
+    for entry in desktop.iter().chain(cli.iter()) {
+        let asset = entry["asset"].as_str().unwrap();
+        assert!(
+            exe_release_asset_allowed(asset),
+            "manifest asset must be allowlisted: {asset}"
+        );
+        assert!(
+            exe_release_asset_allowed(&format!("{asset}.sha256")),
+            "manifest checksum must be allowlisted: {asset}.sha256"
+        );
+    }
+    assert!(exe_release_asset_allowed("install.sh"));
+    assert!(exe_release_asset_allowed("install.ps1"));
+    assert!(exe_release_asset_allowed("manifest.json"));
+    assert!(exe_release_asset_allowed("manifest.json.sig"));
+    assert!(!exe_release_asset_allowed("../secret"));
+    assert!(!exe_release_asset_allowed(
+        "exe-app-aarch64-apple-darwin.tar.gz"
+    ));
+    assert!(!exe_release_asset_allowed(
+        "exe-x86_64-pc-windows-msvc.tar.gz"
+    ));
+}

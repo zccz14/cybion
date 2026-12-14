@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Fail a controller release before publishing broken Worker download links."""
+"""Fail a controller release before publishing broken Worker or eXe download links."""
 import json
 import os
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-manifest = json.loads((Path(__file__).resolve().parents[1] / "worker-release.json").read_text())
+root = Path(__file__).resolve().parents[1]
+manifest = json.loads((root / "worker-release.json").read_text())
+exe_manifest = json.loads((root / "exe-release.json").read_text())
 headers = {"User-Agent": "cybion-release-check", "Accept": "application/vnd.github+json"}
 if token := os.environ.get("GH_TOKEN"):
     headers["Authorization"] = "Bearer " + token
@@ -30,6 +32,16 @@ if android:
     assets = released_assets("zccz14/cybion-worker-for-android", android["version"])
     for name in ("cybion-worker-android-aarch64.apk", "cybion-worker-android-aarch64.apk.sha256"):
         assert name in assets, f"Missing release asset: {name}"
-    print(f"Verified {manifest['version']} CLI platforms and {android['version']} Android APK: all assets and checksum files are published")
-else:
-    print(f"Verified {manifest['version']}: all five platforms and checksum files are published")
+
+exe_assets = released_assets("zccz14/eXe", exe_manifest["version"])
+for entry in exe_manifest["desktop"] + exe_manifest["cli"]:
+    name = entry["asset"]
+    assert name in exe_assets and name + ".sha256" in exe_assets, f"Missing eXe release asset: {name}"
+for name in ("install.sh", "install.ps1", "manifest.json", "manifest.json.sig"):
+    assert name in exe_assets, f"Missing eXe release asset: {name}"
+
+print(
+    f"Verified Worker {manifest['version']}"
+    + (f" + Android {android['version']}" if android else "")
+    + f" + eXe {exe_manifest['version']} ({len(exe_manifest['desktop'])} desktop, {len(exe_manifest['cli'])} CLI): all assets and checksums are published"
+)
