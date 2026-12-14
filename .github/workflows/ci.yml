@@ -22,6 +22,10 @@ jobs:
         env:
           SCHEMA_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 scripts/check-schema-fixtures.py
+      - name: Verify contracts and 100% source coverage with sutra
+        run: |
+          curl -fsSL https://github.com/zccz14/sutra/releases/download/rolling/install.sh | SUTRA_INSTALL_DIR="$RUNNER_TEMP/bin" sh
+          "$RUNNER_TEMP/bin/sutra" check
       - uses: pnpm/action-setup@v4
         with:
           version: 10.15.0
