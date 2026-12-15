@@ -24,8 +24,7 @@ import type { AuthMiniApi } from "auth-mini/sdk/browser"
 import { LinkitProvider, useLinkit } from "linkit-react-components"
 import { AppLayout, Markdown, type AppNavGroup } from "@zccz14/ux"
 import { CybionThreadProvider, CybionThreadView } from "@zccz14/cybion-components"
-import { HistoryMessage, ThreadSettingsPopover, useNewThreadSettings, type ThreadSettings } from "@zccz14/cybion-components/internal"
-import { useThreadPresets } from "@zccz14/cybion-components/internal"
+import { HistoryMessage, ThreadSettingsPopover, useNewThreadSettings, useRecentModels, type ThreadSettings } from "@zccz14/cybion-components/internal"
 import { listenForExtensionAttachments } from "./extension-bridge"
 import {
   ArchiveIcon,
@@ -1357,26 +1356,15 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
   const navigate = useNavigate()
   const desktop = useIsDesktopLayout()
   const client = useQueryClient()
-  // 新建页与预设页共享同一份 `thread-presets` 缓存：默认从内置 `default` 预设起步，
-  // 面板显示什么，发出的就是什么。
-  const presetQueryKey = useMemo(() => ["thread-presets", sdk.session.getState().sessionId] as const, [sdk])
-  const settings = useNewThreadSettings({ queryKey: presetQueryKey })
-  const value = settings.value
   const location = useLocation()
-  // 近路：预设页把名字带过来，就地填进设置面板。面板显示什么，发出的就是什么。
-  const activePreset = typeof location.state?.preset === "string" ? location.state.preset : null
-  const presetList = useThreadPresets({
-    queryKey: presetQueryKey,
-    enabled: activePreset !== null,
-  })
-  const appliedPreset = useRef<string | null>(null)
-  const applyPreset = settings.onChange
-  const presetSettings = activePreset === null ? null : presetList.presets.find((entry) => entry.name === activePreset) ?? null
-  useEffect(() => {
-    if (activePreset === null || presetSettings === null || appliedPreset.current === activePreset) return
-    appliedPreset.current = activePreset
-    applyPreset(presetList.settingsOf(presetSettings))
-  }, [activePreset, presetSettings, presetList, applyPreset])
+  // 新建页与预设页共享同一份 `thread-presets` 缓存：默认从内置 `default` 预设起步，
+  // 面板显示什么，发出的就是什么。预设页的「以此起线程」把名字带进路由状态，
+  // 新建页的预设选择器也读同一份快照。
+  const presetQueryKey = useMemo(() => ["thread-presets", sdk.session.getState().sessionId] as const, [sdk])
+  const routePreset = typeof location.state?.preset === "string" ? location.state.preset : null
+  const settings = useNewThreadSettings({ queryKey: presetQueryKey, initialPreset: routePreset })
+  const value = settings.value
+  const recentModels = useRecentModels()
   const request = useApiRequest(sdk)
   const composer = useComposerDraft(userId, null)
   const { input, setInput, seed, clearSubmitted } = composer
@@ -1393,6 +1381,7 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
   const start = useMutation({
     mutationFn: (payload: StartThreadInput) => api<RequestAck>(sdk, "/api/threads/start", { method: "POST", body: JSON.stringify({ ...payload, draft: undefined, input: payload.input.trim() }) }),
     onSuccess: (_request, payload) => {
+      recentModels.record(payload.model)
       clearSubmitted(payload.draft)
       attachments.clear()
       audio.clear()
@@ -1402,6 +1391,10 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
   })
   const edit = (next: ThreadSettings) => {
     settings.onChange(next)
+    start.reset()
+  }
+  const choosePreset = (name: string) => {
+    settings.selectPreset(name)
     start.reset()
   }
   // Attachments travel inside the message text, so the Controller receives the
@@ -1426,7 +1419,7 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
         <div className="mx-auto w-full max-w-3xl">
           <div className="flex items-center gap-2"><h1 className="text-lg font-semibold tracking-tight">{t("newThread")}</h1><ConceptHelp topic="thread" language={language} /></div>
           <p className="mt-1 max-w-2xl text-sm leading-6 text-muted-foreground">{t("newThreadDescription")}</p>
-          {activePreset && <Badge variant="secondary" className="mt-2">{t("presetActiveLabel")} · {activePreset}</Badge>}
+          {settings.preset !== "default" && settings.preset !== "custom" && <Badge variant="secondary" className="mt-2">{t("presetActiveLabel")} · {settings.preset}</Badge>}
         </div>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 sm:py-8">
@@ -1454,7 +1447,7 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
             </Field>
             {audio.phase === "idle" && <div className="flex items-center gap-3">
               <ComposerAttach language={language} disabled={!value || start.isPending} onFiles={attach} />
-              {value && <ThreadSettingsPopover value={value} onChange={edit} language={language} disabled={start.isPending} />}
+              {value && <ThreadSettingsPopover value={value} onChange={edit} presetPicker={{ presets: settings.presets, value: settings.preset, onSelect: choosePreset }} language={language} disabled={start.isPending} />}
               <Button className="ml-auto" disabled={!value || (composed === "" && attachments.images.length === 0 && audio.audios.length === 0) || oversize || start.isPending}>{start.isPending ? <Spinner /> : <SendIcon data-icon="inline-start" />}{t("startThread")}</Button>
             </div>}
           </FieldGroup>

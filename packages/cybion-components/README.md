@@ -77,7 +77,7 @@ import "@zccz14/cybion-components/styles.css"
 | 组件 | Props |
 | --- | --- |
 | `ThreadSettingsFields` | `value: ThreadSettings` · `onChange: (value: ThreadSettings) => void` · `idPrefix?: string` · `disabled?: boolean` |
-| `ThreadSettingsPopover` | `value: ThreadSettings` · `onChange: (value: ThreadSettings) => void` · `disabled?: boolean` |
+| `ThreadSettingsPopover` | `value: ThreadSettings` · `onChange: (value: ThreadSettings) => void` · `disabled?: boolean` · `presetPicker?: { presets: ThreadPreset[] · value: string · onSelect: (value: string) => void }` |
 | `ThreadSettingsButton` | `threadId: string` · `value?: Thread` · `disabled?: boolean` · `className?: string` · `defaultOpen?: boolean` |
 
 
@@ -87,7 +87,7 @@ import "@zccz14/cybion-components/styles.css"
 
 | 钩子 | 返回 |
 | --- | --- |
-| `useNewThreadSettings({ queryKey? })` | `value: ThreadSettings \| null` · `onChange` · `model`（`model`/`upstream_id`/`reasoning_effort`/`service_tier_fast`）· `payload`（其余七项，随第一条消息发出）· `loading` · `error` · `retry()` |
+| `useNewThreadSettings({ queryKey?, initialPreset? })` | `value: ThreadSettings \| null` · `onChange`（手动修改后预设转 `custom`）· `presets` · `preset` · `selectPreset` · `model`（`model`/`upstream_id`/`reasoning_effort`/`service_tier_fast`）· `payload`（其余七项，随第一条消息发出）· `loading` · `error` · `retry()` |
 | `useThreadSettingsPanel(threadId, { value?, enabled? })` | `value: ThreadSettings \| null` · `onChange`（只 PATCH 变化的字段）· `pending` · `thread` |
 | `useComposerDraft(identity, threadId \| null)` | `input` · `setInput` · `seed` · `clearSubmitted` · `storageError` |
 | `useComposerFiles()` / `useComposerImages()` / `useComposerAudio({ scope })` | 附件状态与增删 |

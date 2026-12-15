@@ -3,6 +3,20 @@ import { readFileSync } from "node:fs"
 import type { Page } from "@playwright/test"
 import { emptyThreadUsage } from "@zccz14/cybion-components/logic"
 
+type ThreadSettingsFixture = {
+  model: string
+  reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max"
+  service_tier_fast: boolean
+  context_budget_tokens: number
+  minimal_mode: boolean
+  image_generation_model: string
+  audio_transcription_model: string | null
+  search_model: string
+  max_loaded_manuals: number
+  initial_manual_ids: string[]
+  budget_usd_nanos: number
+}
+
 // Exercise the real app, including Auth Mini verification, with a test-only
 
 // signing key and intercepted HTTP. No production credentials or calls escape.
@@ -12,6 +26,10 @@ export async function stubWorkspace(page: Page, options: {
   manuals?: { id: string; name: string; parent_id?: string | null; trashed_at?: number; locked?: boolean }[];
   /** Reads the shell as the root administrator, which reveals every nav group. */
   admin?: boolean;
+  /** Additional models the account's upstream reports, on top of the default one. */
+  models?: string[];
+  /** Extra named presets the account can start a Thread from. */
+  presets?: { name: string; use_when: string; settings?: Partial<ThreadSettingsFixture> }[];
   notes?: { id: string; thread_id: string; thread_title: string | null; text: string; created_at: number; done_at: number | null }[];
 } = {}) {
   const language = options.language ?? "zh", theme = options.theme ?? "light"
@@ -37,9 +55,16 @@ export async function stubWorkspace(page: Page, options: {
   const exeRelease = JSON.parse(readFileSync(new URL("../../exe-release.json", import.meta.url), "utf8"))
   const upstream = { name: "Norm", base_url: "https://norm.ntnl.io/v1", api_key_configured: true }
   // Concrete ThreadSettings shared by presets and Threads.
-  const defaults = { model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null as string | null, search_model: "deepseek-search", max_loaded_manuals: 12, initial_manual_ids: [] as string[], budget_usd_nanos: 0 }
-  const presets: { name: string; use_when: string; settings: typeof defaults; thread_count: number; builtin: boolean }[] = [
+  const defaults: ThreadSettingsFixture = { model: "deepseek-flash", reasoning_effort: "medium", service_tier_fast: false, context_budget_tokens: 200000, minimal_mode: false, image_generation_model: "", audio_transcription_model: null, search_model: "deepseek-search", max_loaded_manuals: 12, initial_manual_ids: [], budget_usd_nanos: 0 }
+  const presets: { name: string; use_when: string; settings: ThreadSettingsFixture; thread_count: number; builtin: boolean }[] = [
     { name: "default", use_when: "The default preset: every Thread that names no preset copies this snapshot.", settings: { ...defaults }, thread_count: 0, builtin: true },
+    ...(options.presets ?? []).map((preset) => ({
+      name: preset.name,
+      use_when: preset.use_when,
+      settings: { ...defaults, ...preset.settings },
+      thread_count: 0,
+      builtin: false,
+    })),
   ]
   const thread = { ...defaults, id: "created-thread", title: "Fixture conversation", status: "idle", display_status: "ready", usage: emptyThreadUsage, context_tokens: 0, archived_at: null, created_at: now, updated_at: now, created_by: "web", external_ref: null }
   const notifications = { enabled: true, configured: true, bot_id: "fixture-bot", recipient_username: "onboarding", last_attempt_at: null, last_success_at: null, last_error: null, conversation_id: null, message_id: null }
@@ -85,7 +110,7 @@ export async function stubWorkspace(page: Page, options: {
       // The Norm card and the composer notice read this: an account either has
       // an endpoint or it has not pasted a key yet.
       if (path === "/api/integrations/norm") return json({ configured: options.normConfigured !== false, base_url: "https://norm.ntnl.io/v1" })
-      if (path === "/api/integrations/upstreams/models") return json({ upstreams: options.normConfigured === false ? [] : [{ ...upstream, models: [defaults.model], error: null }] })
+      if (path === "/api/integrations/upstreams/models") return json({ upstreams: options.normConfigured === false ? [] : [{ ...upstream, models: options.models ?? [defaults.model], error: null }] })
       if (path === "/api/integrations/upstreams/search-sources") return json({ upstreams: options.normConfigured === false ? [] : [{ ...upstream, sources: ["deepseek"], error: null }] })
       if (path === "/api/integrations/linkit") return json(notifications)
       if (path === "/api/workers") return json([])

@@ -1,13 +1,14 @@
 import { useState } from "react"
 import { XIcon, ZapIcon } from "lucide-react"
 
-import { imageModelOptions, modelGroups, modelSelection, parseModelSelection } from "../lib/model-catalog"
+import { imageModelOptions, modelGroups, modelSelection, parseModelSelection, splitRecentModels } from "../lib/model-catalog"
 import {
   DEFAULT_SEARCH_MODEL, REASONING_EFFORTS, SEARCH_MODELS,
   budgetTooLarge, type ReasoningEffort, type ThreadSettings,
 } from "../lib/thread-settings"
 import { copyFor } from "../copy"
 import { useManualChoices, useUpstreamModels } from "../hooks/use-thread-settings-data"
+import { useRecentModels } from "../hooks/use-recent-models"
 import { Input } from "../ui/input"
 import { Label } from "../ui/label"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "../ui/select"
@@ -37,6 +38,7 @@ export function ThreadSettingsFields({
   const imageModels = useUpstreamModels("image")
   const audioModels = useUpstreamModels("sst")
   const manualChoices = useManualChoices()
+  const recent = useRecentModels()
   const [budgetDraft, setBudgetDraft] = useState<string | null>(null)
   const [capDraft, setCapDraft] = useState<string | null>(null)
   const set = <K extends keyof ThreadSettings>(field: K, next: ThreadSettings[K]) => onChange({ ...value, [field]: next })
@@ -48,18 +50,25 @@ export function ThreadSettingsFields({
   const availableManuals = (manualChoices.data?.manuals ?? []).filter((manual) => !chosenManuals.has(manual.manual_id))
   const usdBudget = value.budget_usd_nanos
   const searchModel = value.search_model || DEFAULT_SEARCH_MODEL
+  const recentModels = splitRecentModels(modelGroups(models.data?.upstreams, value.model), recent.models)
   return <>
     <div className="flex shrink-0 flex-col gap-2">
       <Label htmlFor={`${idPrefix}-model`}>{copyFor(language, "model")}</Label>
-      <Select value={modelSelection(value.model)} onValueChange={(selection) => onChange({ ...value, model: parseModelSelection(selection).model })} disabled={disabled}>
+      <Select value={modelSelection(value.model)} onValueChange={(selection) => { const model = parseModelSelection(selection).model; recent.record(model); onChange({ ...value, model }) }} disabled={disabled}>
         <SelectTrigger id={`${idPrefix}-model`} className="w-full" aria-label={copyFor(language, "model")}><SelectValue placeholder={value.model} /></SelectTrigger>
-        <SelectContent>{modelGroups(models.data?.upstreams, value.model).map((group, index) => (
-          <SelectGroup key={index}>
-            {group.name && <SelectLabel>{group.name}</SelectLabel>}
-            {group.models.map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
-            {group.error && <SelectLabel className="text-destructive">{group.error}</SelectLabel>}
-          </SelectGroup>
-        ))}</SelectContent>
+        <SelectContent>
+          {recentModels.recent.length > 0 && <SelectGroup>
+            <SelectLabel>{copyFor(language, "recentModels")}</SelectLabel>
+            {recentModels.recent.map((item) => <SelectItem key={`recent:${item}`} value={item}>{item}</SelectItem>)}
+          </SelectGroup>}
+          {recentModels.groups.map((group, index) => (
+            <SelectGroup key={index}>
+              {group.name && <SelectLabel>{group.name}</SelectLabel>}
+              {group.models.map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+              {group.error && <SelectLabel className="text-destructive">{group.error}</SelectLabel>}
+            </SelectGroup>
+          ))}
+        </SelectContent>
       </Select>
     </div>
     <div className="flex shrink-0 flex-col gap-2">

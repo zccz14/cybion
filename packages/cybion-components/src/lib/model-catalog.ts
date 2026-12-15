@@ -30,6 +30,20 @@ export function modelGroups(catalogs: ModelCatalog[] | undefined, model: string)
   return groups.map((group, index) => index === 0 ? { ...group, models: [model, ...group.models] } : group)
 }
 
+// Recently used models that the catalog still offers move into their own group
+// and leave the upstream groups, so each model appears exactly once in the list.
+export function splitRecentModels(groups: ModelCatalog[], recent: string[]) {
+  const available = new Set(groups.flatMap((group) => group.models))
+  const recentModels = recent.filter((model) => available.has(model))
+  const moved = new Set(recentModels)
+  return {
+    recent: recentModels,
+    groups: groups
+      .map((group) => ({ ...group, models: group.models.filter((model) => !moved.has(model)) }))
+      .filter((group) => group.models.length > 0 || group.error !== null),
+  }
+}
+
 // Image generation and speech-to-text run over the account's endpoint, so their
 // options are its catalogs; saved values stay selectable even when the endpoint
 // stops reporting them.
