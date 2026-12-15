@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import type { Thread, ThreadPreset } from "../api"
@@ -11,11 +11,20 @@ function asError(error: unknown): Error | null {
   return error instanceof Error ? error : new Error(String(error))
 }
 
+const EMPTY_PRESETS: ThreadPreset[] = []
+
 /// 一个还不存在的 Thread：直接从内置 `default` 预设拷贝一份具体设置快照，
 /// 直到 composer 选中别的预设或手动微调。`payload` 就是 `POST /api/threads/start` 要的那几项。
 export type NewThreadSettings = {
   value: ThreadSettings | null
+  /** 手动改任一字段后，预设选择回到 `custom`。 */
   onChange: (next: ThreadSettings) => void
+  /** 账户的线程预设（含内置 `default`），直接供新建页的预设选择器使用。 */
+  presets: ThreadPreset[]
+  /** `default`、`custom`（手动改过），或刚套用的具名预设。 */
+  preset: string
+  /** 套用一份预设快照；`custom` 只摘下预设标签，不改当前字段。 */
+  selectPreset: (name: string) => void
   /** 第一条消息创建 Thread 时带上的设置。 */
   payload: Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> | null
   /** 模型与推理强度也要随消息发出。 */
@@ -25,18 +34,41 @@ export type NewThreadSettings = {
   retry: () => void
 }
 
-export function useNewThreadSettings({ queryKey = ["thread-presets"] }: { queryKey?: readonly unknown[] } = {}): NewThreadSettings {
+export function useNewThreadSettings({ queryKey = ["thread-presets"], initialPreset = null }: { queryKey?: readonly unknown[]; initialPreset?: string | null } = {}): NewThreadSettings {
   const { client } = useCybion()
   const [draft, setDraft] = useState<ThreadSettings | null>(null)
+  const [preset, setPreset] = useState("default")
   const presets = useQuery({
     queryKey: [...queryKey],
     queryFn: ({ signal }) => client.request<ThreadPreset[]>("/api/thread-presets", { signal }),
   })
-  const defaultSettings = presets.data?.find((preset) => preset.name === "default")?.settings ?? null
+  const list = presets.data ?? EMPTY_PRESETS
+  const selectPreset = useCallback((name: string) => {
+    if (name === "custom") { setPreset("custom"); return }
+    const chosen = list.find((entry) => entry.name === name)
+    if (!chosen) return
+    setDraft(chosen.settings)
+    setPreset(name)
+  }, [list])
+  const appliedInitial = useRef<string | null>(null)
+  useEffect(() => {
+    if (initialPreset === null || appliedInitial.current === initialPreset) return
+    if (!list.some((entry) => entry.name === initialPreset)) return
+    appliedInitial.current = initialPreset
+    selectPreset(initialPreset)
+  }, [initialPreset, list, selectPreset])
+  const defaultSettings = list.find((entry) => entry.name === "default")?.settings ?? null
   const value = draft ?? defaultSettings
+  const onChange = useCallback((next: ThreadSettings) => {
+    setDraft(next)
+    setPreset("custom")
+  }, [])
   return {
     value,
-    onChange: setDraft,
+    onChange,
+    presets: list,
+    preset,
+    selectPreset,
     payload: value && {
       context_budget_tokens: value.context_budget_tokens,
       minimal_mode: value.minimal_mode,
