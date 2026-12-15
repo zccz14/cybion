@@ -101,13 +101,13 @@ test("recently picked models stay on top across reloads and record what a Thread
   await expect(page).toHaveURL(/#\/threads\/created-thread/)
   const starts = fixture.writes.filter((entry) => entry.path === "/api/threads/start")
   expect(starts[0].body).toMatchObject({ model: "gpt-6-astra" })
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("cybion.recent-models:onboarding-user") ?? "[]"))).toEqual(["gpt-6-astra"])
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cybion.recent-models:onboarding-user") ?? "[]"))).toEqual(["gpt-6-astra"])
 
   // Starting a Thread without touching the picker still records the model it used.
   await page.goto("/#/threads/new")
   await page.locator("#new-thread-input").fill("默认模型也算用过")
   await page.getByRole("button", { name: "开始对话", exact: true }).click()
   await expect(page).toHaveURL(/#\/threads\/created-thread/)
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("cybion.recent-models:onboarding-user") ?? "[]"))).toEqual(["deepseek-flash", "gpt-6-astra"])
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cybion.recent-models:onboarding-user") ?? "[]"))).toEqual(["deepseek-flash", "gpt-6-astra"])
   expect(fixture.unexpected).toEqual([])
 })
