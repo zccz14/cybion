@@ -102,9 +102,13 @@ test("recently picked models stay on top across reloads and record what a Thread
   const starts = fixture.writes.filter((entry) => entry.path === "/api/threads/start")
   expect(starts[0].body).toMatchObject({ model: "gpt-6-astra" })
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cybion.recent-models:onboarding-user") ?? "[]"))).toEqual(["gpt-6-astra"])
+  // Wait for the conversation route to commit, so returning to the composer
+  // mounts a fresh default snapshot instead of coalescing with the old one.
+  await expect(page.getByRole("heading", { name: "Fixture conversation" })).toBeVisible()
 
   // Starting a Thread without touching the picker still records the model it used.
   await page.goto("/#/threads/new")
+  await expect(page.getByRole("button", { name: /^线程设置:/ })).toHaveText("deepseek-flash (medium)")
   await page.locator("#new-thread-input").fill("默认模型也算用过")
   await page.getByRole("button", { name: "开始对话", exact: true }).click()
   await expect(page).toHaveURL(/#\/threads\/created-thread/)
