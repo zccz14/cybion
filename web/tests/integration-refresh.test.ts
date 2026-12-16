@@ -7,6 +7,7 @@ const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8")
 const popover = readPackageSource("components/thread-settings-popover.tsx")
 // The fields are shared with the account defaults form, so the pickers live here now.
 const fields = readPackageSource("components/thread-settings-fields.tsx")
+const modelSelect = readPackageSource("components/model-select.tsx")
 const button = readPackageSource("components/thread-settings-button.tsx")
 
 test("personal configuration takes one Norm key and never shows it back", () => {
@@ -35,6 +36,7 @@ test("each upstream owns its model catalog and the model pickers group by upstre
   // does not have: only an owned row offers settings at all.
   assert.match(view, /\{ownedThread && <ThreadSettingsButton threadId=\{threadId\} value=\{ownedThread\}/)
   assert.match(button, /threadSettingsPatch\(next, saved\)/)
-  assert.match(fields, /<SelectGroup key=\{index\}>/)
+  assert.match(modelSelect, /<div key=\{index\} role="group"/)
+  assert.match(modelSelect, /group\.name/)
   assert.doesNotMatch(source, /THREAD_MODELS/)
 })

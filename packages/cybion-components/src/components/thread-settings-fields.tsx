@@ -14,6 +14,7 @@ import { Label } from "../ui/label"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "../ui/select"
 import { Slider } from "../ui/slider"
 import { Switch } from "../ui/switch"
+import { ModelSelect } from "./model-select"
 import { UsdBudgetInput } from "./usd-budget-input"
 
 /**
@@ -50,26 +51,23 @@ export function ThreadSettingsFields({
   const availableManuals = (manualChoices.data?.manuals ?? []).filter((manual) => !chosenManuals.has(manual.manual_id))
   const usdBudget = value.budget_usd_nanos
   const searchModel = value.search_model || DEFAULT_SEARCH_MODEL
-  const recentModels = splitRecentModels(modelGroups(models.data?.upstreams, value.model), recent.models)
+  const modelCatalogs = modelGroups(models.data?.upstreams, value.model)
+  const recentModels = splitRecentModels(modelCatalogs, recent.models)
+  const modelPickerGroups = [
+    ...(recentModels.recent.length > 0 ? [{ name: copyFor(language, "recentModels"), models: recentModels.recent, error: null }] : []),
+    ...recentModels.groups,
+  ]
   return <>
     <div className="flex shrink-0 flex-col gap-2">
       <Label htmlFor={`${idPrefix}-model`}>{copyFor(language, "model")}</Label>
-      <Select value={modelSelection(value.model)} onValueChange={(selection) => { const model = parseModelSelection(selection).model; recent.record(model); onChange({ ...value, model }) }} disabled={disabled}>
-        <SelectTrigger id={`${idPrefix}-model`} className="w-full" aria-label={copyFor(language, "model")}><SelectValue placeholder={value.model} /></SelectTrigger>
-        <SelectContent>
-          {recentModels.recent.length > 0 && <SelectGroup>
-            <SelectLabel>{copyFor(language, "recentModels")}</SelectLabel>
-            {recentModels.recent.map((item) => <SelectItem key={`recent:${item}`} value={item}>{item}</SelectItem>)}
-          </SelectGroup>}
-          {recentModels.groups.map((group, index) => (
-            <SelectGroup key={index}>
-              {group.name && <SelectLabel>{group.name}</SelectLabel>}
-              {group.models.map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
-              {group.error && <SelectLabel className="text-destructive">{group.error}</SelectLabel>}
-            </SelectGroup>
-          ))}
-        </SelectContent>
-      </Select>
+      <ModelSelect
+        id={`${idPrefix}-model`}
+        value={modelSelection(value.model)}
+        groups={modelPickerGroups}
+        language={language}
+        disabled={disabled}
+        onChange={(selection) => { const model = parseModelSelection(selection).model; recent.record(model); onChange({ ...value, model }) }}
+      />
     </div>
     <div className="flex shrink-0 flex-col gap-2">
       <div className="flex shrink-0 items-center justify-between gap-2">

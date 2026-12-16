@@ -30,6 +30,36 @@ export function modelGroups(catalogs: ModelCatalog[] | undefined, model: string)
   return groups.map((group, index) => index === 0 ? { ...group, models: [model, ...group.models] } : group)
 }
 
+// Model names mix case, punctuation and separators (`meta-llama/Llama-3.1-8B`).
+// Lowercasing and dropping separators lets a short query such as `llama31`
+// find the name; the remaining check walks in order, so skipped characters
+// still count as a fuzzy match.
+function modelSearchKey(value: string) {
+  return value.toLowerCase().replace(/[\s_\-/.:]+/g, "")
+}
+
+function matchesSearchKey(key: string, needle: string[]) {
+  let matched = 0
+  for (const char of key) {
+    if (char === needle[matched]) matched += 1
+    if (matched === needle.length) return true
+  }
+  return false
+}
+
+/// Keep only groups and models matching `query`; an empty query leaves the
+/// catalog untouched so upstream error rows stay visible.
+export function filterModelCatalogs(groups: ModelCatalog[], query: string): ModelCatalog[] {
+  const needle = Array.from(modelSearchKey(query))
+  if (needle.length === 0) return groups
+  return groups
+    .map((group) => ({
+      ...group,
+      models: group.models.filter((model) => matchesSearchKey(modelSearchKey(model), needle)),
+    }))
+    .filter((group) => group.models.length > 0)
+}
+
 // Recently used models that the catalog still offers move into their own group
 // and leave the upstream groups, so each model appears exactly once in the list.
 export function splitRecentModels(groups: ModelCatalog[], recent: string[]) {
