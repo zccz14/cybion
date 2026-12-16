@@ -59,6 +59,8 @@ const copy = {
   settings: { en: "Model settings", zh: "模型设置" },
   threadSettings: { en: "Thread settings", zh: "线程设置" },
   model: { en: "Model", zh: "模型" },
+  modelSearchPlaceholder: { en: "Search models…", zh: "搜索模型…" },
+  modelSearchEmpty: { en: "No matching models", zh: "没有匹配的模型" },
   recentModels: { en: "Recently used", zh: "最近使用" },
   threadPreset: { en: "Thread preset", zh: "线程预设" },
   presetDefault: { en: "Default preset", zh: "默认预设" },

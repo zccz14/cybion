@@ -111,3 +111,47 @@ test("recently picked models stay on top across reloads and record what a Thread
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cybion.recent-models:onboarding-user") ?? "[]"))).toEqual(["deepseek-flash", "gpt-6-astra"])
   expect(fixture.unexpected).toEqual([])
 })
+
+test("the model picker caps its height and filters models fuzzily", async ({ page }) => {
+  const models = [
+    "deepseek-flash", "gemini-2.5-pro", "gemini-2.5-flash", "mercury-2",
+    ...Array.from({ length: 40 }, (_, index) => `google/gemini-live-${index}`),
+  ]
+  const fixture = await stubWorkspace(page, { language: "zh", models })
+  await page.route("**/api/threads/*/history?after=*", (route) => route.fulfill({ json: [] }))
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto("/#/threads/new")
+  await page.getByRole("button", { name: /^线程设置:/ }).click()
+  const popover = page.locator('[data-slot="popover-content"]')
+  const model = popover.getByRole("combobox", { name: "模型", exact: true })
+  await model.click()
+  const search = page.getByRole("searchbox", { name: "搜索模型…" })
+  await expect(search).toBeFocused()
+  const listbox = page.getByRole("listbox", { name: "模型", exact: true })
+  const metrics = await listbox.evaluate((element) => ({ client: element.clientHeight, scroll: element.scrollHeight }))
+  expect(metrics.client).toBeLessThanOrEqual(256)
+  expect(metrics.scroll).toBeGreaterThan(metrics.client)
+  const box = await listbox.boundingBox()
+  expect(box !== null && box.y >= 0 && box.y + box.height <= 900).toBe(true)
+  await page.screenshot({ path: "test-results/model-picker-capped.png", fullPage: true })
+
+  await search.fill("gmni25fl")
+  await expect(page.getByRole("option", { name: "gemini-2.5-flash", exact: true })).toBeVisible()
+  await expect(page.getByRole("option", { name: "gemini-2.5-pro", exact: true })).toHaveCount(0)
+  await search.fill("zzzz")
+  await expect(page.getByText("没有匹配的模型", { exact: true })).toBeVisible()
+  await search.fill("mer2")
+  await expect(page.getByRole("option", { name: "mercury-2", exact: true })).toBeVisible()
+  await page.screenshot({ path: "test-results/model-picker-search.png", fullPage: true })
+  await page.getByRole("option", { name: "mercury-2", exact: true }).click()
+  await expect(page.getByRole("searchbox", { name: "搜索模型…" })).toHaveCount(0)
+  await expect(model).toContainText("mercury-2")
+  await page.keyboard.press("Escape")
+  await expect(popover).toBeHidden()
+
+  await page.getByRole("button", { name: /^线程设置:/ }).click()
+  await page.locator('[data-slot="popover-content"]').getByRole("combobox", { name: "模型", exact: true }).click()
+  await expect(page.getByText("最近使用", { exact: true })).toBeVisible()
+  await expect(page.getByRole("searchbox", { name: "搜索模型…" })).toHaveValue("")
+  expect(fixture.unexpected).toEqual([])
+})
