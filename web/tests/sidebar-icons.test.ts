@@ -13,6 +13,7 @@ const entries = [...navigation.matchAll(/\{ to: "([^"]+)", label: [^\n]+, icon: 
 // The reviewed set keeps the existing route order, including admin-only items.
 const approved = [
   ["/threads", "MessagesSquareIcon"],
+  ["/voice", "MicIcon"],
   ["/presets", "LayersIcon"],
   ["/workers", "MonitorIcon"],
   ["/machines", "PowerIcon"],
@@ -37,8 +38,8 @@ test("sidebar routes use the approved semantic icons in their existing order", (
   assert.deepEqual(entries, approved)
 })
 
-test("all 19 sidebar destinations render distinct monochrome outlines, including Lucide aliases", () => {
-  assert.equal(entries.length, 19)
+test("all 20 sidebar destinations render distinct monochrome outlines, including Lucide aliases", () => {
+  assert.equal(entries.length, 20)
   const shapes = entries.map(([route, name]) => {
     const Icon = icons[name as keyof typeof icons] as icons.LucideIcon
     const svg = renderToStaticMarkup(createElement(Icon))

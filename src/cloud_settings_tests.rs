@@ -590,12 +590,12 @@ async fn the_audio_picker_reads_the_upstream_speech_to_text_catalog() {
         "the speech-to-text kind must reach the upstream catalog: {head}"
     );
 
-    // tts has no feature behind it yet, so the catalog keeps refusing it.
+    // An unknown model kind must still be rejected before reaching the upstream.
     match upstreams::models(
         State(state.clone()),
         browser_identity_for(&user),
         Query(upstreams::ModelsQuery {
-            kind: Some("tts".to_owned()),
+            kind: Some("video".to_owned()),
         }),
     )
     .await

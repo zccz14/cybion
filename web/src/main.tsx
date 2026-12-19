@@ -52,6 +52,7 @@ import {
   LayersIcon,
   LogsIcon,
   MessagesSquareIcon,
+  MicIcon,
   MonitorIcon,
   PencilIcon,
   PlusIcon,
@@ -112,6 +113,7 @@ import { SqlPerformance } from "@/components/sql-performance"
 import { WorkerAudit } from "@/components/worker-audit"
 import { WorkerConnections } from "@/components/worker-connections"
 import { UltimateMachines } from "@/components/ultimate-machines"
+import { VoiceDesk } from "@/components/voice-desk"
 import { UltimateMachineHelp } from "@/components/ultimate-machine-help"
 import { AdminUsers } from "@/components/admin-users"
 import { LinkitNotifications } from "@/components/linkit-notifications"
@@ -348,6 +350,8 @@ const copy = {
     noKeys: "No API keys yet.",
     workers: "Devices",
     machines: "Ultimate Machines",
+    voiceDesk: "Voice Desk",
+    voiceDeskDescription: "Always-on spoken command center for every active Thread and Ultimate Machine.",
     machinesDescription: "Scheduled checks on your Workers. A failing check asks its bound Thread to repair it; an offline Worker is reported through Linkit.",
     workersTitle: "Cybion Worker",
     workersDescription: "Connect a device with eXe only when a task needs local access. Normal conversation does not require one.",
@@ -643,6 +647,8 @@ const copy = {
     noKeys: "还没有 API Key。",
     workers: "设备",
     machines: "终极机器",
+    voiceDesk: "语音总控台",
+    voiceDeskDescription: "纯语音全局指挥中心：常驻收音、即时路由，所有活跃线程与终极机器结果主动口头播报。",
     machinesDescription: "在 Worker 上按间隔执行检查；失败时请绑定的 Thread 修复，Worker 离线时通过 Linkit 提醒。",
     workersTitle: "Cybion Worker",
     workersDescription: "需要访问设备资料或执行本地任务时，再通过 eXe 连接设备；普通对话无需安装。",
@@ -1183,6 +1189,7 @@ function WorkspaceShell({
   // categories, sharing included), what a Thread can be made of, and the devices.
   const workNav = [
     { to: "/threads", label: t("threadsLabel"), icon: MessagesSquareIcon },
+    { to: "/voice", label: t("voiceDesk"), icon: MicIcon },
     { to: "/presets", label: t("presets"), icon: LayersIcon },
     { to: "/workers", label: t("workers"), icon: MonitorIcon },
     { to: "/machines", label: t("machines"), icon: PowerIcon },
@@ -1269,6 +1276,7 @@ function WorkspaceShell({
             <Route path="/system" element={<SystemPage sdk={sdk} />} />
             <Route path="/resources" element={<SystemPage sdk={sdk} />} />
             <Route path="/workers" element={<WorkersPage sdk={sdk} userId={userId} />} />
+            <Route path="/voice" element={<VoiceDeskPage sdk={sdk} />} />
             <Route path="/machines" element={<UltimateMachinesPage sdk={sdk} />} />
             <Route path="/presets" element={<ThreadPresetsPage sdk={sdk} />} />
             <Route path="/admin/configuration" element={<SystemConfigurationPage sdk={sdk} />} />
@@ -1293,6 +1301,7 @@ function pageTitle(pathname: string, t: (key: CopyKey) => string) {
   if (pathname.startsWith("/route-performance")) return t("routePerformance")
   if (pathname.startsWith("/sql-performance")) return t("sqlPerformance")
   if (pathname.startsWith("/archive")) return t("history")
+  if (pathname.startsWith("/voice")) return t("voiceDesk")
   if (pathname.startsWith("/machines")) return t("machines")
   if (pathname.startsWith("/presets")) return t("presets")
   if (pathname.startsWith("/admin/users")) return t("users")
@@ -2517,6 +2526,60 @@ function RoutePerformancePage({ sdk, isAdmin }: { sdk: AuthMiniApi; isAdmin: boo
 function SqlPerformancePage({ sdk, isAdmin }: { sdk: AuthMiniApi; isAdmin: boolean }) {
   const { t, language } = useUi()
   return <Page title={t("sqlPerformance")} description={t("sqlPerformanceDescription")}><SqlPerformance language={language} sessionId={sdk.session.getState().sessionId} request={(path, init) => api(sdk, path, init)} allowed={isAdmin} /></Page>
+}
+
+async function apiForm<T>(sdk: AuthMiniApi, path: string, form: FormData): Promise<T> {
+  const send = async (token: string) => fetch(path, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: form,
+  })
+  const first = await send(await accessToken(sdk))
+  const response = first.status === 401 ? await send(await accessToken(sdk)) : first
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ error: response.statusText })) as { error?: string }
+    throw Object.assign(new Error(body.error ?? response.statusText), { status: response.status })
+  }
+  return response.json() as Promise<T>
+}
+
+async function apiSpeechBlob(
+  sdk: AuthMiniApi,
+  payload: { text: string; model?: string; voice?: string },
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const send = async (token: string) => fetch("/api/voice/speak", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  const first = await send(await accessToken(sdk))
+  const response = first.status === 401 ? await send(await accessToken(sdk)) : first
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ error: response.statusText })) as { error?: string }
+    throw Object.assign(new Error(body.error ?? response.statusText), { status: response.status })
+  }
+  return response.blob()
+}
+
+function VoiceDeskPage({ sdk }: { sdk: AuthMiniApi }) {
+  const { language, t } = useUi()
+  return (
+    <Page title={t("voiceDesk")} description={t("voiceDeskDescription")}>
+      <VoiceDesk
+        language={language}
+        sessionId={sdk.session.getState().sessionId}
+        request={(path, init) => api(sdk, path, init)}
+        requestForm={(path, form) => apiForm(sdk, path, form)}
+        requestSpeechBlob={(payload, signal) => apiSpeechBlob(sdk, payload, signal)}
+        getBearer={() => accessToken(sdk)}
+      />
+    </Page>
+  )
 }
 
 function UltimateMachinesPage({ sdk }: { sdk: AuthMiniApi }) {
