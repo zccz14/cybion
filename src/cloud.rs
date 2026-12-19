@@ -60,6 +60,7 @@ mod thread_tokens;
 mod traffic;
 mod upstreams;
 mod user_databases;
+mod voice;
 mod worker_onboarding;
 mod worker_protocol;
 mod worker_sharing;
@@ -186,7 +187,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 71;
+const USER_SCHEMA_VERSION: i64 = 72;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -234,6 +235,7 @@ struct AppState {
     /// The signer behind `create_thread_token` and `/.well-known/jwks.json`.
     /// Behind a lock because an administrator can rotate the pair in place.
     thread_tokens: Arc<Mutex<thread_tokens::Issuer>>,
+    voice: Arc<voice::DeskHub>,
 }
 
 #[derive(Clone)]
@@ -510,6 +512,7 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
         route_performance,
         sql_performance,
         thread_tokens,
+        voice: Arc::new(voice::DeskHub::new()),
     };
     tracing::info!(%address, "Cybion Cloud listening");
     let listener = tokio::net::TcpListener::bind(address).await?;
@@ -1526,6 +1529,19 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/integrations/upstreams/models", get(upstreams::models))
         .route("/api/integrations/norm", get(norm::read).put(norm::update))
+        .route("/api/voice/state", get(voice::desk_state))
+        .route(
+            "/api/voice/settings",
+            get(voice::read_settings).put(voice::update_settings),
+        )
+        .route("/api/voice/voices", get(voice::list_voices))
+        .route("/api/voice/speak", post(voice::speak))
+        .route("/api/voice/events", get(voice::events))
+        .route(
+            "/api/voice/utterance",
+            post(voice::utterance).layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route("/api/voice/dispatch", post(voice::dispatch))
         .route(
             "/api/integrations/linkit",
             get(linkit_notifications::read)
@@ -2288,6 +2304,17 @@ CREATE TABLE IF NOT EXISTS audio_transcripts (
   transcript TEXT NOT NULL,
   model TEXT NOT NULL,
   updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voice_settings (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  stt_model TEXT NOT NULL DEFAULT '',
+  tts_model TEXT NOT NULL DEFAULT '',
+  tts_voice TEXT NOT NULL DEFAULT '',
+  router_model TEXT NOT NULL DEFAULT '',
+  presence_mode TEXT NOT NULL DEFAULT 'solo' CHECK(presence_mode IN ('solo','shared')),
+  wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
+  input_mode TEXT NOT NULL DEFAULT 'vad' CHECK(input_mode IN ('vad','ptt')),
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -7746,6 +7773,7 @@ async fn process_request(
                     if operation == RequestOperation::Inference {
                         let thread = maybe_name_thread(&state, &user, &thread).await;
                         linkit_notifications::notify(&state, &user, &thread, true, &output).await;
+                        voice::on_thread_settled(&state, &user, &thread, &output).await;
                     }
                     // The repair Thread finished a turn: check its machine now.
                     machines::check_after_thread_turn(&state, &user, &thread_id).await;
@@ -7764,6 +7792,7 @@ async fn process_request(
                 if current {
                     linkit_notifications::notify(&state, &user, &thread, false, &error.message)
                         .await;
+                    voice::on_thread_failed(&state, &user, &thread, &error.message).await;
                 }
             }
         }
@@ -13005,6 +13034,9 @@ mod schema_tests;
 #[cfg(test)]
 #[path = "cloud_norm_tests.rs"]
 mod norm_tests;
+#[cfg(test)]
+#[path = "cloud_voice_tests.rs"]
+mod voice_tests;
 
 #[cfg(test)]
 #[path = "cloud_traffic_tests.rs"]
@@ -13166,6 +13198,7 @@ mod tests {
                 user_databases: Arc::new(user_databases::UserDatabases::new()),
                 stats: stats::Patrol::new(),
                 thread_tokens,
+                voice: Arc::new(voice::DeskHub::new()),
             },
         )
     }

@@ -135,6 +135,7 @@ pub(super) async fn models(
         "" => None,
         "image" => Some("image"),
         "sst" => Some("sst"),
+        "tts" => Some("tts"),
         kind => return Err(ApiError::bad_request(format!("unknown model kind: {kind}"))),
     };
     let upstreams = user_db(&state, &identity.user, true, |connection| {

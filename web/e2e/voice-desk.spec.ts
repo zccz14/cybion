@@ -1,0 +1,149 @@
+import { expect, test, type Page } from "@playwright/test"
+
+const SILENT_WAV = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=", "base64")
+
+async function stubVoiceApi(page: Page, ready = true) {
+  let settings = {
+    stt_model: ready ? "qwen3-asr-flash" : "",
+    effective_stt_model: ready ? "qwen3-asr-flash" : "",
+    tts_model: ready ? "qwen3-tts-flash" : "",
+    tts_voice: ready ? "Cherry" : "",
+    router_model: "gpt-5-mini",
+    effective_router_model: "gpt-5-mini",
+    presence_mode: "solo",
+    wake_words: ["Cybion", "赛比翁"],
+    input_mode: "vad",
+    norm_configured: true,
+    ready,
+    updated_at: 1,
+  }
+  const dispatched: unknown[] = []
+
+  await page.route("**/api/voice/state", (route) =>
+    route.fulfill({
+      json: {
+        settings,
+        threads: [
+          {
+            id: "th-2",
+            title: "终极机器 · 磁盘检查",
+            status: "idle",
+            display_status: "blocked",
+            blocked: true,
+            running_summary: null,
+            latest_preview: "需要确认是否清理 /var/cache 释放 12GB 空间",
+            updated_at: 200,
+          },
+          {
+            id: "th-1",
+            title: "发布 v0.9.14 检查",
+            status: "running",
+            display_status: "running",
+            blocked: false,
+            running_summary: "inference",
+            latest_preview: "正在运行端到端验证与编译检查",
+            updated_at: 300,
+          },
+          {
+            id: "th-3",
+            title: "语音总控台设计评审",
+            status: "idle",
+            display_status: "idle",
+            blocked: false,
+            running_summary: null,
+            latest_preview: "已完成桌面端与移动端无彩控制室设计定稿",
+            updated_at: 100,
+          },
+        ],
+      },
+    }),
+  )
+  await page.route("**/api/voice/settings", async (route) => {
+    const body = route.request().postDataJSON() as Partial<typeof settings>
+    settings = {
+      ...settings,
+      ...body,
+      effective_stt_model: body.stt_model ?? settings.effective_stt_model,
+      ready: Boolean((body.stt_model ?? settings.effective_stt_model) && (body.tts_model ?? settings.tts_model) && (body.tts_voice ?? settings.tts_voice)),
+    }
+    return route.fulfill({ json: settings })
+  })
+  await page.route("**/api/voice/utterance", (route) =>
+    route.fulfill({
+      json: {
+        transcript: "继续推进发布",
+        audio_ref: null,
+        media_type: null,
+        decision: {
+          action: "append_input",
+          thread_id: "th-1",
+          title: null,
+          prompt: "继续推进发布",
+          reply: "收到，将在三秒后发给发布检查线程。",
+          confirm_required: false,
+          ambient_reason: null,
+        },
+        sentences: ["收到，将在三秒后发给发布检查线程。"],
+        dispatched: false,
+        dispatched_thread_id: null,
+        target_thread_title: "发布 v0.9.14 检查",
+      },
+    }),
+  )
+  await page.route("**/api/voice/dispatch", (route) => {
+    dispatched.push(route.request().postDataJSON())
+    return route.fulfill({
+      json: { ok: true, action: "append_input", thread_id: "th-1", title: "发布 v0.9.14 检查" },
+    })
+  })
+  await page.route("**/api/voice/speak", (route) =>
+    route.fulfill({ status: 200, contentType: "audio/wav", body: SILENT_WAV }),
+  )
+  await page.route("**/api/integrations/upstreams/models**", (route) =>
+    route.fulfill({
+      json: { upstreams: [{ name: "norm.ntnl.io", models: ["qwen3-asr-flash", "qwen3-tts-flash", "gpt-5-mini"], error: null }] },
+    }),
+  )
+  await page.route("**/api/voice/voices**", (route) =>
+    route.fulfill({
+      json: { model: "qwen3-tts-flash", voices: [{ id: "Cherry", name: "Cherry", note: "warm" }] },
+    }),
+  )
+  return { dispatched }
+}
+
+test("desktop control room renders two-column layout, undo window, and ambient collapse", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const { dispatched } = await stubVoiceApi(page, true)
+  await page.goto("/e2e/voice-desk.html")
+
+  await expect(page.locator('[data-slot="voice-level-meter"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-thread-board"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-ambient-bar"]')).toContainText("已静默忽略 1 条环境语音")
+
+  // Submit silent fallback command and test 3s undo bar
+  await page.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("继续推进发布")
+  await page.getByRole("button", { name: "发送" }).click()
+  const pendingBar = page.locator('[data-slot="voice-pending-bar"]')
+  await expect(pendingBar).toBeVisible()
+  await expect(pendingBar).toContainText("发布 v0.9.14 检查")
+
+
+  // Undo cancels dispatch cleanly
+  await pendingBar.getByRole("button", { name: "撤销" }).click()
+  await expect(pendingBar).toBeHidden()
+  expect(dispatched.length).toBe(0)
+})
+
+test("mobile layout renders blind-ops view and opens monitor drawer", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await stubVoiceApi(page, true)
+  await page.goto("/e2e/voice-desk.html")
+
+  await expect(page.locator('[data-slot="voice-level-meter"]')).toBeVisible()
+
+  await page.getByRole("button", { name: /线程板/ }).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText("终极机器 · 磁盘检查")
+})

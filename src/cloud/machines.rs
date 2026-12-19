@@ -1059,6 +1059,7 @@ pub(super) async fn apply_effect(state: &AppState, user: &User, effect: MachineE
             if let Err(error) = linkit_notifications::notify_text(state, user, &text).await {
                 tracing::warn!(error=%error.message,"Ultimate Machine Linkit notice failed");
             }
+            voice::on_machine_alert(state, user, None, &text).await;
         }
         MachineEffect::ThreadMessage { thread_id, text } => {
             let status = user_db(state, user, false, {
@@ -1094,13 +1095,14 @@ pub(super) async fn apply_effect(state: &AppState, user: &User, effect: MachineE
                         tracing::warn!(error=%error.message,"Ultimate Machine repair Thread has no upstream");
                         return;
                     }
-                    let input = match input_message(text, Vec::new(), Vec::new()) {
+                    let input = match input_message(text.clone(), Vec::new(), Vec::new()) {
                         Ok(input) => input,
                         Err(error) => {
                             tracing::warn!(error=%error.message,"Ultimate Machine message is not a valid input");
                             return;
                         }
                     };
+                    voice::on_machine_alert(state, user, Some(&thread_id), &text).await;
                     if let Err(error) =
                         enqueue_request(state.clone(), user.clone(), thread_id, input).await
                     {

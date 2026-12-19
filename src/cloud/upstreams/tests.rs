@@ -246,3 +246,63 @@ async fn image_model_catalogs_fetch_kind_image_and_reject_unknown_kinds() {
     .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn tts_model_catalogs_fetch_kind_tts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "tts-catalog-owner").unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let head = loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0);
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break String::from_utf8(bytes[..end].to_vec()).unwrap();
+            }
+        };
+        assert!(head.starts_with("GET /v1/models?kind=tts "), "{head}");
+        let body = json!({"object":"list","data":[{"id":"qwen3-tts-flash"}]}).to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    insert_upstream_with_key(
+        &state,
+        &user,
+        "tts",
+        &format!("http://127.0.0.1:{port}/v1"),
+        "sk-tts",
+    )
+    .await;
+
+    let catalogs = super::models(
+        State(state),
+        identity(&user),
+        Query(ModelsQuery {
+            kind: Some("tts".to_owned()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(catalogs.upstreams.len(), 1);
+    assert_eq!(catalogs.upstreams[0].models, ["qwen3-tts-flash"]);
+    assert!(catalogs.upstreams[0].error.is_none());
+    task.await.unwrap();
+}
