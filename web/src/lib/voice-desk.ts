@@ -363,6 +363,16 @@ const copy = {
     wakeWordsHint: "Comma-separated names used to open a 45s conversation window in Shared room mode.",
     pickModel: "Select model",
     pickVoice: "Select voice",
+    searchModelPlaceholder: "Search or type model…",
+    searchVoicePlaceholder: "Search or type voice…",
+    searchEmpty: "No matching options",
+    useCustomValue: "Use custom: {value}",
+    loadingModels: "Loading models…",
+    loadingVoices: "Loading voices…",
+    noModelsAvailable: "No models returned by upstream; type a custom model ID.",
+    noVoicesAvailable: "No preset voices returned; type a custom voice ID.",
+    voicesLoadFailed: "Could not load voices",
+    catalogLoadFailed: "Could not load models",
     useDefaultModel: "Follow account default",
     testVoice: "Test voice",
     testVoicePhrase: "Voice Desk is online and ready for your instructions.",
@@ -441,6 +451,16 @@ const copy = {
     wakeWordsHint: "用逗号分隔。有人模式下命中称呼即可开启 45 秒连续对话热窗。",
     pickModel: "选择模型",
     pickVoice: "选择音色",
+    searchModelPlaceholder: "搜索或输入模型…",
+    searchVoicePlaceholder: "搜索或输入音色…",
+    searchEmpty: "没有匹配的选项",
+    useCustomValue: "使用自定义：{value}",
+    loadingModels: "加载模型中…",
+    loadingVoices: "加载音色中…",
+    noModelsAvailable: "上游未返回匹配模型，可搜索后输入自定义模型 ID。",
+    noVoicesAvailable: "该模型暂无预设音色，可输入自定义音色 ID。",
+    voicesLoadFailed: "加载音色失败",
+    catalogLoadFailed: "加载模型列表失败",
     useDefaultModel: "跟随账户默认模型",
     testVoice: "试听音色",
     testVoicePhrase: "语音总控台已就绪，随时听候指令。",
@@ -454,3 +474,26 @@ const copy = {
     sseReconnecting: "语音事件流已断开，正在重连…",
   },
 } as const
+
+export type SelectableVoiceOption = {
+  value: string
+  label: string
+  note?: string | null
+}
+
+/** Multi-token case-insensitive filter across value, label, and note. */
+export function filterVoiceOptions<T extends SelectableVoiceOption>(
+  options: readonly T[],
+  query: string,
+): T[] {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token.length > 0)
+  if (tokens.length === 0) return [...options]
+  return options.filter((option) => {
+    const haystack = `${option.value} ${option.label} ${option.note ?? ""}`.toLowerCase()
+    return tokens.every((token) => haystack.includes(token))
+  })
+}
