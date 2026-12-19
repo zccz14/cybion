@@ -133,6 +133,7 @@ pub(super) async fn models(
 ) -> Result<Json<UpstreamModelsView>, ApiError> {
     let kind = match query.kind.as_deref().unwrap_or_default() {
         "" => None,
+        "chat" => Some("chat"),
         "image" => Some("image"),
         "sst" => Some("sst"),
         "tts" => Some("tts"),

@@ -102,6 +102,16 @@ function flattenCatalog(data: UpstreamCatalog | undefined): string[] {
   return models
 }
 
+function catalogErrorMessage(data: UpstreamCatalog | undefined, error: unknown): string | null {
+  if (error) return errorMessage(error)
+  if (!data) return null
+  const errors = data.upstreams.map((u) => u.error).filter((e): e is string => Boolean(e))
+  if (errors.length === 0) return null
+  // Only surface upstream error when no upstream produced any models.
+  const hasModels = data.upstreams.some((u) => u.models.length > 0)
+  return hasModels ? null : errors.join("; ")
+}
+
 export function VoiceDesk(props: VoiceDeskProps) {
   return <VoiceDeskSession key={props.sessionId ?? "anon"} {...props} />
 }
@@ -183,7 +193,7 @@ function VoiceDeskSession({
   })
   const chatCatalog = useQuery({
     queryKey: ["voice-models", "chat", sessionId],
-    queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models", { signal }),
+    queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models?kind=chat", { signal }),
     enabled: settingsOpen || (settings !== null && !settings.ready),
     staleTime: 5 * 60_000,
     retry: false,
@@ -203,7 +213,12 @@ function VoiceDeskSession({
   const sttModels = useMemo(() => flattenCatalog(sttCatalog.data), [sttCatalog.data])
   const ttsModels = useMemo(() => flattenCatalog(ttsCatalog.data), [ttsCatalog.data])
   const chatModels = useMemo(() => flattenCatalog(chatCatalog.data), [chatCatalog.data])
+  const sttError = catalogErrorMessage(sttCatalog.data, sttCatalog.error)
+  const ttsError = catalogErrorMessage(ttsCatalog.data, ttsCatalog.error)
+  const chatError = catalogErrorMessage(chatCatalog.data, chatCatalog.error)
   const voices = voicesCatalog.data?.voices ?? []
+  const voicesModel = voicesCatalog.data?.model ?? ""
+  const voicesError = voicesCatalog.error ? errorMessage(voicesCatalog.error) : null
 
   useEffect(() => {
     speakingRef.current = speaking
@@ -818,7 +833,15 @@ function VoiceDeskSession({
           ttsModels={ttsModels}
           chatModels={chatModels}
           voices={voices}
+          voicesModel={voicesModel}
+          loadingStt={sttCatalog.isFetching}
+          loadingTts={ttsCatalog.isFetching}
+          loadingChat={chatCatalog.isFetching}
           loadingVoices={voicesCatalog.isFetching}
+          sttError={sttError}
+          ttsError={ttsError}
+          chatError={chatError}
+          voicesError={voicesError}
           saving={saveSettingsMutation.isPending}
           testingVoice={testingVoice}
           onSave={handleSaveSettings}
@@ -1132,7 +1155,15 @@ function VoiceDeskSession({
           ttsModels={ttsModels}
           chatModels={chatModels}
           voices={voices}
+          voicesModel={voicesModel}
+          loadingStt={sttCatalog.isFetching}
+          loadingTts={ttsCatalog.isFetching}
+          loadingChat={chatCatalog.isFetching}
           loadingVoices={voicesCatalog.isFetching}
+          sttError={sttError}
+          ttsError={ttsError}
+          chatError={chatError}
+          voicesError={voicesError}
           saving={saveSettingsMutation.isPending}
           testingVoice={testingVoice}
           onSave={handleSaveSettings}

@@ -4,12 +4,12 @@ const SILENT_WAV = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAA
 
 async function stubVoiceApi(page: Page, ready = true) {
   let settings = {
-    stt_model: ready ? "qwen3-asr-flash" : "",
-    effective_stt_model: ready ? "qwen3-asr-flash" : "",
+    stt_model: ready ? "qwen-audio-3.0-asr-flash" : "",
+    effective_stt_model: ready ? "qwen-audio-3.0-asr-flash" : "",
     tts_model: ready ? "qwen3-tts-flash" : "",
     tts_voice: ready ? "Cherry" : "",
-    router_model: "gpt-5-mini",
-    effective_router_model: "gpt-5-mini",
+    router_model: "gpt-5.4-mini",
+    effective_router_model: "gpt-5.4-mini",
     presence_mode: "solo",
     wake_words: ["Cybion", "赛比翁"],
     input_mode: "vad",
@@ -18,6 +18,8 @@ async function stubVoiceApi(page: Page, ready = true) {
     updated_at: 1,
   }
   const dispatched: unknown[] = []
+  const modelQueries: string[] = []
+  const savedPayloads: unknown[] = []
 
   await page.route("**/api/voice/state", (route) =>
     route.fulfill({
@@ -60,6 +62,7 @@ async function stubVoiceApi(page: Page, ready = true) {
   )
   await page.route("**/api/voice/settings", async (route) => {
     const body = route.request().postDataJSON() as Partial<typeof settings>
+    savedPayloads.push(body)
     settings = {
       ...settings,
       ...body,
@@ -99,17 +102,38 @@ async function stubVoiceApi(page: Page, ready = true) {
   await page.route("**/api/voice/speak", (route) =>
     route.fulfill({ status: 200, contentType: "audio/wav", body: SILENT_WAV }),
   )
-  await page.route("**/api/integrations/upstreams/models**", (route) =>
-    route.fulfill({
-      json: { upstreams: [{ name: "norm.ntnl.io", models: ["qwen3-asr-flash", "qwen3-tts-flash", "gpt-5-mini"], error: null }] },
-    }),
-  )
-  await page.route("**/api/voice/voices**", (route) =>
-    route.fulfill({
-      json: { model: "qwen3-tts-flash", voices: [{ id: "Cherry", name: "Cherry", note: "warm" }] },
-    }),
-  )
-  return { dispatched }
+  await page.route("**/api/integrations/upstreams/models**", (route) => {
+    const url = new URL(route.request().url())
+    const kind = url.searchParams.get("kind") ?? ""
+    modelQueries.push(kind)
+    const models =
+      kind === "tts"
+        ? ["cosyvoice-v3.5-flash", "deepseek-tts", "eleven_v3", "qwen3-tts-flash"]
+        : kind === "sst"
+          ? ["gpt-4o-transcribe", "qwen-audio-3.0-asr-flash", "scribe_v2"]
+          : ["claude-sonnet-4-6", "gpt-5.4", "gpt-5.4-mini"]
+    return route.fulfill({
+      json: { upstreams: [{ name: "norm.ntnl.io", models, error: null }] },
+    })
+  })
+  await page.route("**/api/voice/voices**", (route) => {
+    const url = new URL(route.request().url())
+    const model = url.searchParams.get("model") ?? ""
+    const voices =
+      model === "eleven_v3"
+        ? [
+            { id: "rachel", name: "Rachel", note: "calm narration" },
+            { id: "adam", name: "Adam", note: "deep broadcast" },
+          ]
+        : [
+            { id: "Cherry", name: "Cherry", note: "温柔女声" },
+            { id: "Ethan", name: "Ethan", note: "沉稳男声" },
+          ]
+    return route.fulfill({
+      json: { model, voices },
+    })
+  })
+  return { dispatched, modelQueries, savedPayloads }
 }
 
 test("desktop control room renders two-column layout, undo window, and ambient collapse", async ({ page }) => {
@@ -128,11 +152,49 @@ test("desktop control room renders two-column layout, undo window, and ambient c
   await expect(pendingBar).toBeVisible()
   await expect(pendingBar).toContainText("发布 v0.9.14 检查")
 
-
   // Undo cancels dispatch cleanly
   await pendingBar.getByRole("button", { name: "撤销" }).click()
   await expect(pendingBar).toBeHidden()
   expect(dispatched.length).toBe(0)
+})
+
+test("settings dialog uses filtered searchable TTS picker and auto-selects matching voice", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const { modelQueries, savedPayloads } = await stubVoiceApi(page, true)
+  await page.goto("/e2e/voice-desk.html")
+
+  await page.getByRole("button", { name: /语音配置/ }).click()
+  const dialog = page.getByRole("dialog", { name: "语音配置" })
+  await expect(dialog).toBeVisible()
+
+  await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["sst", "tts", "chat"]))
+
+  // Open searchable TTS combobox and verify only TTS models appear (no chat/STT leakage)
+  const ttsTrigger = dialog.locator("#voice-tts-select")
+  await ttsTrigger.click()
+  const listbox = page.getByRole("listbox", { name: "语音合成模型（TTS）" })
+  await expect(listbox).toBeVisible()
+  await expect(listbox).toContainText("qwen3-tts-flash")
+  await expect(listbox).toContainText("eleven_v3")
+  await expect(listbox).not.toContainText("gpt-5.4")
+  await expect(listbox).not.toContainText("scribe_v2")
+
+  // Search/filter inside combobox and pick eleven_v3
+  const searchInput = page.getByPlaceholder("搜索或输入模型…")
+  await searchInput.fill("eleven")
+  await expect(listbox.locator('[data-slot="voice-select-option"]')).toHaveCount(1)
+  await listbox.getByRole("option", { name: /eleven_v3/ }).click()
+
+  // Switching TTS model automatically loads and selects its first valid voice
+  await expect(dialog.locator("#voice-voice-select")).toContainText("Rachel")
+
+  // Save persists both new TTS model and auto-selected voice
+  await dialog.getByRole("button", { name: "保存并启用" }).click()
+  await expect(dialog).toBeHidden()
+  expect(savedPayloads.at(-1)).toMatchObject({
+    tts_model: "eleven_v3",
+    tts_voice: "rachel",
+  })
 })
 
 test("mobile layout renders blind-ops view and opens monitor drawer", async ({ page }) => {

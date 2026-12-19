@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { Link } from "react-router-dom"
 import {
   AlertCircleIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ExternalLinkIcon,
   RadioIcon,
+  SearchIcon,
   SquareIcon,
   Volume2Icon,
 } from "lucide-react"
@@ -21,19 +24,15 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@zccz14/cybion-components/internal"
 import {
+  filterVoiceOptions,
   sortVoiceThreads,
   voiceCopy,
   type DeskMeterState,
+  type SelectableVoiceOption,
   type VoiceLanguage,
   type VoiceOption,
   type VoiceSettings,
@@ -282,6 +281,260 @@ export function VoiceThreadBoard({
   )
 }
 
+type VoiceSearchSelectProps = {
+  id: string
+  value: string
+  options: readonly SelectableVoiceOption[]
+  placeholder: string
+  searchPlaceholder: string
+  emptyHint: string
+  loadingLabel: string
+  loading?: boolean
+  error?: string | null
+  allowCustom?: boolean
+  customLabelTemplate: string
+  searchEmptyLabel: string
+  ariaLabel: string
+  onChange: (value: string) => void
+}
+
+function VoiceSearchSelect({
+  id,
+  value,
+  options,
+  placeholder,
+  searchPlaceholder,
+  emptyHint,
+  loadingLabel,
+  loading = false,
+  error = null,
+  allowCustom = true,
+  customLabelTemplate,
+  searchEmptyLabel,
+  ariaLabel,
+  onChange,
+}: VoiceSearchSelectProps) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState("")
+  const [activeIndex, setActiveIndex] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const listboxId = `voice-select-${useId().replace(/:/g, "")}`
+
+  const normalizedOptions = useMemo(() => {
+    if (!value || options.some((opt) => opt.value === value)) return [...options]
+    return [{ value, label: value, note: null }, ...options]
+  }, [options, value])
+
+  const filtered = useMemo(() => filterVoiceOptions(normalizedOptions, query), [normalizedOptions, query])
+  const trimmedQuery = query.trim()
+  const showCustomOption =
+    allowCustom &&
+    trimmedQuery.length > 0 &&
+    !normalizedOptions.some((opt) => opt.value.toLowerCase() === trimmedQuery.toLowerCase())
+
+  const totalItems = filtered.length + (showCustomOption ? 1 : 0)
+  const active = totalItems === 0 ? -1 : Math.min(activeIndex, totalItems - 1)
+  const selectedOption = normalizedOptions.find((opt) => opt.value === value)
+
+  useEffect(() => {
+    if (!open || active < 0) return
+    document.getElementById(`${listboxId}-option-${active}`)?.scrollIntoView?.({ block: "nearest" })
+  }, [active, listboxId, open])
+
+  function handleOpenChange(next: boolean) {
+    setOpen(next)
+    setQuery("")
+    if (next) {
+      const selectedIdx = normalizedOptions.findIndex((opt) => opt.value === value)
+      setActiveIndex(selectedIdx >= 0 ? selectedIdx : 0)
+    } else {
+      setActiveIndex(0)
+    }
+  }
+
+  function choose(nextValue: string) {
+    onChange(nextValue)
+    handleOpenChange(false)
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Escape") {
+      event.preventDefault()
+      handleOpenChange(false)
+      return
+    }
+    if (totalItems === 0) return
+    if (event.key === "ArrowDown") {
+      event.preventDefault()
+      setActiveIndex((active + 1) % totalItems)
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault()
+      setActiveIndex((active - 1 + totalItems) % totalItems)
+    } else if (event.key === "Enter" && active >= 0) {
+      event.preventDefault()
+      if (active < filtered.length) {
+        choose(filtered[active].value)
+      } else if (showCustomOption) {
+        choose(trimmedQuery)
+      }
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1">
+      <Popover open={open} onOpenChange={handleOpenChange}>
+        <PopoverTrigger asChild>
+          <Button
+            id={id}
+            type="button"
+            variant="outline"
+            role="combobox"
+            aria-label={ariaLabel}
+            aria-expanded={open}
+            aria-haspopup="listbox"
+            aria-controls={open ? listboxId : undefined}
+            className="w-full justify-between px-2.5 font-normal"
+          >
+            <span className={cn("flex min-w-0 items-center gap-2 truncate", !selectedOption && "text-muted-foreground")}>
+              {loading && !selectedOption && <Spinner className="size-3.5 shrink-0" />}
+              <span className="truncate">
+                {selectedOption
+                  ? selectedOption.note
+                    ? `${selectedOption.label} · ${selectedOption.note}`
+                    : selectedOption.label
+                  : loading
+                    ? loadingLabel
+                    : placeholder}
+              </span>
+            </span>
+            <span className="ml-2 flex shrink-0 items-center gap-1.5">
+              {loading && selectedOption && <Spinner className="size-3 text-muted-foreground" />}
+              <ChevronDownIcon className="size-4 text-muted-foreground" />
+            </span>
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          side="bottom"
+          align="start"
+          collisionPadding={8}
+          className="flex max-h-[min(20rem,var(--radix-popover-content-available-height))] w-[var(--radix-popover-trigger-width)] min-w-60 max-w-[var(--radix-popover-content-available-width)] flex-col gap-0 overflow-hidden p-0"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault()
+            inputRef.current?.focus()
+          }}
+        >
+          <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-popover px-2.5 py-1.5">
+            <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
+            <Input
+              ref={inputRef}
+              type="search"
+              aria-label={searchPlaceholder}
+              aria-controls={listboxId}
+              aria-activedescendant={active >= 0 ? `${listboxId}-option-${active}` : undefined}
+              placeholder={searchPlaceholder}
+              autoComplete="off"
+              spellCheck={false}
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value)
+                setActiveIndex(0)
+              }}
+              onKeyDown={handleKeyDown}
+              className="h-7 border-0 bg-transparent px-0 py-0 text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
+            />
+          </div>
+          <div
+            id={listboxId}
+            role="listbox"
+            aria-label={ariaLabel}
+            onWheel={(event) => event.stopPropagation()}
+            className="max-h-60 overflow-y-auto overscroll-contain p-1"
+          >
+            {loading && options.length === 0 ? (
+              <div className="flex items-center gap-2 px-2 py-3 text-xs text-muted-foreground">
+                <Spinner className="size-3.5" />
+                <span>{loadingLabel}</span>
+              </div>
+            ) : (
+              <>
+                {filtered.map((option, index) => {
+                  const selected = option.value === value
+                  return (
+                    <div
+                      key={option.value}
+                      id={`${listboxId}-option-${index}`}
+                      role="option"
+                      aria-selected={selected}
+                      data-slot="voice-select-option"
+                      tabIndex={-1}
+                      title={option.note ? `${option.label} · ${option.note}` : option.label}
+                      onMouseEnter={() => setActiveIndex(index)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => choose(option.value)}
+                      className={cn(
+                        "relative flex w-full cursor-default flex-col rounded-md py-1.5 pr-8 pl-2 text-sm outline-hidden select-none",
+                        index === active && "bg-accent text-accent-foreground",
+                      )}
+                    >
+                      <span className="truncate">{option.label}</span>
+                      {option.note && (
+                        <span className="truncate text-[11px] text-muted-foreground">{option.note}</span>
+                      )}
+                      {selected && <CheckIcon className="pointer-events-none absolute top-2 right-2 size-4" />}
+                    </div>
+                  )
+                })}
+                {showCustomOption && (
+                  <div
+                    id={`${listboxId}-option-${filtered.length}`}
+                    role="option"
+                    aria-selected={false}
+                    data-slot="voice-select-custom-option"
+                    tabIndex={-1}
+                    onMouseEnter={() => setActiveIndex(filtered.length)}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => choose(trimmedQuery)}
+                    className={cn(
+                      "relative flex w-full cursor-default items-center rounded-md py-1.5 px-2 text-xs font-medium outline-hidden select-none",
+                      active === filtered.length && "bg-accent text-accent-foreground",
+                    )}
+                  >
+                    <span className="truncate">
+                      {customLabelTemplate.replace("{value}", trimmedQuery)}
+                    </span>
+                  </div>
+                )}
+                {filtered.length === 0 && !showCustomOption && (
+                  <p className="px-2 py-2.5 text-xs text-muted-foreground">
+                    {options.length === 0 ? emptyHint : searchEmptyLabel}
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        </PopoverContent>
+      </Popover>
+      {error && <p className="text-[11px] text-destructive">{error}</p>}
+    </div>
+  )
+}
+
+type VoiceConfigCatalogProps = {
+  sttModels: readonly string[]
+  ttsModels: readonly string[]
+  chatModels: readonly string[]
+  voices: readonly VoiceOption[]
+  voicesModel: string
+  loadingStt: boolean
+  loadingTts: boolean
+  loadingChat: boolean
+  loadingVoices: boolean
+  sttError?: string | null
+  ttsError?: string | null
+  chatError?: string | null
+  voicesError?: string | null
+}
+
 function VoiceConfigFields({
   language,
   draft,
@@ -290,145 +543,146 @@ function VoiceConfigFields({
   ttsModels,
   chatModels,
   voices,
+  loadingStt,
+  loadingTts,
+  loadingChat,
   loadingVoices,
+  sttError,
+  ttsError,
+  chatError,
+  voicesError,
   onTestVoice,
   testingVoice,
-}: {
+}: VoiceConfigCatalogProps & {
   language: VoiceLanguage
   draft: VoiceSettingsDraft
   onChange: (next: VoiceSettingsDraft) => void
-  sttModels: readonly string[]
-  ttsModels: readonly string[]
-  chatModels: readonly string[]
-  voices: readonly VoiceOption[]
-  loadingVoices: boolean
   onTestVoice: () => void
   testingVoice: boolean
 }) {
   const t = voiceCopy(language)
   const wakeText = draft.wake_words.join(", ")
 
+  const sttOptions = useMemo<SelectableVoiceOption[]>(
+    () => sttModels.map((model) => ({ value: model, label: model })),
+    [sttModels],
+  )
+  const ttsOptions = useMemo<SelectableVoiceOption[]>(
+    () => ttsModels.map((model) => ({ value: model, label: model })),
+    [ttsModels],
+  )
+  const voiceOptions = useMemo<SelectableVoiceOption[]>(
+    () => voices.map((voice) => ({ value: voice.id, label: voice.name, note: voice.note })),
+    [voices],
+  )
+  const routerOptions = useMemo<SelectableVoiceOption[]>(
+    () => [
+      { value: DEFAULT_MODEL_SENTINEL, label: t.useDefaultModel },
+      ...chatModels.map((model) => ({ value: model, label: model })),
+    ],
+    [chatModels, t.useDefaultModel],
+  )
+
   return (
     <div className="grid gap-4">
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="grid gap-1.5">
           <Label htmlFor="voice-stt-select">{t.sttModel}</Label>
-          {sttModels.length > 0 ? (
-            <Select
-              value={draft.stt_model || ""}
-              onValueChange={(value) => onChange({ ...draft, stt_model: value })}
-            >
-              <SelectTrigger id="voice-stt-select">
-                <SelectValue placeholder={t.pickModel} />
-              </SelectTrigger>
-              <SelectContent>
-                {sttModels.map((model) => (
-                  <SelectItem key={model} value={model}>{model}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Input
-              id="voice-stt-select"
-              value={draft.stt_model}
-              onChange={(event) => onChange({ ...draft, stt_model: event.target.value })}
-              placeholder="qwen3-asr-flash / whisper-1"
-            />
-          )}
+          <VoiceSearchSelect
+            id="voice-stt-select"
+            ariaLabel={t.sttModel}
+            value={draft.stt_model}
+            options={sttOptions}
+            placeholder={t.pickModel}
+            searchPlaceholder={t.searchModelPlaceholder}
+            emptyHint={t.noModelsAvailable}
+            loadingLabel={t.loadingModels}
+            loading={loadingStt}
+            error={sttError ? `${t.catalogLoadFailed}: ${sttError}` : null}
+            customLabelTemplate={t.useCustomValue}
+            searchEmptyLabel={t.searchEmpty}
+            onChange={(value) => onChange({ ...draft, stt_model: value })}
+          />
         </div>
 
         <div className="grid gap-1.5">
           <Label htmlFor="voice-tts-select">{t.ttsModel}</Label>
-          {ttsModels.length > 0 ? (
-            <Select
-              value={draft.tts_model || ""}
-              onValueChange={(value) => onChange({ ...draft, tts_model: value, tts_voice: "" })}
-            >
-              <SelectTrigger id="voice-tts-select">
-                <SelectValue placeholder={t.pickModel} />
-              </SelectTrigger>
-              <SelectContent>
-                {ttsModels.map((model) => (
-                  <SelectItem key={model} value={model}>{model}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Input
-              id="voice-tts-select"
-              value={draft.tts_model}
-              onChange={(event) => onChange({ ...draft, tts_model: event.target.value })}
-              placeholder="qwen3-tts-flash / tts-1"
-            />
-          )}
+          <VoiceSearchSelect
+            id="voice-tts-select"
+            ariaLabel={t.ttsModel}
+            value={draft.tts_model}
+            options={ttsOptions}
+            placeholder={t.pickModel}
+            searchPlaceholder={t.searchModelPlaceholder}
+            emptyHint={t.noModelsAvailable}
+            loadingLabel={t.loadingModels}
+            loading={loadingTts}
+            error={ttsError ? `${t.catalogLoadFailed}: ${ttsError}` : null}
+            customLabelTemplate={t.useCustomValue}
+            searchEmptyLabel={t.searchEmpty}
+            onChange={(value) =>
+              onChange({
+                ...draft,
+                tts_model: value,
+                tts_voice: value === draft.tts_model ? draft.tts_voice : "",
+              })
+            }
+          />
         </div>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="grid gap-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex min-h-6 items-center justify-between">
             <Label htmlFor="voice-voice-select">{t.ttsVoice}</Label>
             <Button
               type="button"
               size="sm"
               variant="ghost"
               className="h-6 px-2 text-xs"
-              disabled={testingVoice || !draft.tts_model || !draft.tts_voice}
+              disabled={testingVoice || loadingVoices || !draft.tts_model || !draft.tts_voice}
               onClick={onTestVoice}
             >
               {testingVoice ? <Spinner className="mr-1 size-3" /> : <Volume2Icon className="mr-1 size-3" />}
               {t.testVoice}
             </Button>
           </div>
-          {loadingVoices ? (
-            <div className="flex h-9 items-center gap-2 rounded-md border border-border px-3 text-xs text-muted-foreground">
-              <Spinner className="size-3.5" />
-              <span>{t.pickVoice}</span>
-            </div>
-          ) : voices.length > 0 ? (
-            <Select
-              value={draft.tts_voice || ""}
-              onValueChange={(value) => onChange({ ...draft, tts_voice: value })}
-            >
-              <SelectTrigger id="voice-voice-select">
-                <SelectValue placeholder={t.pickVoice} />
-              </SelectTrigger>
-              <SelectContent>
-                {voices.map((voice) => (
-                  <SelectItem key={voice.id} value={voice.id}>
-                    {voice.note ? `${voice.name} · ${voice.note}` : voice.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Input
-              id="voice-voice-select"
-              value={draft.tts_voice}
-              onChange={(event) => onChange({ ...draft, tts_voice: event.target.value })}
-              placeholder="Cherry / alloy"
-            />
-          )}
+          <VoiceSearchSelect
+            id="voice-voice-select"
+            ariaLabel={t.ttsVoice}
+            value={draft.tts_voice}
+            options={voiceOptions}
+            placeholder={t.pickVoice}
+            searchPlaceholder={t.searchVoicePlaceholder}
+            emptyHint={t.noVoicesAvailable}
+            loadingLabel={t.loadingVoices}
+            loading={loadingVoices}
+            error={voicesError ? `${t.voicesLoadFailed}: ${voicesError}` : null}
+            customLabelTemplate={t.useCustomValue}
+            searchEmptyLabel={t.searchEmpty}
+            onChange={(value) => onChange({ ...draft, tts_voice: value })}
+          />
         </div>
 
         <div className="grid gap-1.5">
-          <Label htmlFor="voice-router-select">{t.routerModel}</Label>
-          <Select
+          <div className="flex min-h-6 items-center"><Label htmlFor="voice-router-select">{t.routerModel}</Label></div>
+          <VoiceSearchSelect
+            id="voice-router-select"
+            ariaLabel={t.routerModel}
             value={draft.router_model || DEFAULT_MODEL_SENTINEL}
-            onValueChange={(value) =>
+            options={routerOptions}
+            placeholder={t.useDefaultModel}
+            searchPlaceholder={t.searchModelPlaceholder}
+            emptyHint={t.noModelsAvailable}
+            loadingLabel={t.loadingModels}
+            loading={loadingChat}
+            error={chatError ? `${t.catalogLoadFailed}: ${chatError}` : null}
+            customLabelTemplate={t.useCustomValue}
+            searchEmptyLabel={t.searchEmpty}
+            onChange={(value) =>
               onChange({ ...draft, router_model: value === DEFAULT_MODEL_SENTINEL ? "" : value })
             }
-          >
-            <SelectTrigger id="voice-router-select">
-              <SelectValue placeholder={t.useDefaultModel} />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={DEFAULT_MODEL_SENTINEL}>{t.useDefaultModel}</SelectItem>
-              {chatModels.map((model) => (
-                <SelectItem key={model} value={model}>{model}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          />
         </div>
       </div>
 
@@ -454,33 +708,28 @@ function VoiceConfigFields({
   )
 }
 
-export function VoiceSetupCard({
-  language,
-  settings,
-  sttModels,
-  ttsModels,
-  chatModels,
-  voices,
-  loadingVoices,
-  saving,
-  testingVoice,
-  onSave,
-  onTestVoice,
-  onTtsModelChange,
-}: {
+export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
   language: VoiceLanguage
   settings: VoiceSettings
-  sttModels: readonly string[]
-  ttsModels: readonly string[]
-  chatModels: readonly string[]
-  voices: readonly VoiceOption[]
-  loadingVoices: boolean
   saving: boolean
   testingVoice: boolean
   onSave: (draft: VoiceSettingsDraft) => void
   onTestVoice: (model: string, voice: string) => void
   onTtsModelChange: (model: string) => void
 }) {
+  const {
+    language,
+    settings,
+    sttModels,
+    ttsModels,
+    voices,
+    voicesModel,
+    loadingVoices,
+    saving,
+    onSave,
+    onTestVoice,
+    onTtsModelChange,
+  } = props
   const t = voiceCopy(language)
   const [draft, setDraft] = useState<VoiceSettingsDraft>({
     stt_model: settings.stt_model || settings.effective_stt_model,
@@ -493,6 +742,26 @@ export function VoiceSetupCard({
   useEffect(() => {
     onTtsModelChange(draft.tts_model)
   }, [draft.tts_model, onTtsModelChange])
+
+  // Auto-fill first available STT/TTS model during initial setup when still blank.
+  useEffect(() => {
+    setDraft((prev) => {
+      const nextStt = prev.stt_model || sttModels[0] || ""
+      const nextTts = prev.tts_model || ttsModels[0] || ""
+      if (nextStt === prev.stt_model && nextTts === prev.tts_model) return prev
+      return { ...prev, stt_model: nextStt, tts_model: nextTts }
+    })
+  }, [sttModels, ttsModels])
+
+  // Auto-select the first valid voice once the selected TTS model's voices finish loading.
+  useEffect(() => {
+    if (loadingVoices || !draft.tts_model || voicesModel !== draft.tts_model || voices.length === 0) return
+    setDraft((prev) => {
+      if (prev.tts_model !== voicesModel) return prev
+      if (prev.tts_voice && voices.some((v) => v.id === prev.tts_voice)) return prev
+      return { ...prev, tts_voice: voices[0].id }
+    })
+  }, [draft.tts_model, loadingVoices, voices, voicesModel])
 
   return (
     <Card data-slot="voice-setup-card">
@@ -515,15 +784,9 @@ export function VoiceSetupCard({
         )}
 
         <VoiceConfigFields
-          language={language}
+          {...props}
           draft={draft}
           onChange={setDraft}
-          sttModels={sttModels}
-          ttsModels={ttsModels}
-          chatModels={chatModels}
-          voices={voices}
-          loadingVoices={loadingVoices}
-          testingVoice={testingVoice}
           onTestVoice={() => onTestVoice(draft.tts_model, draft.tts_voice)}
         />
 
@@ -541,38 +804,32 @@ export function VoiceSetupCard({
   )
 }
 
-export function VoiceSettingsDialog({
-  open,
-  onOpenChange,
-  language,
-  settings,
-  sttModels,
-  ttsModels,
-  chatModels,
-  voices,
-  loadingVoices,
-  saving,
-  testingVoice,
-  onSave,
-  onTestVoice,
-  onTtsModelChange,
-}: {
+export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
   open: boolean
   onOpenChange: (open: boolean) => void
   language: VoiceLanguage
   settings: VoiceSettings
-  sttModels: readonly string[]
-  ttsModels: readonly string[]
-  chatModels: readonly string[]
-  voices: readonly VoiceOption[]
-  loadingVoices: boolean
   saving: boolean
   testingVoice: boolean
   onSave: (draft: VoiceSettingsDraft) => void
   onTestVoice: (model: string, voice: string) => void
   onTtsModelChange: (model: string) => void
 }) {
+  const {
+    open,
+    onOpenChange,
+    language,
+    settings,
+    voices,
+    voicesModel,
+    loadingVoices,
+    saving,
+    onSave,
+    onTestVoice,
+    onTtsModelChange,
+  } = props
   const t = voiceCopy(language)
+  const wasOpenRef = useRef(false)
   const [draft, setDraft] = useState<VoiceSettingsDraft>({
     stt_model: settings.stt_model || settings.effective_stt_model,
     tts_model: settings.tts_model,
@@ -581,8 +838,10 @@ export function VoiceSettingsDialog({
     wake_words: settings.wake_words,
   })
 
+  // Only initialize draft when the dialog opens (false -> true), so background
+  // 8s /api/voice/state polling never wipes unsaved model/voice edits.
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setDraft({
         stt_model: settings.stt_model || settings.effective_stt_model,
         tts_model: settings.tts_model,
@@ -591,11 +850,24 @@ export function VoiceSettingsDialog({
         wake_words: settings.wake_words,
       })
     }
+    wasOpenRef.current = open
   }, [open, settings])
 
   useEffect(() => {
     if (open) onTtsModelChange(draft.tts_model)
   }, [open, draft.tts_model, onTtsModelChange])
+
+  // Auto-select the first valid voice when switching TTS models and voices finish loading.
+  useEffect(() => {
+    if (!open || loadingVoices || !draft.tts_model || voicesModel !== draft.tts_model || voices.length === 0) return
+    setDraft((prev) => {
+      if (prev.tts_model !== voicesModel) return prev
+      if (prev.tts_voice && voices.some((v) => v.id === prev.tts_voice)) return prev
+      return { ...prev, tts_voice: voices[0].id }
+    })
+  }, [open, draft.tts_model, loadingVoices, voices, voicesModel])
+
+  const canSave = Boolean(draft.stt_model.trim() && draft.tts_model.trim() && draft.tts_voice.trim())
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -605,22 +877,16 @@ export function VoiceSettingsDialog({
           <DialogDescription>{t.setupDescription}</DialogDescription>
         </DialogHeader>
         <VoiceConfigFields
-          language={language}
+          {...props}
           draft={draft}
           onChange={setDraft}
-          sttModels={sttModels}
-          ttsModels={ttsModels}
-          chatModels={chatModels}
-          voices={voices}
-          loadingVoices={loadingVoices}
-          testingVoice={testingVoice}
           onTestVoice={() => onTestVoice(draft.tts_model, draft.tts_voice)}
         />
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             {t.close}
           </Button>
-          <Button type="button" disabled={saving} onClick={() => onSave(draft)}>
+          <Button type="button" disabled={saving || !canSave} onClick={() => onSave(draft)}>
             {saving ? t.saving : t.saveSettings}
           </Button>
         </DialogFooter>

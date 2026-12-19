@@ -7,6 +7,7 @@ import {
   dequeueNextBriefing,
   effectivePriority,
   enqueueBriefing,
+  filterVoiceOptions,
   isConfirmCommand,
   isUndoCommand,
   MAX_AMBIENT_ITEMS,
@@ -154,4 +155,29 @@ test("undo, confirm helpers and EN/ZH flat copy stay complete", () => {
   const enKeys = Object.keys(voiceCopy("en")).sort()
   const zhKeys = Object.keys(voiceCopy("zh")).sort()
   assert.deepEqual(enKeys, zhKeys)
+})
+
+test("filterVoiceOptions matches multi-token queries across value, label, and note", () => {
+  const sample = [
+    { value: "qwen3-tts-flash", label: "qwen3-tts-flash", note: null },
+    { value: "eleven_v3", label: "eleven_v3", note: "expressive" },
+    { value: "deepseek-tts", label: "deepseek-tts", note: "fast zh/en" },
+  ]
+  assert.deepEqual(
+    filterVoiceOptions(sample, "   ").map((x) => x.value),
+    ["qwen3-tts-flash", "eleven_v3", "deepseek-tts"],
+  )
+  assert.deepEqual(
+    filterVoiceOptions(sample, "TTS flash").map((x) => x.value),
+    ["qwen3-tts-flash"],
+  )
+  assert.deepEqual(
+    filterVoiceOptions(sample, "expressive").map((x) => x.value),
+    ["eleven_v3"],
+  )
+  assert.deepEqual(
+    filterVoiceOptions(sample, "fast deepseek").map((x) => x.value),
+    ["deepseek-tts"],
+  )
+  assert.deepEqual(filterVoiceOptions(sample, "nonexistent"), [])
 })
