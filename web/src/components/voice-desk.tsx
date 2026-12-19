@@ -851,7 +851,7 @@ function VoiceDeskSession({
       )}
 
       {/* Main workspace: Desktop 2-column control room + Mobile 3-segment blind-ops */}
-      <div className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)]">
+      <div className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)] lg:items-start">
         {/* Desktop Left Rail: Global Thread Board */}
         <Card className="hidden lg:flex lg:flex-col">
           <CardContent className="pt-5">
@@ -1111,10 +1111,11 @@ function VoiceDeskSession({
                   type="submit"
                   size="sm"
                   variant="outline"
+                  aria-label={t.quickSend}
                   disabled={processing || quickText.trim().length === 0 || !settings?.norm_configured}
                 >
                   {processing ? <Spinner className="size-3.5" /> : <SendIcon className="size-3.5" />}
-                  <span className="sr-only sm:not-sr-only sm:ml-1.5">{t.quickSend}</span>
+                  <span className="hidden sm:ml-1.5 sm:inline">{t.quickSend}</span>
                 </Button>
               </form>
             </CardContent>

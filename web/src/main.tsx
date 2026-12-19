@@ -2810,7 +2810,7 @@ function RequestError({ error, onRetry }: { error: unknown; onRetry?: () => void
 }
 
 function Page({ title, description, actions, children }: { title: string; description: string; actions?: React.ReactNode; children: React.ReactNode }) {
-  return <main className="mx-auto flex w-full max-w-7xl flex-col gap-6 p-4 md:p-6"><div><div className="flex items-center gap-2"><h1 className="font-heading text-2xl font-semibold text-balance">{title}</h1>{actions}</div>{description && <p className="mt-1 max-w-3xl text-sm text-muted-foreground text-pretty">{description}</p>}</div>{children}</main>
+  return <main className="mx-auto flex w-full max-w-7xl shrink-0 flex-col gap-6 p-4 md:p-6"><div><div className="flex items-center gap-2"><h1 className="font-heading text-2xl font-semibold text-balance">{title}</h1>{actions}</div>{description && <p className="mt-1 max-w-3xl text-sm text-muted-foreground text-pretty">{description}</p>}</div>{children}</main>
 }
 
 createRoot(document.getElementById("root")!).render(

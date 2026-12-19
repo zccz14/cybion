@@ -130,8 +130,21 @@
 #root { isolation: isolate; }
 
 /* Cybion pages own their spacing (two-pane thread layouts, self-padded
-   containers), so the shared shell keeps the main region padding-neutral. */
-.ux-main { padding: 0; }
+   containers), so the shared shell keeps the main region padding-neutral.
+   Keep positioned containing blocks on the app shell and scroll region so
+   position:absolute descendants (e.g. sr-only labels inside cards or forms)
+   stay clipped inside .ux-main instead of inflating <html> past 100dvh and
+   causing blank black scroll space below the shell. */
+.ux-app-layout {
+  position: relative;
+  height: 100dvh;
+}
+
+.ux-main {
+  position: relative;
+  padding: 0;
+  overscroll-behavior-y: contain;
+}
 
 /* Ultimate machine help: a looping re-enactment of Claude Shannon's "Ultimate
    Machine" — a box whose only function is to switch itself off. The scene is a

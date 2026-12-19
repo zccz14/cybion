@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
+import { stubWorkspace } from "./workspace-fixture"
 
 const SILENT_WAV = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=", "base64")
 
@@ -208,4 +209,66 @@ test("mobile layout renders blind-ops view and opens monitor drawer", async ({ p
   const dialog = page.getByRole("dialog")
   await expect(dialog).toBeVisible()
   await expect(dialog).toContainText("终极机器 · 磁盘检查")
+})
+
+test("real AppLayout #/voice scroll never overflows html into blank screen on desktop or mobile", async ({ page }) => {
+  for (const vp of [
+    { width: 1280, height: 720 },
+    { width: 639, height: 700 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(vp)
+    await stubWorkspace(page, { language: "zh", theme: "dark" })
+    await stubVoiceApi(page, false)
+    await page.route("**/api/voice/events", (route) =>
+      route.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" }),
+    )
+
+    await page.goto("/#/voice")
+    await expect(page.locator('[data-slot="voice-desk"]')).toBeVisible()
+    await expect(page.locator('[data-slot="voice-setup-card"]')).toBeVisible()
+
+    // Document root must never overflow beyond the AppLayout viewport height
+    // (previously an unpositioned sr-only span escaped .ux-main/.ux-app-layout
+    // and inflated <html> by >600px, causing blank black space when scrolling).
+    const before = await page.evaluate(() => {
+      window.scrollTo(0, 9999)
+      const html = document.documentElement
+      const uxMain = document.querySelector(".ux-main") as HTMLElement
+      return {
+        htmlScrollH: html.scrollHeight,
+        htmlClientH: html.clientHeight,
+        windowScrollY: window.scrollY,
+        uxMainClientH: uxMain.clientHeight,
+        uxMainScrollH: uxMain.scrollHeight,
+      }
+    })
+    expect(before.htmlScrollH).toBe(before.htmlClientH)
+    expect(before.windowScrollY).toBe(0)
+    expect(before.uxMainScrollH).toBeGreaterThan(before.uxMainClientH)
+
+    // Scrolling .ux-main to the bottom keeps the bottom quick-input card in view
+    // and still leaves zero overflow on <html>.
+    const after = await page.evaluate(() => {
+      const uxMain = document.querySelector(".ux-main") as HTMLElement
+      uxMain.scrollTop = uxMain.scrollHeight
+      window.scrollTo(0, 9999)
+      const form = document.querySelector('[data-slot="voice-desk"] form') as HTMLElement
+      const rect = form.getBoundingClientRect()
+      return {
+        uxMainScrollTop: uxMain.scrollTop,
+        htmlScrollH: document.documentElement.scrollHeight,
+        htmlClientH: document.documentElement.clientHeight,
+        windowScrollY: window.scrollY,
+        formBottom: rect.bottom,
+        formTop: rect.top,
+        viewportH: window.innerHeight,
+      }
+    })
+    expect(after.uxMainScrollTop).toBeGreaterThan(0)
+    expect(after.htmlScrollH).toBe(after.htmlClientH)
+    expect(after.windowScrollY).toBe(0)
+    expect(after.formTop).toBeGreaterThanOrEqual(56)
+    expect(after.formBottom).toBeLessThanOrEqual(after.viewportH)
+  }
 })
