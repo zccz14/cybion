@@ -2,9 +2,11 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 import { Link } from "react-router-dom"
 import {
   AlertCircleIcon,
+  ArrowUpRightIcon,
   CheckIcon,
   ChevronDownIcon,
   SearchIcon,
+  SlidersHorizontalIcon,
   Volume2Icon,
 } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -22,7 +24,6 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@zccz14/cybion-components/internal"
 import type { FillerProgress } from "@/lib/voice-fillers"
@@ -33,23 +34,17 @@ import {
   type DeskMeterState,
   type SelectableVoiceOption,
   type VoiceLanguage,
-  VOICE_REASONING_EFFORTS,
   type VoiceOption,
-  type VoiceReasoningEffort,
   type VoiceSettings,
 } from "@/lib/voice-desk"
 
 export type VoiceSettingsDraft = {
-  stt_model: string
   tts_model: string
   tts_voice: string
-  router_model: string
-  router_reasoning_effort: VoiceReasoningEffort
   wake_words: string[]
   filler_decision_model: string
 }
 
-const DEFAULT_MODEL_SENTINEL = "__account_default__"
 const DECISION_OFF_SENTINEL = "__decision_off__"
 
 function meterBarHeights(state: DeskMeterState, levels: readonly number[]): number[] {
@@ -90,12 +85,14 @@ export function VoiceLevelMeter({
   language,
   hotWindowSeconds,
   subLabel,
+  outputMuted = false,
 }: {
   state: DeskMeterState
   levels: readonly number[]
   language: VoiceLanguage
   hotWindowSeconds: number
   subLabel?: string | null
+  outputMuted?: boolean
 }) {
   const t = voiceCopy(language)
   const bars = meterBarHeights(state, levels)
@@ -145,16 +142,27 @@ export function VoiceLevelMeter({
 
       {/* Minimal status pill */}
       <div className="relative flex flex-col items-center gap-1">
-        <div className="inline-flex items-center gap-2 text-[11px] font-medium tracking-[0.14em] uppercase">
-          <span className="relative flex size-2 items-center justify-center">
-            {(state === "listening" || state === "speaking") && (
-              <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500/60" />
-            )}
-            <span className={cn("relative size-1.5 rounded-full", dotClass)} />
+        <div className="inline-flex flex-wrap items-center justify-center gap-2 text-[11px] font-medium tracking-[0.14em] uppercase">
+          <span className="inline-flex items-center gap-2">
+            <span className="relative flex size-2 items-center justify-center">
+              {(state === "listening" || state === "speaking") && (
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500/60" />
+              )}
+              <span className={cn("relative size-1.5 rounded-full", dotClass)} />
+            </span>
+            <span className={cn("tabular-nums", isActive || state === "processing" ? "text-foreground" : "text-muted-foreground")}>
+              {stateLabel}
+            </span>
           </span>
-          <span className={cn("tabular-nums", isActive || state === "processing" ? "text-foreground" : "text-muted-foreground")}>
-            {stateLabel}
-          </span>
+          {outputMuted && (
+            <Badge
+              variant="outline"
+              className="h-4 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium tracking-normal text-amber-600 normal-case dark:text-amber-400"
+              data-slot="voice-output-muted-badge"
+            >
+              {t.outputMutedBadge}
+            </Badge>
+          )}
         </div>
         {subLabel && (
           <span className="max-w-[16rem] truncate font-mono text-[11px] text-muted-foreground">
@@ -444,21 +452,15 @@ function VoiceSearchSelect({
   )
 }
 
-type VoiceConfigCatalogProps = {
-  sttModels: readonly string[]
+export type VoiceConfigCatalogProps = {
   ttsModels: readonly string[]
-  chatModels: readonly string[]
   decisionModels: readonly string[]
   voices: readonly VoiceOption[]
   voicesModel: string
-  loadingStt: boolean
   loadingTts: boolean
-  loadingChat: boolean
   loadingDecision: boolean
   loadingVoices: boolean
-  sttError?: string | null
   ttsError?: string | null
-  chatError?: string | null
   decisionError?: string | null
   voicesError?: string | null
   fillersEnabled?: boolean
@@ -466,23 +468,73 @@ type VoiceConfigCatalogProps = {
   fillerProgress?: FillerProgress
 }
 
+function VoicePresetSummaryCard({
+  language,
+  settings,
+  onNavigatePreset,
+}: {
+  language: VoiceLanguage
+  settings: VoiceSettings
+  onNavigatePreset?: () => void
+}) {
+  const t = voiceCopy(language)
+  const sttMissing = !settings.effective_stt_model.trim()
+
+  return (
+    <div
+      className={cn(
+        "flex flex-col gap-2.5 rounded-xl border px-3.5 py-3",
+        sttMissing
+          ? "border-amber-500/45 bg-amber-500/5"
+          : "border-border/80 bg-muted/20",
+      )}
+      data-slot="voice-preset-summary"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <SlidersHorizontalIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate text-sm font-medium">{t.voicePresetTitle}</span>
+        </div>
+        <Button asChild size="sm" variant="outline" className="h-7 shrink-0 px-2.5 text-xs" data-slot="voice-preset-edit-link">
+          <Link to="/presets?edit=voice" onClick={() => onNavigatePreset?.()}>
+            <span>{t.voicePresetEdit}</span>
+            <ArrowUpRightIcon className="size-3" />
+          </Link>
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground">
+        <span>
+          {t.voicePresetModelLabel}: <strong className="font-medium text-foreground">{settings.effective_router_model || t.voicePresetUnset}</strong>
+        </span>
+        <span>
+          {t.voicePresetEffortLabel}: <strong className="font-medium text-foreground">{settings.router_reasoning_effort}</strong>
+        </span>
+        <span>
+          {t.voicePresetSttLabel}:{" "}
+          <strong className={cn("font-medium", sttMissing ? "text-amber-600 dark:text-amber-400" : "text-foreground")}>
+            {settings.effective_stt_model || t.voicePresetUnset}
+          </strong>
+        </span>
+      </div>
+      <p className={cn("text-xs", sttMissing ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground")}>
+        {sttMissing ? t.voicePresetSttMissing : t.voicePresetHint}
+      </p>
+    </div>
+  )
+}
+
 function VoiceConfigFields({
   language,
+  settings,
   draft,
   onChange,
-  sttModels,
   ttsModels,
-  chatModels,
   decisionModels,
   voices,
-  loadingStt,
   loadingTts,
-  loadingChat,
   loadingDecision,
   loadingVoices,
-  sttError,
   ttsError,
-  chatError,
   decisionError,
   voicesError,
   fillersEnabled,
@@ -490,20 +542,19 @@ function VoiceConfigFields({
   fillerProgress,
   onTestVoice,
   testingVoice,
+  onNavigatePreset,
 }: VoiceConfigCatalogProps & {
   language: VoiceLanguage
+  settings: VoiceSettings
   draft: VoiceSettingsDraft
   onChange: (next: VoiceSettingsDraft) => void
   onTestVoice: () => void
   testingVoice: boolean
+  onNavigatePreset?: () => void
 }) {
   const t = voiceCopy(language)
   const wakeText = draft.wake_words.join(", ")
 
-  const sttOptions = useMemo<SelectableVoiceOption[]>(
-    () => sttModels.map((model) => ({ value: model, label: model })),
-    [sttModels],
-  )
   const ttsOptions = useMemo<SelectableVoiceOption[]>(
     () => ttsModels.map((model) => ({ value: model, label: model })),
     [ttsModels],
@@ -511,13 +562,6 @@ function VoiceConfigFields({
   const voiceOptions = useMemo<SelectableVoiceOption[]>(
     () => voices.map((voice) => ({ value: voice.id, label: voice.name, note: voice.note })),
     [voices],
-  )
-  const routerOptions = useMemo<SelectableVoiceOption[]>(
-    () => [
-      { value: DEFAULT_MODEL_SENTINEL, label: t.useDefaultModel },
-      ...chatModels.map((model) => ({ value: model, label: model })),
-    ],
-    [chatModels, t.useDefaultModel],
   )
   const decisionOptions = useMemo<SelectableVoiceOption[]>(() => {
     const merged = decisionModels.includes(DEFAULT_FILLER_DECISION_MODEL)
@@ -531,228 +575,162 @@ function VoiceConfigFields({
 
   return (
     <div className="grid gap-4">
+      <VoicePresetSummaryCard
+        language={language}
+        settings={settings}
+        onNavigatePreset={onNavigatePreset}
+      />
+
       <div className="grid gap-3.5">
         <p className="text-[11px] font-medium tracking-[0.12em] text-muted-foreground/80 uppercase">
           {t.sectionChannels}
         </p>
         <div className="grid gap-3.5 sm:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <Label htmlFor="voice-stt-select">{t.sttModel}</Label>
-          <VoiceSearchSelect
-            id="voice-stt-select"
-            ariaLabel={t.sttModel}
-            value={draft.stt_model}
-            options={sttOptions}
-            placeholder={t.pickModel}
-            searchPlaceholder={t.searchModelPlaceholder}
-            emptyHint={t.noModelsAvailable}
-            loadingLabel={t.loadingModels}
-            loading={loadingStt}
-            error={sttError ? `${t.catalogLoadFailed}: ${sttError}` : null}
-            customLabelTemplate={t.useCustomValue}
-            searchEmptyLabel={t.searchEmpty}
-            onChange={(value) => onChange({ ...draft, stt_model: value })}
-          />
-        </div>
-
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <Label htmlFor="voice-tts-select">{t.ttsModel}</Label>
-          <VoiceSearchSelect
-            id="voice-tts-select"
-            ariaLabel={t.ttsModel}
-            value={draft.tts_model}
-            options={ttsOptions}
-            placeholder={t.pickModel}
-            searchPlaceholder={t.searchModelPlaceholder}
-            emptyHint={t.noModelsAvailable}
-            loadingLabel={t.loadingModels}
-            loading={loadingTts}
-            error={ttsError ? `${t.catalogLoadFailed}: ${ttsError}` : null}
-            customLabelTemplate={t.useCustomValue}
-            searchEmptyLabel={t.searchEmpty}
-            onChange={(value) =>
-              onChange({
-                ...draft,
-                tts_model: value,
-                tts_voice: value === draft.tts_model ? draft.tts_voice : "",
-              })
-            }
-          />
-        </div>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <div className="flex min-h-6 min-w-0 items-center justify-between gap-2">
-            <Label htmlFor="voice-voice-select" className="min-w-0 truncate">{t.ttsVoice}</Label>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-6 shrink-0 px-2 text-xs"
-              disabled={testingVoice || loadingVoices || !draft.tts_model || !draft.tts_voice}
-              onClick={onTestVoice}
-            >
-              {testingVoice ? <Spinner className="mr-1 size-3" /> : <Volume2Icon className="mr-1 size-3" />}
-              {t.testVoice}
-            </Button>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <div className="flex min-h-6 min-w-0 items-center">
+              <Label htmlFor="voice-tts-select">{t.ttsModel}</Label>
+            </div>
+            <VoiceSearchSelect
+              id="voice-tts-select"
+              ariaLabel={t.ttsModel}
+              value={draft.tts_model}
+              options={ttsOptions}
+              placeholder={t.pickModel}
+              searchPlaceholder={t.searchModelPlaceholder}
+              emptyHint={t.noModelsAvailable}
+              loadingLabel={t.loadingModels}
+              loading={loadingTts}
+              error={ttsError ? `${t.catalogLoadFailed}: ${ttsError}` : null}
+              customLabelTemplate={t.useCustomValue}
+              searchEmptyLabel={t.searchEmpty}
+              onChange={(value) =>
+                onChange({
+                  ...draft,
+                  tts_model: value,
+                  tts_voice: value === draft.tts_model ? draft.tts_voice : "",
+                })
+              }
+            />
           </div>
-          <VoiceSearchSelect
-            id="voice-voice-select"
-            ariaLabel={t.ttsVoice}
-            value={draft.tts_voice}
-            options={voiceOptions}
-            placeholder={t.pickVoice}
-            searchPlaceholder={t.searchVoicePlaceholder}
-            emptyHint={t.noVoicesAvailable}
-            loadingLabel={t.loadingVoices}
-            loading={loadingVoices}
-            error={voicesError ? `${t.voicesLoadFailed}: ${voicesError}` : null}
-            customLabelTemplate={t.useCustomValue}
-            searchEmptyLabel={t.searchEmpty}
-            onChange={(value) => onChange({ ...draft, tts_voice: value })}
-          />
-        </div>
 
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <div className="flex min-h-6 min-w-0 items-center"><Label htmlFor="voice-router-select" className="min-w-0 truncate">{t.routerModel}</Label></div>
-          <VoiceSearchSelect
-            id="voice-router-select"
-            ariaLabel={t.routerModel}
-            value={draft.router_model || DEFAULT_MODEL_SENTINEL}
-            options={routerOptions}
-            placeholder={t.useDefaultModel}
-            searchPlaceholder={t.searchModelPlaceholder}
-            emptyHint={t.noModelsAvailable}
-            loadingLabel={t.loadingModels}
-            loading={loadingChat}
-            error={chatError ? `${t.catalogLoadFailed}: ${chatError}` : null}
-            customLabelTemplate={t.useCustomValue}
-            searchEmptyLabel={t.searchEmpty}
-            onChange={(value) =>
-              onChange({ ...draft, router_model: value === DEFAULT_MODEL_SENTINEL ? "" : value })
-            }
-          />
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <div className="flex min-h-6 min-w-0 items-center justify-between gap-2">
+              <Label htmlFor="voice-voice-select" className="min-w-0 truncate">{t.ttsVoice}</Label>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 shrink-0 px-2 text-xs"
+                disabled={testingVoice || loadingVoices || !draft.tts_model || !draft.tts_voice}
+                onClick={onTestVoice}
+              >
+                {testingVoice ? <Spinner className="mr-1 size-3" /> : <Volume2Icon className="mr-1 size-3" />}
+                {t.testVoice}
+              </Button>
+            </div>
+            <VoiceSearchSelect
+              id="voice-voice-select"
+              ariaLabel={t.ttsVoice}
+              value={draft.tts_voice}
+              options={voiceOptions}
+              placeholder={t.pickVoice}
+              searchPlaceholder={t.searchVoicePlaceholder}
+              emptyHint={t.noVoicesAvailable}
+              loadingLabel={t.loadingVoices}
+              loading={loadingVoices}
+              error={voicesError ? `${t.voicesLoadFailed}: ${voicesError}` : null}
+              customLabelTemplate={t.useCustomValue}
+              searchEmptyLabel={t.searchEmpty}
+              onChange={(value) => onChange({ ...draft, tts_voice: value })}
+            />
+          </div>
         </div>
-      </div>
-
       </div>
 
       <div className="grid gap-3.5 border-t border-border/60 pt-4">
         <p className="text-[11px] font-medium tracking-[0.12em] text-muted-foreground/80 uppercase">
           {t.sectionBehavior}
         </p>
-        <div className="grid gap-3.5 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <Label htmlFor="voice-effort-select">{t.routerReasoningEffort}</Label>
-          <Select
-            value={draft.router_reasoning_effort}
-            onValueChange={(value) => onChange({ ...draft, router_reasoning_effort: value as VoiceReasoningEffort })}
-          >
-            <SelectTrigger id="voice-effort-select" aria-label={t.routerReasoningEffort} className="w-full min-w-0 [&_[data-slot=select-value]]:truncate">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {VOICE_REASONING_EFFORTS.map((effort) => (
-                <SelectItem key={effort} value={effort}>
-                  {effort === "none"
-                    ? t.effortNone
-                    : effort === "low"
-                      ? t.effortLow
-                      : effort === "medium"
-                        ? t.effortMedium
-                        : effort === "high"
-                          ? t.effortHigh
-                          : effort === "xhigh"
-                            ? t.effortXhigh
-                            : t.effortMax}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <p className="text-xs text-muted-foreground">{t.routerReasoningEffortHint}</p>
-        </div>
 
         <div className="flex min-w-0 flex-col gap-1.5">
           <Label htmlFor="voice-wake-words">{t.wakeWords}</Label>
-        <Input
-          id="voice-wake-words"
-          value={wakeText}
-          onChange={(event) =>
-            onChange({
-              ...draft,
-              wake_words: event.target.value
-                .split(/[,，]/)
-                .map((s) => s.trim())
-                .filter((s) => s.length > 0),
-            })
-          }
-          placeholder="Cybion, 赛比翁"
-        />
-          <p className="text-xs text-muted-foreground">{t.wakeWordsHint}</p>
-        </div>
-        </div>
-      </div>
-
-      <div
-        className="flex flex-col gap-3 rounded-xl border border-border/80 bg-muted/20 px-3.5 py-3"
-        data-slot="voice-fillers-setting"
-      >
-        {onFillersEnabledChange && (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-medium">{t.fillersLabel}</span>
-                <Badge variant={fillersEnabled ? "secondary" : "outline"} className="font-mono text-[10px]">
-                  {!fillersEnabled
-                    ? t.fillersDisabled
-                    : fillerProgress?.warming
-                      ? t.fillersWarming
-                          .replace("{ready}", String(fillerProgress.ready))
-                          .replace("{total}", String(fillerProgress.total))
-                      : t.fillersCached
-                          .replace("{ready}", String(fillerProgress?.ready ?? 0))
-                          .replace("{total}", String(fillerProgress?.total ?? 0))}
-                </Badge>
-              </div>
-              <p className="mt-0.5 text-xs text-muted-foreground">{t.fillersHint}</p>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant={fillersEnabled ? "secondary" : "outline"}
-              aria-pressed={Boolean(fillersEnabled)}
-              onClick={() => onFillersEnabledChange(!fillersEnabled)}
-              data-slot="voice-fillers-toggle"
-            >
-              {fillersEnabled ? "ON" : "OFF"}
-            </Button>
-          </div>
-        )}
-
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <Label htmlFor="voice-filler-decision-select">{t.fillerDecisionModel}</Label>
-          <VoiceSearchSelect
-            id="voice-filler-decision-select"
-            ariaLabel={t.fillerDecisionModel}
-            value={draft.filler_decision_model || DECISION_OFF_SENTINEL}
-            options={decisionOptions}
-            placeholder={t.fillerDecisionOff}
-            searchPlaceholder={t.searchModelPlaceholder}
-            emptyHint={t.noModelsAvailable}
-            loadingLabel={t.loadingModels}
-            loading={loadingDecision}
-            error={decisionError ? `${t.catalogLoadFailed}: ${decisionError}` : null}
-            customLabelTemplate={t.useCustomValue}
-            searchEmptyLabel={t.searchEmpty}
-            onChange={(value) =>
+          <Input
+            id="voice-wake-words"
+            value={wakeText}
+            onChange={(event) =>
               onChange({
                 ...draft,
-                filler_decision_model: value === DECISION_OFF_SENTINEL ? "" : value,
+                wake_words: event.target.value
+                  .split(/[,，]/)
+                  .map((s) => s.trim())
+                  .filter((s) => s.length > 0),
               })
             }
+            placeholder="Cybion, 赛比翁"
           />
-          <p className="text-xs text-muted-foreground">{t.fillerDecisionModelHint}</p>
+          <p className="text-xs text-muted-foreground">{t.wakeWordsHint}</p>
+        </div>
+
+        <div
+          className="flex flex-col gap-3 rounded-xl border border-border/80 bg-muted/20 px-3.5 py-3"
+          data-slot="voice-fillers-setting"
+        >
+          {onFillersEnabledChange && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium">{t.fillersLabel}</span>
+                  <Badge variant={fillersEnabled ? "secondary" : "outline"} className="font-mono text-[10px]">
+                    {!fillersEnabled
+                      ? t.fillersDisabled
+                      : fillerProgress?.warming
+                        ? t.fillersWarming
+                            .replace("{ready}", String(fillerProgress.ready))
+                            .replace("{total}", String(fillerProgress.total))
+                        : t.fillersCached
+                            .replace("{ready}", String(fillerProgress?.ready ?? 0))
+                            .replace("{total}", String(fillerProgress?.total ?? 0))}
+                  </Badge>
+                </div>
+                <p className="mt-0.5 text-xs text-muted-foreground">{t.fillersHint}</p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant={fillersEnabled ? "secondary" : "outline"}
+                aria-pressed={Boolean(fillersEnabled)}
+                onClick={() => onFillersEnabledChange(!fillersEnabled)}
+                data-slot="voice-fillers-toggle"
+              >
+                {fillersEnabled ? "ON" : "OFF"}
+              </Button>
+            </div>
+          )}
+
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <Label htmlFor="voice-filler-decision-select">{t.fillerDecisionModel}</Label>
+            <VoiceSearchSelect
+              id="voice-filler-decision-select"
+              ariaLabel={t.fillerDecisionModel}
+              value={draft.filler_decision_model || DECISION_OFF_SENTINEL}
+              options={decisionOptions}
+              placeholder={t.fillerDecisionOff}
+              searchPlaceholder={t.searchModelPlaceholder}
+              emptyHint={t.noModelsAvailable}
+              loadingLabel={t.loadingModels}
+              loading={loadingDecision}
+              error={decisionError ? `${t.catalogLoadFailed}: ${decisionError}` : null}
+              customLabelTemplate={t.useCustomValue}
+              searchEmptyLabel={t.searchEmpty}
+              onChange={(value) =>
+                onChange({
+                  ...draft,
+                  filler_decision_model: value === DECISION_OFF_SENTINEL ? "" : value,
+                })
+              }
+            />
+            <p className="text-xs text-muted-foreground">{t.fillerDecisionModelHint}</p>
+          </div>
         </div>
       </div>
     </div>
@@ -772,7 +750,6 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
   const {
     language,
     settings,
-    sttModels,
     ttsModels,
     voices,
     voicesModel,
@@ -784,11 +761,8 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
   } = props
   const t = voiceCopy(language)
   const [draft, setDraft] = useState<VoiceSettingsDraft>({
-    stt_model: settings.stt_model || settings.effective_stt_model,
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
-    router_model: settings.router_model,
-    router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
     filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
@@ -797,15 +771,14 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
     onTtsModelChange(draft.tts_model)
   }, [draft.tts_model, onTtsModelChange])
 
-  // Auto-fill first available STT/TTS model during initial setup when still blank.
+  // Auto-fill first available TTS model during initial setup when still blank.
   useEffect(() => {
     setDraft((prev) => {
-      const nextStt = prev.stt_model || sttModels[0] || ""
       const nextTts = prev.tts_model || ttsModels[0] || ""
-      if (nextStt === prev.stt_model && nextTts === prev.tts_model) return prev
-      return { ...prev, stt_model: nextStt, tts_model: nextTts }
+      if (nextTts === prev.tts_model) return prev
+      return { ...prev, tts_model: nextTts }
     })
-  }, [sttModels, ttsModels])
+  }, [ttsModels])
 
   // Auto-select the first valid voice once the selected TTS model's voices finish loading.
   useEffect(() => {
@@ -842,12 +815,13 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
           draft={draft}
           onChange={setDraft}
           onTestVoice={() => onTestVoice(draft.tts_model, draft.tts_voice)}
+          onNavigatePreset={props.onNavigateConfig}
         />
 
         <div className="flex justify-end">
           <Button
             type="button"
-            disabled={saving || !settings.norm_configured || !draft.stt_model || !draft.tts_model || !draft.tts_voice}
+            disabled={saving || !settings.norm_configured || !draft.tts_model || !draft.tts_voice}
             onClick={() => onSave(draft)}
           >
             {saving ? t.saving : t.saveSettings}
@@ -885,25 +859,17 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
   const t = voiceCopy(language)
   const wasOpenRef = useRef(false)
   const [draft, setDraft] = useState<VoiceSettingsDraft>({
-    stt_model: settings.stt_model || settings.effective_stt_model,
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
-    router_model: settings.router_model,
-    router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
     filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
-  // Only initialize draft when the dialog opens (false -> true), so background
-  // 8s /api/voice/state polling never wipes unsaved model/voice edits.
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setDraft({
-        stt_model: settings.stt_model || settings.effective_stt_model,
         tts_model: settings.tts_model,
         tts_voice: settings.tts_voice,
-        router_model: settings.router_model,
-        router_reasoning_effort: settings.router_reasoning_effort ?? "none",
         wake_words: settings.wake_words,
         filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
       })
@@ -915,7 +881,6 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
     if (open) onTtsModelChange(draft.tts_model)
   }, [open, draft.tts_model, onTtsModelChange])
 
-  // Auto-select the first valid voice when switching TTS models and voices finish loading.
   useEffect(() => {
     if (!open || loadingVoices || !draft.tts_model || voicesModel !== draft.tts_model || voices.length === 0) return
     setDraft((prev) => {
@@ -925,7 +890,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
     })
   }, [open, draft.tts_model, loadingVoices, voices, voicesModel])
 
-  const canSave = Boolean(draft.stt_model.trim() && draft.tts_model.trim() && draft.tts_voice.trim())
+  const canSave = Boolean(draft.tts_model.trim() && draft.tts_voice.trim())
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -939,6 +904,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
           draft={draft}
           onChange={setDraft}
           onTestVoice={() => onTestVoice(draft.tts_model, draft.tts_voice)}
+          onNavigatePreset={() => onOpenChange(false)}
         />
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -952,7 +918,6 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
     </Dialog>
   )
 }
-
 
 export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
   active: boolean
@@ -982,11 +947,8 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
   const t = voiceCopy(language)
   const wasActiveRef = useRef(false)
   const [draft, setDraft] = useState<VoiceSettingsDraft>({
-    stt_model: settings.stt_model || settings.effective_stt_model,
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
-    router_model: settings.router_model,
-    router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
     filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
@@ -994,11 +956,8 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
   useEffect(() => {
     if (active && !wasActiveRef.current) {
       setDraft({
-        stt_model: settings.stt_model || settings.effective_stt_model,
         tts_model: settings.tts_model,
         tts_voice: settings.tts_voice,
-        router_model: settings.router_model,
-        router_reasoning_effort: settings.router_reasoning_effort ?? "none",
         wake_words: settings.wake_words,
         filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
       })
@@ -1019,7 +978,7 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
     })
   }, [active, draft.tts_model, loadingVoices, voices, voicesModel])
 
-  const canSave = Boolean(draft.stt_model.trim() && draft.tts_model.trim() && draft.tts_voice.trim())
+  const canSave = Boolean(draft.tts_model.trim() && draft.tts_voice.trim())
 
   return (
     <div className="flex flex-col gap-4" data-slot="voice-settings-panel">
@@ -1040,6 +999,7 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
         draft={draft}
         onChange={setDraft}
         onTestVoice={() => onTestVoice(draft.tts_model, draft.tts_voice)}
+        onNavigatePreset={props.onNavigateConfig}
       />
       <div className="flex justify-end gap-2 border-t border-border pt-3">
         {onCancel && (

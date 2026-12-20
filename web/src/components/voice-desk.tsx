@@ -6,11 +6,13 @@ import {
   MessageSquareIcon,
   MicIcon,
   MicOffIcon,
+  PhoneIcon,
+  PhoneOffIcon,
   RadioIcon,
   RotateCcwIcon,
   Settings2Icon,
-  SkipForwardIcon,
-  SquareIcon,
+  Volume2Icon,
+  VolumeXIcon,
 } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -61,6 +63,7 @@ export function VoiceDeskHeaderControl() {
     meterState,
     micActive,
     muted,
+    outputMuted,
     speaking,
     processing,
     alwaysOn,
@@ -68,7 +71,7 @@ export function VoiceDeskHeaderControl() {
     unreadCount,
     openModal,
     setMuted,
-    handleSkipSpeech,
+    setOutputMuted,
   } = runtime
 
   const needsSetup = settings !== null && !settings.ready
@@ -127,6 +130,13 @@ export function VoiceDeskHeaderControl() {
           <MicIcon className="size-3.5 shrink-0" />
         )}
         <span className="max-w-[7.5rem] truncate">{statusText}</span>
+        {outputMuted && (
+          <VolumeXIcon
+            className="size-3 shrink-0 text-amber-500"
+            aria-label={t.outputMutedBadge}
+            data-slot="voice-header-output-muted-icon"
+          />
+        )}
         {unreadCount > 0 && (
           <Badge
             variant="default"
@@ -138,20 +148,6 @@ export function VoiceDeskHeaderControl() {
         )}
       </button>
 
-      {speaking && (
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          className="size-7 rounded-full"
-          onClick={handleSkipSpeech}
-          aria-label={t.skipSpeech}
-          data-slot="voice-header-skip"
-        >
-          <SkipForwardIcon className="size-3.5" />
-        </Button>
-      )}
-
       {micActive && (
         <Button
           type="button"
@@ -159,10 +155,29 @@ export function VoiceDeskHeaderControl() {
           variant="ghost"
           className="size-7 rounded-full"
           onClick={() => setMuted((prev) => !prev)}
-          aria-label={muted ? t.unmute : t.mute}
+          aria-label={muted ? t.unmuteMic : t.muteMic}
           data-slot="voice-header-mute"
         >
-          {muted ? <MicOffIcon className="size-3.5" /> : <MicIcon className="size-3.5" />}
+          {muted ? <MicOffIcon className="size-3.5 text-amber-500" /> : <MicIcon className="size-3.5" />}
+        </Button>
+      )}
+
+      {(micActive || speaking || outputMuted) && (
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          className="size-7 rounded-full"
+          onClick={() => setOutputMuted((prev) => !prev)}
+          aria-label={outputMuted ? t.unmuteOutput : t.muteOutput}
+          aria-pressed={outputMuted}
+          data-slot="voice-header-output-mute"
+        >
+          {outputMuted ? (
+            <VolumeXIcon className="size-3.5 text-amber-500" />
+          ) : (
+            <Volume2Icon className="size-3.5" />
+          )}
         </Button>
       )}
     </div>
@@ -183,17 +198,11 @@ function VoiceDeskModal() {
     alwaysOn,
     setAlwaysOn,
     sseConnected,
-    sttModels,
     ttsModels,
-    chatModels,
     decisionModels,
-    sttLoading,
     ttsLoading,
-    chatLoading,
     decisionLoading,
-    sttError,
     ttsError,
-    chatError,
     decisionError,
     voices,
     voicesModel,
@@ -299,17 +308,11 @@ function VoiceDeskModal() {
               active={modalTab === "settings"}
               language={language}
               settings={settings}
-              sttModels={sttModels}
               ttsModels={ttsModels}
-              chatModels={chatModels}
               decisionModels={decisionModels}
-              loadingStt={sttLoading}
               loadingTts={ttsLoading}
-              loadingChat={chatLoading}
               loadingDecision={decisionLoading}
-              sttError={sttError}
               ttsError={ttsError}
-              chatError={chatError}
               decisionError={decisionError}
               voices={voices}
               voicesModel={voicesModel}
@@ -369,17 +372,11 @@ function VoiceDeskStandalone(props: VoiceDeskProps) {
           onOpenChange={setSettingsOpen}
           language={runtime.language}
           settings={settings}
-          sttModels={runtime.sttModels}
           ttsModels={runtime.ttsModels}
-          chatModels={runtime.chatModels}
           decisionModels={runtime.decisionModels}
-          loadingStt={runtime.sttLoading}
           loadingTts={runtime.ttsLoading}
-          loadingChat={runtime.chatLoading}
           loadingDecision={runtime.decisionLoading}
-          sttError={runtime.sttError}
           ttsError={runtime.ttsError}
-          chatError={runtime.chatError}
           decisionError={runtime.decisionError}
           voices={runtime.voices}
           voicesModel={runtime.voicesModel}
@@ -422,11 +419,11 @@ function VoiceDeskControlBody({
     settings,
     masterThread,
     presenceMode,
-    inputMode,
     micActive,
     muted,
     setMuted,
-    pttHolding,
+    outputMuted,
+    setOutputMuted,
     speaking,
     sseConnected,
     levels,
@@ -436,17 +433,11 @@ function VoiceDeskControlBody({
     testingVoice,
     masterRunning,
     masterToolStatus,
-    sttModels,
     ttsModels,
-    chatModels,
     decisionModels,
-    sttLoading,
     ttsLoading,
-    chatLoading,
     decisionLoading,
-    sttError,
     ttsError,
-    chatError,
     decisionError,
     voices,
     voicesModel,
@@ -457,9 +448,6 @@ function VoiceDeskControlBody({
     saveSettingsMutation,
     resetMasterThreadMutation,
     toggleMic,
-    handleSkipSpeech,
-    startPttHold,
-    stopPttHold,
     handleSaveSettings,
     handleTestVoice,
     setSelectedTtsModelForVoices,
@@ -480,17 +468,11 @@ function VoiceDeskControlBody({
       <VoiceSetupCard
         language={language}
         settings={settings}
-        sttModels={sttModels}
         ttsModels={ttsModels}
-        chatModels={chatModels}
         decisionModels={decisionModels}
-        loadingStt={sttLoading}
         loadingTts={ttsLoading}
-        loadingChat={chatLoading}
         loadingDecision={decisionLoading}
-        sttError={sttError}
         ttsError={ttsError}
-        chatError={chatError}
         decisionError={decisionError}
         voices={voices}
         voicesModel={voicesModel}
@@ -512,15 +494,7 @@ function VoiceDeskControlBody({
       : t.masterThreadThinking
     : null
 
-  const primaryLabel =
-    inputMode === "ptt" && micActive
-      ? pttHolding
-        ? t.releaseToSend
-        : t.holdToTalk
-      : micActive
-        ? t.stopVad
-        : t.startVad
-
+  const primaryLabel = micActive ? t.endCall : t.startCall
   const showLiveHalo = (micActive && !muted) || speaking
 
   return (
@@ -572,46 +546,49 @@ function VoiceDeskControlBody({
           language={language}
           hotWindowSeconds={hotWindowSeconds}
           subLabel={runningSubLabel}
+          outputMuted={outputMuted}
         />
 
-        {/* Tactile symmetric walkie-talkie control deck */}
+        {/* Phone-call 3-key symmetric control deck: Mute Mic · Call / Hang up · Mute Output */}
         <div className="flex flex-col items-center gap-3">
-          <div className="flex items-center justify-center gap-5">
-            {/* Left symmetric auxiliary button: Mute */}
-            <div className="flex w-11 justify-center">
-              {micActive && (
-                <button
-                  type="button"
-                  onClick={() => setMuted((prev) => !prev)}
-                  aria-label={muted ? t.unmute : t.mute}
-                  title={muted ? t.unmute : t.mute}
-                  data-slot="voice-mute-toggle"
-                  className={cn(
-                    "inline-flex size-11 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    muted
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-500"
-                      : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
-                  )}
-                >
-                  {muted ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
-                </button>
-              )}
+          <div className="flex items-center justify-center gap-6">
+            {/* Left button: Mute microphone (闭麦) */}
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMuted((prev) => !prev)}
+                aria-label={muted ? t.unmuteMic : t.muteMic}
+                aria-pressed={muted}
+                title={muted ? t.unmuteMic : t.muteMic}
+                data-slot="voice-mute-toggle"
+                className={cn(
+                  "inline-flex size-12 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  muted
+                    ? "border-amber-500/45 bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                    : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                )}
+              >
+                {muted ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
+              </button>
+              <span className="text-[11px] text-muted-foreground">
+                {muted ? t.unmuteMic : t.muteMic}
+              </span>
             </div>
 
-            {/* Center hero tactile circular trigger */}
-            <div className="relative flex items-center justify-center">
-              {showLiveHalo && (
-                <span
-                  aria-hidden="true"
-                  style={{ animation: "voice-ring-breathe 2.4s ease-in-out infinite" }}
-                  className="pointer-events-none absolute -inset-2 rounded-full border border-foreground/30"
-                />
-              )}
-              {inputMode === "vad" ? (
+            {/* Center hero button: Start call / Hang up (接通 / 挂断) */}
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="relative flex items-center justify-center">
+                {showLiveHalo && (
+                  <span
+                    aria-hidden="true"
+                    style={{ animation: "voice-ring-breathe 2.4s ease-in-out infinite" }}
+                    className="pointer-events-none absolute -inset-2 rounded-full border border-foreground/30"
+                  />
+                )}
                 <button
                   type="button"
                   onClick={() => void toggleMic()}
-                  aria-label={micActive ? t.stopVad : t.startVad}
+                  aria-label={primaryLabel}
                   data-slot="voice-mic-toggle"
                   className={cn(
                     "relative inline-flex size-[4.5rem] items-center justify-center rounded-full shadow-md transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
@@ -620,70 +597,37 @@ function VoiceDeskControlBody({
                       : "bg-foreground text-background hover:bg-foreground/90",
                   )}
                 >
-                  {micActive ? <SquareIcon className="size-5 fill-current" /> : <MicIcon className="size-6" />}
+                  {micActive ? <PhoneOffIcon className="size-6" /> : <PhoneIcon className="size-6" />}
                 </button>
-              ) : micActive ? (
-                <button
-                  type="button"
-                  onPointerDown={startPttHold}
-                  onPointerUp={stopPttHold}
-                  onPointerLeave={stopPttHold}
-                  onPointerCancel={stopPttHold}
-                  aria-label={pttHolding ? t.releaseToSend : t.holdToTalk}
-                  data-slot="voice-ptt-button"
-                  className={cn(
-                    "relative inline-flex size-[4.5rem] select-none touch-none items-center justify-center rounded-full shadow-md transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
-                    pttHolding
-                      ? "scale-95 bg-foreground text-background ring-4 ring-foreground/20"
-                      : "border border-border bg-secondary text-secondary-foreground hover:bg-accent",
-                  )}
-                >
-                  <MicIcon className="size-6" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void toggleMic()}
-                  aria-label={t.startVad}
-                  data-slot="voice-mic-toggle"
-                  className="relative inline-flex size-[4.5rem] items-center justify-center rounded-full bg-foreground text-background shadow-md transition-all hover:bg-foreground/90 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-                >
-                  <MicIcon className="size-6" />
-                </button>
-              )}
+              </div>
+              <span className="text-xs font-medium tracking-tight text-foreground">
+                {primaryLabel}
+              </span>
             </div>
 
-            {/* Right symmetric auxiliary button: Skip speech (or disconnect in PTT) */}
-            <div className="flex w-11 justify-center">
-              {speaking ? (
-                <button
-                  type="button"
-                  onClick={handleSkipSpeech}
-                  aria-label={t.skipSpeech}
-                  title={t.skipSpeech}
-                  data-slot="voice-skip-speech"
-                  className="inline-flex size-11 items-center justify-center rounded-full border border-border/80 bg-background/70 text-muted-foreground transition-all hover:border-foreground/30 hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <SkipForwardIcon className="size-4" />
-                </button>
-              ) : micActive && inputMode === "ptt" ? (
-                <button
-                  type="button"
-                  onClick={() => void toggleMic()}
-                  aria-label={t.stopVad}
-                  title={t.stopVad}
-                  data-slot="voice-mic-toggle"
-                  className="inline-flex size-11 items-center justify-center rounded-full border border-border/80 bg-background/70 text-muted-foreground transition-all hover:border-destructive/50 hover:text-destructive active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <SquareIcon className="size-3.5 fill-current" />
-                </button>
-              ) : null}
+            {/* Right button: Mute assistant voice output (静音助手输出) */}
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setOutputMuted((prev) => !prev)}
+                aria-label={outputMuted ? t.unmuteOutput : t.muteOutput}
+                aria-pressed={outputMuted}
+                title={outputMuted ? t.unmuteOutput : t.muteOutput}
+                data-slot="voice-output-mute-toggle"
+                className={cn(
+                  "inline-flex size-12 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  outputMuted
+                    ? "border-amber-500/45 bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                    : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                )}
+              >
+                {outputMuted ? <VolumeXIcon className="size-4" /> : <Volume2Icon className="size-4" />}
+              </button>
+              <span className="text-[11px] text-muted-foreground">
+                {outputMuted ? t.outputMutedBadge : t.shortcutMuteOutput}
+              </span>
             </div>
           </div>
-
-          <span className="text-xs font-medium tracking-tight text-foreground">
-            {primaryLabel}
-          </span>
 
           {/* Crisp keycap shortcut row */}
           <div className="hidden flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/80 sm:flex">
@@ -691,25 +635,25 @@ function VoiceDeskControlBody({
               <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
                 Space
               </kbd>
-              <span>{t.shortcutTalk}</span>
+              <span>{t.shortcutCall}</span>
             </span>
             <span className="inline-flex items-center gap-1">
               <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
                 M
               </kbd>
-              <span>{t.shortcutMute}</span>
+              <span>{t.shortcutMuteMic}</span>
             </span>
             <span className="inline-flex items-center gap-1">
               <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
-                Esc
+                S
               </kbd>
-              <span>{t.shortcutSkip}</span>
+              <span>{t.shortcutMuteOutput}</span>
             </span>
           </div>
         </div>
       </div>
 
-      {/* Frameless centered mode pills */}
+      {/* Centered presence mode pill (Solo / Shared room) */}
       <div className="flex flex-wrap items-center justify-center gap-2">
         <div className="inline-flex items-center rounded-full border border-border/70 bg-muted/35 p-0.5">
           <button
@@ -735,35 +679,6 @@ function VoiceDeskControlBody({
             )}
           >
             {t.modeShared}
-          </button>
-        </div>
-
-        <span aria-hidden="true" className="hidden h-3.5 w-px bg-border/70 sm:inline-block" />
-
-        <div className="inline-flex items-center rounded-full border border-border/70 bg-muted/35 p-0.5">
-          <button
-            type="button"
-            onClick={() => saveSettingsMutation.mutate({ input_mode: "vad" })}
-            className={cn(
-              "rounded-full px-3 py-1 text-[11px] font-medium transition-colors",
-              inputMode === "vad"
-                ? "bg-foreground text-background shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {t.inputVad}
-          </button>
-          <button
-            type="button"
-            onClick={() => saveSettingsMutation.mutate({ input_mode: "ptt" })}
-            className={cn(
-              "rounded-full px-3 py-1 text-[11px] font-medium transition-colors",
-              inputMode === "ptt"
-                ? "bg-foreground text-background shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {t.inputPtt}
           </button>
         </div>
       </div>

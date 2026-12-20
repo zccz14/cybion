@@ -25,7 +25,6 @@ const MAX_VOICE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SPEAK_CHARS: usize = 2000;
 const MAX_WAKE_WORDS: usize = 16;
 const DEFAULT_WAKE_WORDS: &[&str] = &["Cybion", "赛比翁"];
-const DEFAULT_ROUTER_REASONING_EFFORT: &str = "none";
 const DEFAULT_FILLER_DECISION_MODEL: &str = "gemini-decision-1";
 const FILLER_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.70;
 const FILLER_DECISION_GRACE_MS: u64 = 200;
@@ -204,16 +203,13 @@ pub(super) struct VoiceEvent {
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct VoiceSettingsView {
-    pub(super) stt_model: String,
     pub(super) effective_stt_model: String,
     pub(super) tts_model: String,
     pub(super) tts_voice: String,
-    pub(super) router_model: String,
     pub(super) effective_router_model: String,
     pub(super) router_reasoning_effort: String,
     pub(super) presence_mode: String,
     pub(super) wake_words: Vec<String>,
-    pub(super) input_mode: String,
     pub(super) master_thread_id: Option<String>,
     pub(super) filler_decision_model: String,
     pub(super) norm_configured: bool,
@@ -225,35 +221,23 @@ pub(super) struct VoiceSettingsView {
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdateVoiceSettingsInput {
     #[serde(default)]
-    pub(super) stt_model: Option<String>,
-    #[serde(default)]
     pub(super) tts_model: Option<String>,
     #[serde(default)]
     pub(super) tts_voice: Option<String>,
     #[serde(default)]
-    pub(super) router_model: Option<String>,
-    #[serde(default)]
-    pub(super) router_reasoning_effort: Option<String>,
-    #[serde(default)]
     pub(super) presence_mode: Option<String>,
     #[serde(default)]
     pub(super) wake_words: Option<Vec<String>>,
-    #[serde(default)]
-    pub(super) input_mode: Option<String>,
     #[serde(default)]
     pub(super) filler_decision_model: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct StoredVoiceSettings {
-    stt_model: String,
     tts_model: String,
     tts_voice: String,
-    router_model: String,
-    router_reasoning_effort: String,
     presence_mode: String,
     wake_words: Vec<String>,
-    input_mode: String,
     master_thread_id: String,
     filler_decision_model: String,
     updated_at: i64,
@@ -262,14 +246,10 @@ struct StoredVoiceSettings {
 impl Default for StoredVoiceSettings {
     fn default() -> Self {
         Self {
-            stt_model: String::new(),
             tts_model: String::new(),
             tts_voice: String::new(),
-            router_model: String::new(),
-            router_reasoning_effort: DEFAULT_ROUTER_REASONING_EFFORT.to_owned(),
             presence_mode: "solo".to_owned(),
             wake_words: DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
-            input_mode: "vad".to_owned(),
             master_thread_id: String::new(),
             filler_decision_model: DEFAULT_FILLER_DECISION_MODEL.to_owned(),
             updated_at: 0,
@@ -280,31 +260,21 @@ impl Default for StoredVoiceSettings {
 fn load_stored_settings(connection: &Connection) -> Result<StoredVoiceSettings, ApiError> {
     let row = connection
         .query_row(
-            "SELECT stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,filler_decision_model,updated_at
+            "SELECT tts_model,tts_voice,presence_mode,wake_words,master_thread_id,filler_decision_model,updated_at
              FROM voice_settings WHERE id=1",
             [],
             |row| {
-                let wake_json: String = row.get(6)?;
+                let wake_json: String = row.get(3)?;
                 let wake_words = serde_json::from_str::<Vec<String>>(&wake_json)
                     .unwrap_or_else(|_| DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect());
-                let raw_effort: String = row.get(4)?;
-                let router_reasoning_effort = if raw_effort.trim().is_empty() {
-                    DEFAULT_ROUTER_REASONING_EFFORT.to_owned()
-                } else {
-                    raw_effort
-                };
                 Ok(StoredVoiceSettings {
-                    stt_model: row.get(0)?,
-                    tts_model: row.get(1)?,
-                    tts_voice: row.get(2)?,
-                    router_model: row.get(3)?,
-                    router_reasoning_effort,
-                    presence_mode: row.get(5)?,
+                    tts_model: row.get(0)?,
+                    tts_voice: row.get(1)?,
+                    presence_mode: row.get(2)?,
                     wake_words,
-                    input_mode: row.get(7)?,
-                    master_thread_id: row.get(8)?,
-                    filler_decision_model: row.get(9)?,
-                    updated_at: row.get(10)?,
+                    master_thread_id: row.get(4)?,
+                    filler_decision_model: row.get(5)?,
+                    updated_at: row.get(6)?,
                 })
             },
         )
@@ -334,29 +304,21 @@ fn persist_stored_settings(
 ) -> Result<(), ApiError> {
     let wake_json = serde_json::to_string(&current.wake_words).map_err(ApiError::internal)?;
     connection.execute(
-        "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,filler_decision_model,updated_at)
-         VALUES(1,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO voice_settings(id,tts_model,tts_voice,presence_mode,wake_words,master_thread_id,filler_decision_model,updated_at)
+         VALUES(1,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
-           stt_model=excluded.stt_model,
            tts_model=excluded.tts_model,
            tts_voice=excluded.tts_voice,
-           router_model=excluded.router_model,
-           router_reasoning_effort=excluded.router_reasoning_effort,
            presence_mode=excluded.presence_mode,
            wake_words=excluded.wake_words,
-           input_mode=excluded.input_mode,
            master_thread_id=excluded.master_thread_id,
            filler_decision_model=excluded.filler_decision_model,
            updated_at=excluded.updated_at",
         params![
-            current.stt_model,
             current.tts_model,
             current.tts_voice,
-            current.router_model,
-            current.router_reasoning_effort,
             current.presence_mode,
             wake_json,
-            current.input_mode,
             current.master_thread_id,
             current.filler_decision_model,
             current.updated_at
@@ -365,36 +327,66 @@ fn persist_stored_settings(
     Ok(())
 }
 
+/// Immediately mirrors changes made to the built-in `voice` Thread preset onto
+/// the currently live Voice Desk master Thread so users do not have to reset
+/// their Voice Desk session to adopt a new model, reasoning effort, or STT model.
+pub(super) fn sync_master_thread_with_preset(
+    connection: &Connection,
+    preset: &ThreadSettings,
+) -> Result<(), ApiError> {
+    let stored = load_stored_settings(connection)?;
+    let Some(master_id) = live_master_thread_id(connection, &stored.master_thread_id)? else {
+        return Ok(());
+    };
+    let manuals_json =
+        serde_json::to_string(&preset.initial_manual_ids).map_err(ApiError::internal)?;
+    connection.execute(
+        "UPDATE threads
+         SET model=?,
+             reasoning_effort=?,
+             audio_transcription_model=?,
+             max_loaded_manuals=?,
+             initial_manual_ids=?,
+             budget_usd_nanos=?,
+             workspace_control=1,
+             preset_name=?,
+             updated_at=?
+         WHERE id=?",
+        params![
+            &preset.model,
+            &preset.reasoning_effort,
+            &preset.audio_transcription_model,
+            preset.max_loaded_manuals,
+            &manuals_json,
+            preset.budget_usd_nanos,
+            VOICE_PRESET_NAME,
+            now(),
+            &master_id
+        ],
+    )?;
+    Ok(())
+}
+
 fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, ApiError> {
     let stored = load_stored_settings(connection)?;
-    let defaults = load_default_preset(connection)?;
+    let voice_preset = load_voice_preset(connection)?;
     let norm_configured = upstreams::has_account(connection)?;
-    let effective_stt_model = if !stored.stt_model.trim().is_empty() {
-        stored.stt_model.trim().to_owned()
-    } else {
-        defaults.audio_transcription_model.unwrap_or_default()
-    };
-    let effective_router_model = if !stored.router_model.trim().is_empty() {
-        stored.router_model.trim().to_owned()
-    } else {
-        defaults.model
-    };
+    let effective_stt_model = voice_preset.audio_transcription_model.unwrap_or_default();
+    let effective_router_model = voice_preset.model;
+    let router_reasoning_effort = voice_preset.reasoning_effort;
     let master_thread_id = live_master_thread_id(connection, &stored.master_thread_id)?;
     let ready = norm_configured
         && !effective_stt_model.is_empty()
         && !stored.tts_model.trim().is_empty()
         && !stored.tts_voice.trim().is_empty();
     Ok(VoiceSettingsView {
-        stt_model: stored.stt_model,
         effective_stt_model,
         tts_model: stored.tts_model,
         tts_voice: stored.tts_voice,
-        router_model: stored.router_model,
         effective_router_model,
-        router_reasoning_effort: stored.router_reasoning_effort,
+        router_reasoning_effort,
         presence_mode: stored.presence_mode,
         wake_words: stored.wake_words,
-        input_mode: stored.input_mode,
         master_thread_id,
         filler_decision_model: stored.filler_decision_model,
         norm_configured,
@@ -458,20 +450,11 @@ pub(super) async fn update_settings(
 ) -> Result<Json<VoiceSettingsView>, ApiError> {
     let view = user_db(&state, &identity.user, true, move |connection| {
         let mut current = load_stored_settings(connection)?;
-        if let Some(value) = input.stt_model {
-            current.stt_model = clean_optional_field(value, "stt_model", 160)?;
-        }
         if let Some(value) = input.tts_model {
             current.tts_model = clean_optional_field(value, "tts_model", 160)?;
         }
         if let Some(value) = input.tts_voice {
             current.tts_voice = clean_optional_field(value, "tts_voice", 160)?;
-        }
-        if let Some(value) = input.router_model {
-            current.router_model = clean_optional_field(value, "router_model", 160)?;
-        }
-        if let Some(value) = input.router_reasoning_effort {
-            current.router_reasoning_effort = reasoning_effort(value.trim().to_owned())?;
         }
         if let Some(value) = input.presence_mode {
             match value.trim() {
@@ -487,34 +470,13 @@ pub(super) async fn update_settings(
         if let Some(words) = input.wake_words {
             current.wake_words = clean_wake_words(words)?;
         }
-        if let Some(value) = input.input_mode {
-            match value.trim() {
-                "vad" => current.input_mode = "vad".to_owned(),
-                "ptt" => current.input_mode = "ptt".to_owned(),
-                _ => return Err(ApiError::bad_request("input_mode must be vad or ptt")),
-            }
-        }
         if let Some(value) = input.filler_decision_model {
             current.filler_decision_model =
                 clean_optional_field(value, "filler_decision_model", 160)?;
         }
         current.updated_at = now();
         persist_stored_settings(connection, &current)?;
-        let view = build_settings_view(connection)?;
-        if let Some(master_id) = view.master_thread_id.as_deref()
-            && !view.effective_router_model.is_empty()
-        {
-            connection.execute(
-                "UPDATE threads SET model=?, reasoning_effort=?, updated_at=? WHERE id=?",
-                params![
-                    &view.effective_router_model,
-                    &view.router_reasoning_effort,
-                    now(),
-                    master_id
-                ],
-            )?;
-        }
-        Ok(view)
+        build_settings_view(connection)
     })
     .await?;
     Ok(Json(view))
@@ -938,8 +900,7 @@ async fn ensure_master_thread(
         let needs_model_sync = !settings.effective_router_model.is_empty()
             && (existing.model != settings.effective_router_model
                 || existing.reasoning_effort != settings.router_reasoning_effort);
-        let needs_stt_sync =
-            desired_stt.is_some() && existing.audio_transcription_model != desired_stt;
+        let needs_stt_sync = existing.audio_transcription_model != desired_stt;
         let needs_wc_sync = !existing.workspace_control;
         if needs_model_sync || needs_stt_sync || needs_wc_sync {
             let target_model = if settings.effective_router_model.is_empty() {
@@ -948,14 +909,12 @@ async fn ensure_master_thread(
                 settings.effective_router_model.clone()
             };
             let target_effort = settings.router_reasoning_effort.clone();
-            let target_stt = desired_stt
-                .clone()
-                .or_else(|| existing.audio_transcription_model.clone());
+            let target_stt = desired_stt.clone();
             let tid = existing.id.clone();
             let _ = user_db(state, user, false, move |connection| {
                 connection.execute(
-                    "UPDATE threads SET model=?, reasoning_effort=?, audio_transcription_model=?, workspace_control=1, updated_at=? WHERE id=?",
-                    params![&target_model, &target_effort, &target_stt, now(), &tid],
+                    "UPDATE threads SET model=?, reasoning_effort=?, audio_transcription_model=?, workspace_control=1, preset_name=?, updated_at=? WHERE id=?",
+                    params![&target_model, &target_effort, &target_stt, VOICE_PRESET_NAME, now(), &tid],
                 )?;
                 Ok(())
             })
@@ -975,29 +934,11 @@ async fn ensure_master_thread(
 
     let is_en = language.is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
     let title = if is_en { "Voice Desk" } else { "语音总控" };
-    let default_manuals = user_db(state, user, false, |connection| {
-        let base = settings_for_new_thread(connection, None)?;
-        let mut ids = base.initial_manual_ids;
-        if !ids.iter().any(|id| id == common_manuals::VOICE_MANUAL_ID)
-            && ids.len() < base.max_loaded_manuals as usize
-        {
-            ids.push(common_manuals::VOICE_MANUAL_ID.to_owned());
-        }
-        Ok(ids)
-    })
-    .await?;
-    let mut create_body = json!({
+    let create_body = json!({
         "title": title,
-        "reasoning_effort": settings.router_reasoning_effort,
+        "preset": VOICE_PRESET_NAME,
         "workspace_control": true,
-        "initial_manual_ids": default_manuals,
     });
-    if !settings.effective_router_model.is_empty() {
-        create_body["model"] = json!(settings.effective_router_model);
-    }
-    if !settings.effective_stt_model.is_empty() {
-        create_body["audio_transcription_model"] = json!(settings.effective_stt_model);
-    }
     let create_input: CreateThreadInput =
         serde_json::from_value(create_body).map_err(ApiError::internal)?;
     let thread = create_thread_for(state, user, create_input, ThreadOrigin::Web).await?;
@@ -1384,7 +1325,7 @@ pub(super) async fn utterance(
     let (transcript, audio_ref, media_type) = if let Some(bytes) = audio_bytes {
         if settings.effective_stt_model.is_empty() {
             return Err(ApiError::conflict(
-                "speech-to-text model must be configured in Voice Desk settings first",
+                "speech-to-text model must be configured in the voice Thread preset first",
             ));
         }
         let reference = objects::put(&state.data_dir, &bytes)?;

@@ -5,16 +5,13 @@ const SILENT_WAV = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAA
 
 async function stubVoiceApi(page: Page, ready = true) {
   let settings = {
-    stt_model: ready ? "qwen-audio-3.0-asr-flash" : "",
     effective_stt_model: ready ? "qwen-audio-3.0-asr-flash" : "",
     tts_model: ready ? "qwen3-tts-flash" : "",
     tts_voice: ready ? "Cherry" : "",
-    router_model: "gpt-5.4-mini",
     effective_router_model: "gpt-5.4-mini",
     router_reasoning_effort: "none",
     presence_mode: "solo",
     wake_words: ["Cybion", "赛比翁"],
-    input_mode: "vad",
     master_thread_id: ready ? "th-master-1" : null,
     filler_decision_model: "gemini-decision-1",
     norm_configured: true,
@@ -23,6 +20,7 @@ async function stubVoiceApi(page: Page, ready = true) {
   }
   const modelQueries: string[] = []
   const savedPayloads: unknown[] = []
+  let speakRequests = 0
 
   let masterThread = ready
     ? {
@@ -68,10 +66,8 @@ async function stubVoiceApi(page: Page, ready = true) {
     settings = {
       ...settings,
       ...body,
-      effective_stt_model: body.stt_model ?? settings.effective_stt_model,
-      router_reasoning_effort: body.router_reasoning_effort ?? settings.router_reasoning_effort,
       ready: Boolean(
-        (body.stt_model ?? settings.effective_stt_model) &&
+        settings.effective_stt_model &&
           (body.tts_model ?? settings.tts_model) &&
           (body.tts_voice ?? settings.tts_voice),
       ),
@@ -81,9 +77,10 @@ async function stubVoiceApi(page: Page, ready = true) {
   await page.route("**/api/voice/interrupt", (route) =>
     route.fulfill({ json: { ok: true, cancelled: true, master_thread_id: settings.master_thread_id } }),
   )
-  await page.route("**/api/voice/speak", (route) =>
-    route.fulfill({ status: 200, contentType: "audio/wav", body: SILENT_WAV }),
-  )
+  await page.route("**/api/voice/speak", (route) => {
+    speakRequests += 1
+    return route.fulfill({ status: 200, contentType: "audio/wav", body: SILENT_WAV })
+  })
   await page.route("**/api/integrations/upstreams/models**", (route) => {
     const url = new URL(route.request().url())
     const kind = url.searchParams.get("kind") ?? ""
@@ -91,11 +88,9 @@ async function stubVoiceApi(page: Page, ready = true) {
     const models =
       kind === "tts"
         ? ["cosyvoice-v3.5-flash", "deepseek-tts", "eleven_v3", "qwen3-tts-flash"]
-        : kind === "sst"
-          ? ["gpt-4o-transcribe", "qwen-audio-3.0-asr-flash", "scribe_v2"]
-          : kind === "decision"
-            ? ["gemini-decision-1", "gpt-6-luna-decision", "jev-1.14"]
-            : ["claude-sonnet-4-6", "gpt-5.4", "gpt-5.4-mini"]
+        : kind === "decision"
+          ? ["gemini-decision-1", "gpt-6-luna-decision", "jev-1.14"]
+          : ["claude-sonnet-4-6", "gpt-5.4", "gpt-5.4-mini"]
     return route.fulfill({
       json: { upstreams: [{ name: "norm.ntnl.io", models, error: null }] },
     })
@@ -117,27 +112,45 @@ async function stubVoiceApi(page: Page, ready = true) {
       json: { model, voices },
     })
   })
-  return { modelQueries, savedPayloads, getMasterResetCount: () => masterResetCount }
+  return {
+    modelQueries,
+    savedPayloads,
+    getMasterResetCount: () => masterResetCount,
+    getSpeakRequests: () => speakRequests,
+  }
 }
 
-test("minimalist walkie-talkie renders single-column controls without chat log, text input, or focus thread board", async ({ page }) => {
+test("phone-call Voice Desk renders 3 symmetric keys without PTT toggle, chat log, or text input", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubVoiceApi(page, true)
   await page.goto("/e2e/voice-desk.html")
 
   await expect(page.locator('[data-slot="voice-level-meter"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-mute-toggle"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-mic-toggle"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-master-thread-bar"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-master-open"]')).toBeVisible()
 
-  // Legacy focus thread board, ambient bar, undo bar, and quick text input must be completely absent
+  // PTT switch and legacy boards must be completely absent
+  await expect(page.getByRole("button", { name: "按住对讲" })).toHaveCount(0)
   await expect(page.locator('[data-slot="voice-thread-board"]')).toHaveCount(0)
-  await expect(page.locator('[data-slot="voice-ambient-bar"]')).toHaveCount(0)
-  await expect(page.locator('[data-slot="voice-pending-bar"]')).toHaveCount(0)
   await expect(page.locator('[data-slot="voice-desk"] input[type="text"], [data-slot="voice-desk"] textarea')).toHaveCount(0)
+
+  // Toggle assistant output mute via button and shortcut S; state persists across reload
+  const outputMuteBtn = page.locator('[data-slot="voice-output-mute-toggle"]')
+  await expect(outputMuteBtn).toHaveAttribute("aria-pressed", "false")
+  await outputMuteBtn.click()
+  await expect(outputMuteBtn).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator('[data-slot="voice-output-muted-badge"]')).toBeVisible()
+
+  await page.reload()
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "true")
+  await page.keyboard.press("s")
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "false")
 })
 
-test("settings dialog uses filtered searchable TTS picker, reasoning effort select, and auto-selects matching voice", async ({ page }) => {
+test("settings dialog shows voice preset summary, filtered searchable TTS/decision pickers, and auto-selects matching voice", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const { modelQueries, savedPayloads } = await stubVoiceApi(page, true)
   await page.goto("/e2e/voice-desk.html")
@@ -146,7 +159,18 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
   const dialog = page.getByRole("dialog", { name: "语音配置" })
   await expect(dialog).toBeVisible()
 
-  await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["sst", "tts", "chat", "decision"]))
+  // Only tts and decision catalogs are fetched (STT and chat models live in the built-in voice preset)
+  await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["tts", "decision"]))
+  expect(modelQueries).not.toContain("sst")
+  expect(modelQueries).not.toContain("chat")
+
+  // Voice preset summary card shows effective model, effort, STT, and direct link to /presets?edit=voice
+  const presetCard = dialog.locator('[data-slot="voice-preset-summary"]')
+  await expect(presetCard).toBeVisible()
+  await expect(presetCard).toContainText("gpt-5.4-mini")
+  await expect(presetCard).toContainText("none")
+  await expect(presetCard).toContainText("qwen-audio-3.0-asr-flash")
+  await expect(presetCard.locator('[data-slot="voice-preset-edit-link"]')).toHaveAttribute("href", "#/presets?edit=voice")
 
   const ttsTrigger = dialog.locator("#voice-tts-select")
   await ttsTrigger.click()
@@ -155,7 +179,6 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
   await expect(listbox).toContainText("qwen3-tts-flash")
   await expect(listbox).toContainText("eleven_v3")
   await expect(listbox).not.toContainText("gpt-5.4")
-  await expect(listbox).not.toContainText("scribe_v2")
 
   const searchInput = page.getByPlaceholder("搜索或输入模型…")
   await searchInput.fill("eleven")
@@ -163,12 +186,6 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
   await listbox.getByRole("option", { name: /eleven_v3/ }).click()
 
   await expect(dialog.locator("#voice-voice-select")).toContainText("Rachel")
-
-  // Verify default reasoning effort is none and can be updated
-  const effortTrigger = dialog.locator("#voice-effort-select")
-  await expect(effortTrigger).toContainText("none")
-  await effortTrigger.click()
-  await page.getByRole("option", { name: /low/ }).click()
 
   // Verify filler decision model defaults to gemini-decision-1 and can be switched
   const decisionTrigger = dialog.locator("#voice-filler-decision-select")
@@ -180,18 +197,22 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
 
   await dialog.getByRole("button", { name: "保存并启用" }).click()
   await expect(dialog).toBeHidden()
-  expect(savedPayloads.at(-1)).toMatchObject({
+  const payload = savedPayloads.at(-1) as Record<string, unknown>
+  expect(payload).toMatchObject({
     tts_model: "eleven_v3",
     tts_voice: "rachel",
-    router_reasoning_effort: "low",
     filler_decision_model: "jev-1.14",
   })
+  expect(payload).not.toHaveProperty("stt_model")
+  expect(payload).not.toHaveProperty("router_model")
+  expect(payload).not.toHaveProperty("router_reasoning_effort")
+  expect(payload).not.toHaveProperty("input_mode")
 })
 
-test("global Voice Desk replaces hosted header pill, opens modal, persists across page navigation, and jumps cleanly to master thread", async ({ page }) => {
+test("global Voice Desk replaces hosted header pill, opens modal, persists output mute without firing TTS, and jumps cleanly to master thread", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubWorkspace(page, { language: "zh", theme: "light" })
-  const { savedPayloads, getMasterResetCount } = await stubVoiceApi(page, true)
+  const { savedPayloads, getMasterResetCount, getSpeakRequests } = await stubVoiceApi(page, true)
 
   let sseRequests = 0
   await page.route("**/api/voice/events", (route) => {
@@ -211,7 +232,6 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists acros
   await expect(headerTrigger).toContainText("语音总控")
   await expect(page.getByText("托管工作区")).toHaveCount(0)
   await expect(page.locator('a[href="#/voice"]')).toHaveCount(0)
-  // Idle economy invariant: before opening modal or enabling always-on, SSE is not opened
   expect(sseRequests).toBe(0)
 
   // Open global modal from header
@@ -221,14 +241,23 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists acros
   await expect(modal.locator('[data-slot="voice-master-thread-bar"]')).toContainText("语音总控")
   await expect(modal.locator("input, textarea")).toHaveCount(0)
 
+  // Mute assistant output and verify header shows muted icon and no further TTS requests fire
+  await modal.locator('[data-slot="voice-output-mute-toggle"]').click()
+  await expect(modal.locator('[data-slot="voice-output-muted-badge"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-header-output-muted-icon"]')).toBeVisible()
+  const speakCountAfterMute = getSpeakRequests()
+  await page.waitForTimeout(150)
+  expect(getSpeakRequests()).toBe(speakCountAfterMute)
+
   // Enable always-on background persistence
   const alwaysOnToggle = modal.locator('[data-slot="voice-always-on-toggle"]')
   await alwaysOnToggle.click()
   await expect(alwaysOnToggle).toHaveAttribute("aria-pressed", "true")
 
-  // Switch to inline settings tab (no nested dialog), update reasoning effort, and verify backchannel filler toggle
+  // Switch to inline settings tab, verify voice preset card & backchannel filler toggle, save wake words
   await modal.locator('[data-slot="voice-tab-settings"]').click()
   await expect(modal.locator('[data-slot="voice-settings-panel"]')).toBeVisible()
+  await expect(modal.locator('[data-slot="voice-preset-summary"]')).toBeVisible()
   const fillersCard = modal.locator('[data-slot="voice-fillers-setting"]')
   await expect(fillersCard).toBeVisible()
   const fillersToggle = modal.locator('[data-slot="voice-fillers-toggle"]')
@@ -237,11 +266,10 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists acros
   await expect(fillersToggle).toHaveAttribute("aria-pressed", "false")
   await expect(fillersCard).toContainText("已关闭")
 
-  await modal.locator("#voice-effort-select").click()
-  await page.getByRole("option", { name: /medium/ }).click()
+  await modal.locator("#voice-wake-words").fill("Cybion, 助手")
   await modal.getByRole("button", { name: "保存并启用" }).click()
   await expect(modal.locator('[data-slot="voice-desk"]')).toBeVisible()
-  expect(savedPayloads.at(-1)).toMatchObject({ router_reasoning_effort: "medium" })
+  expect(savedPayloads.at(-1)).toMatchObject({ wake_words: ["Cybion", "助手"] })
 
   // Reset master thread starts a fresh session
   await modal.locator('[data-slot="voice-master-reset"]').click()
@@ -323,7 +351,7 @@ test("global Voice Desk modal stays inside viewport with clickable close button 
   }
 })
 
-test("Voice Settings 2-column grid truncates long voice names without overlapping adjacent columns", async ({ page }) => {
+test("Voice Settings 2-column grid truncates long TTS & voice names without overlapping adjacent columns", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubWorkspace(page, { language: "zh", theme: "dark" })
   await stubVoiceApi(page, true)
@@ -354,14 +382,13 @@ test("Voice Settings 2-column grid truncates long voice names without overlappin
   await expect(modal.locator("#voice-voice-select")).toContainText("Xiaoyi - Chinese (Mainland)")
 
   const modalBox = (await modal.boundingBox())!
+  const ttsBox = (await modal.locator("#voice-tts-select").boundingBox())!
   const voiceBox = (await modal.locator("#voice-voice-select").boundingBox())!
-  const routerBox = (await modal.locator("#voice-router-select").boundingBox())!
   const testVoiceBtn = modal.getByRole("button", { name: "试听音色" })
   const testVoiceBox = (await testVoiceBtn.boundingBox())!
-  const routerLabelBox = (await modal.locator('label[for="voice-router-select"]').boundingBox())!
 
-  // Left column controls must never overlap the right column or overflow the modal
-  expect(voiceBox.x + voiceBox.width).toBeLessThanOrEqual(routerBox.x - 4)
-  expect(testVoiceBox.x + testVoiceBox.width).toBeLessThanOrEqual(routerLabelBox.x - 4)
-  expect(routerBox.x + routerBox.width).toBeLessThanOrEqual(modalBox.x + modalBox.width)
+  // Left TTS column and right Voice column must stay strictly separated and inside modal
+  expect(ttsBox.x + ttsBox.width).toBeLessThanOrEqual(voiceBox.x - 4)
+  expect(voiceBox.x + voiceBox.width).toBeLessThanOrEqual(modalBox.x + modalBox.width)
+  expect(testVoiceBox.x + testVoiceBox.width).toBeLessThanOrEqual(modalBox.x + modalBox.width)
 })
