@@ -1549,7 +1549,6 @@ fn app(state: AppState) -> Router {
             "/api/voice/utterance",
             post(voice::utterance).layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
         )
-        .route("/api/voice/dispatch", post(voice::dispatch))
         .route("/api/voice/master/reset", post(voice::reset_master_thread))
         .route("/api/voice/interrupt", post(voice::interrupt_master_thread))
         .route(

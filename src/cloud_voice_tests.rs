@@ -55,20 +55,6 @@ fn voice_wake_word_matching_is_case_insensitive() {
     assert!(!voice::matches_wake_word("中午我们去吃拉面吧", &words));
 }
 
-#[test]
-fn voice_router_parser_extracts_fenced_json_and_fills_defaults() {
-    let fenced = "```json\n{\"action\":\"append_input\",\"reply\":\"好的，发给当前线程。\"}\n```";
-    let parsed = voice::parse_router_decision(fenced, "继续跑测试", Some("thread-1"));
-    assert_eq!(parsed.action, "append_input");
-    assert_eq!(parsed.thread_id.as_deref(), Some("thread-1"));
-    assert_eq!(parsed.prompt.as_deref(), Some("继续跑测试"));
-    assert_eq!(parsed.reply, "好的，发给当前线程。");
-
-    let fallback = voice::parse_router_decision("一切正常，没有运行中的线程。", "状态", None);
-    assert_eq!(fallback.action, "answer_directly");
-    assert!(fallback.reply.contains("一切正常"));
-}
-
 #[tokio::test]
 async fn voice_settings_crud_and_readiness_work() {
     let (_root, state) = test_state();

@@ -682,7 +682,6 @@ pub(super) struct VoiceThreadSummary {
 pub(super) struct VoiceDeskStateView {
     pub(super) settings: VoiceSettingsView,
     pub(super) master_thread: Option<VoiceThreadSummary>,
-    pub(super) threads: Vec<VoiceThreadSummary>,
 }
 
 fn load_single_voice_thread(
@@ -726,52 +725,6 @@ fn load_single_voice_thread(
         latest_preview,
         updated_at,
     }))
-}
-
-fn load_voice_threads(
-    connection: &Connection,
-    limit: usize,
-) -> Result<Vec<VoiceThreadSummary>, ApiError> {
-    let mut statement = connection.prepare(
-        "SELECT id, title, status, blocked, updated_at
-         FROM threads
-         WHERE archived_at IS NULL
-         ORDER BY updated_at DESC
-         LIMIT ?",
-    )?;
-    let rows = statement
-        .query_map([limit as i64], |row| {
-            let id: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            let status: String = row.get(2)?;
-            let blocked: bool = row.get::<_, i64>(3)? != 0;
-            let updated_at: i64 = row.get(4)?;
-            Ok((id, title, status, blocked, updated_at))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for (id, title, status, blocked, updated_at) in rows {
-        let display_status = if status == "running" {
-            "running".to_owned()
-        } else if blocked {
-            "blocked".to_owned()
-        } else {
-            status.clone()
-        };
-        let latest_preview = latest_thread_preview(connection, &id)?;
-        out.push(VoiceThreadSummary {
-            id,
-            title,
-            status,
-            display_status,
-            blocked,
-            running_summary: None,
-            latest_preview,
-            updated_at,
-        });
-    }
-    Ok(out)
 }
 
 fn latest_thread_preview(connection: &Connection, thread_id: &str) -> Result<String, ApiError> {
@@ -827,17 +780,15 @@ pub(super) async fn desk_state(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
 ) -> Result<Json<VoiceDeskStateView>, ApiError> {
-    let (settings, mut master_thread, mut threads) =
-        user_db(&state, &identity.user, true, |connection| {
-            let settings = build_settings_view(connection)?;
-            let master = match settings.master_thread_id.as_deref() {
-                Some(id) => load_single_voice_thread(connection, id)?,
-                None => None,
-            };
-            let threads = load_voice_threads(connection, 20)?;
-            Ok((settings, master, threads))
-        })
-        .await?;
+    let (settings, mut master_thread) = user_db(&state, &identity.user, true, |connection| {
+        let settings = build_settings_view(connection)?;
+        let master = match settings.master_thread_id.as_deref() {
+            Some(id) => load_single_voice_thread(connection, id)?,
+            None => None,
+        };
+        Ok((settings, master))
+    })
+    .await?;
     if let Some(master_id) = settings.master_thread_id.as_deref() {
         state.voice.set_master_thread(&identity.user.id, master_id);
     }
@@ -847,15 +798,9 @@ pub(super) async fn desk_state(
     {
         master.running_summary = Some(phase_label(*phase).to_owned());
     }
-    for thread in &mut threads {
-        if let Some((phase, _since)) = phases.get(&(identity.user.id.clone(), thread.id.clone())) {
-            thread.running_summary = Some(phase_label(*phase).to_owned());
-        }
-    }
     Ok(Json(VoiceDeskStateView {
         settings,
         master_thread,
-        threads,
     }))
 }
 
@@ -1288,11 +1233,9 @@ pub(super) async fn utterance(
     let mut audio_bytes: Option<Vec<u8>> = None;
     let mut audio_media_type = "audio/webm".to_owned();
     let mut text_input: Option<String> = None;
-    let mut focus_thread_id: Option<String> = None;
     let mut presence_override: Option<String> = None;
     let mut hot_window_active = false;
     let mut language: Option<String> = None;
-    let mut auto_dispatch = false;
     let mut was_interrupting = false;
     let mut interrupted_spoken: Option<String> = None;
     let mut interrupted_unspoken: Option<String> = None;
@@ -1336,13 +1279,6 @@ pub(super) async fn utterance(
                     text_input = Some(trimmed.to_owned());
                 }
             }
-            "focus_thread_id" => {
-                let value = field.text().await.unwrap_or_default();
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    focus_thread_id = Some(trimmed.to_owned());
-                }
-            }
             "presence_mode" => {
                 let value = field.text().await.unwrap_or_default();
                 let trimmed = value.trim();
@@ -1360,10 +1296,6 @@ pub(super) async fn utterance(
                 if !trimmed.is_empty() {
                     language = Some(trimmed.to_owned());
                 }
-            }
-            "auto_dispatch" => {
-                let value = field.text().await.unwrap_or_default();
-                auto_dispatch = matches!(value.trim(), "1" | "true" | "yes");
             }
             "was_interrupting" => {
                 let value = field.text().await.unwrap_or_default();
@@ -1387,11 +1319,10 @@ pub(super) async fn utterance(
         }
     }
 
-    let (settings, upstream, threads) = user_db(&state, &identity.user, true, |connection| {
+    let (settings, upstream) = user_db(&state, &identity.user, true, |connection| {
         Ok((
             build_settings_view(connection)?,
             upstreams::account(connection)?,
-            load_voice_threads(connection, 15)?,
         ))
     })
     .await?;
@@ -1549,23 +1480,8 @@ pub(super) async fn utterance(
         }));
     }
 
-    // Silence unused-variable warning on legacy auto_dispatch multipart flag while
-    // keeping multipart compatibility with existing clients.
-    let _ = auto_dispatch;
-
     let (master_thread, _updated_settings) =
         ensure_master_thread(&state, &identity.user, language.as_deref(), false).await?;
-
-    if let Some(focus_id) = focus_thread_id.as_deref()
-        && focus_id != master_thread.id
-        && let Some(focused) = threads.iter().find(|t| t.id == focus_id)
-    {
-        let note = format!(
-            "[用户当前聚焦线程] 《{}》(id: {}, 状态: {})",
-            focused.title, focused.id, focused.display_status
-        );
-        append_master_context(&state, &identity.user, &note).await;
-    }
 
     if was_interrupting && (interrupted_spoken.is_some() || interrupted_unspoken.is_some()) {
         let spoken = interrupted_spoken.as_deref().unwrap_or("");
@@ -1623,38 +1539,6 @@ pub(super) async fn utterance(
     }))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DispatchInput {
-    pub(super) action: String,
-    #[serde(default)]
-    pub(super) thread_id: Option<String>,
-    #[serde(default)]
-    pub(super) title: Option<String>,
-    #[serde(default)]
-    pub(super) prompt: Option<String>,
-    #[serde(default)]
-    pub(super) audio_ref: Option<String>,
-    #[serde(default)]
-    pub(super) media_type: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct DispatchView {
-    pub(super) ok: bool,
-    pub(super) action: String,
-    pub(super) thread_id: String,
-    pub(super) title: String,
-}
-
-pub(super) async fn dispatch(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<Caller>,
-    Json(input): Json<DispatchInput>,
-) -> Result<Json<DispatchView>, ApiError> {
-    Ok(Json(execute_dispatch(&state, &identity.user, input).await?))
-}
-
 fn build_voice_input_payload(
     prompt: &str,
     audio_ref: Option<&str>,
@@ -1683,86 +1567,6 @@ fn build_voice_input_payload(
         }))
     } else {
         Ok(json!({ "role": "user", "content": text }))
-    }
-}
-
-async fn execute_dispatch(
-    state: &AppState,
-    user: &User,
-    input: DispatchInput,
-) -> Result<DispatchView, ApiError> {
-    match input.action.as_str() {
-        "start_thread" => {
-            let prompt = input
-                .prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| ApiError::bad_request("prompt is required for start_thread"))?
-                .to_owned();
-            let create_input: CreateThreadInput = serde_json::from_value(json!({
-                "title": input.title.filter(|value| !value.trim().is_empty())
-            }))
-            .map_err(ApiError::internal)?;
-            let thread = create_thread_for(state, user, create_input, ThreadOrigin::Web).await?;
-            let payload = build_voice_input_payload(
-                &prompt,
-                input.audio_ref.as_deref(),
-                input.media_type.as_deref(),
-            )?;
-            enqueue_request(state.clone(), user.clone(), thread.id.clone(), payload).await?;
-            Ok(DispatchView {
-                ok: true,
-                action: "start_thread".to_owned(),
-                thread_id: thread.id,
-                title: thread.title,
-            })
-        }
-        "append_input" => {
-            let id = input
-                .thread_id
-                .as_deref()
-                .ok_or_else(|| ApiError::bad_request("thread_id is required for append_input"))?;
-            let id = thread_id(id)?;
-            let prompt = input
-                .prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| ApiError::bad_request("prompt is required for append_input"))?
-                .to_owned();
-            let thread = read_thread_for(state, user, id.clone()).await?;
-            ensure_thread_upstream(state, user, &id).await?;
-            let payload = build_voice_input_payload(
-                &prompt,
-                input.audio_ref.as_deref(),
-                input.media_type.as_deref(),
-            )?;
-            enqueue_request(state.clone(), user.clone(), id.clone(), payload).await?;
-            Ok(DispatchView {
-                ok: true,
-                action: "append_input".to_owned(),
-                thread_id: id,
-                title: thread.title,
-            })
-        }
-        "cancel" => {
-            let id = input
-                .thread_id
-                .as_deref()
-                .ok_or_else(|| ApiError::bad_request("thread_id is required for cancel"))?;
-            let id = thread_id(id)?;
-            let thread = thread_controls::cancel_for(state, user, id.clone()).await?;
-            Ok(DispatchView {
-                ok: true,
-                action: "cancel".to_owned(),
-                thread_id: id,
-                title: thread.title,
-            })
-        }
-        other => Err(ApiError::bad_request(format!(
-            "unsupported voice dispatch action: {other}"
-        ))),
     }
 }
 
@@ -1814,153 +1618,6 @@ async fn lightweight_responses_text(
     response_text(&body)
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| ApiError::unavailable("voice router upstream returned empty text"))
-}
-
-#[allow(dead_code, clippy::too_many_arguments)]
-async fn call_voice_router(
-    state: &AppState,
-    upstream: &Upstream,
-    model: &str,
-    reasoning_effort: &str,
-    transcript: &str,
-    focus_thread_id: Option<&str>,
-    presence_mode: &str,
-    threads: &[VoiceThreadSummary],
-    language: Option<&str>,
-) -> Result<RouterDecision, ApiError> {
-    let lang_hint = match language {
-        Some(l) if l.starts_with("en") => "English",
-        Some(l) if l.starts_with("zh") => "Chinese",
-        _ => "match the user's spoken language",
-    };
-    let board: Vec<Value> = threads
-        .iter()
-        .map(|thread| {
-            json!({
-                "id": thread.id,
-                "title": thread.title,
-                "status": thread.display_status,
-                "blocked": thread.blocked,
-                "preview": thread.latest_preview,
-            })
-        })
-        .collect();
-    let system_prompt = format!(
-        "You are Cybion Voice Router, the low-latency spoken front-desk for an AI agent workbench.\n\
-         Decide how to route one spoken user utterance and reply in 1 crisp spoken sentence ({lang_hint}, no Markdown, no bullet points).\n\
-         Return STRICT JSON ONLY with these fields:\n\
-         {{\"action\":\"append_input|start_thread|answer_directly|control|clarify|ignore_ambient\",\
-         \"thread_id\":string|null,\"control_op\":\"cancel|focus|brief_status\"|null,\
-         \"title\":string|null,\"prompt\":string|null,\"reply\":string,\
-         \"confirm_required\":boolean,\"ambient_reason\":string|null}}\n\
-         Rules:\n\
-         1. If the utterance is clearly third-party bystander chatter, TV/media playback, or side conversation not addressed to Cybion, return action=\"ignore_ambient\" with empty reply and short ambient_reason.\n\
-         2. If the user asks about current threads/status (e.g. 'what is running', 'status'), answer directly from the thread board with action=\"answer_directly\".\n\
-         3. If the user refers to an existing thread (or continues the focus_thread_id), return action=\"append_input\" with that thread_id and cleaned prompt.\n\
-         4. If the user gives a new task unrelated to existing threads, return action=\"start_thread\" with a concise title (<=20 chars) and cleaned prompt.\n\
-         5. If the user asks to stop/cancel a running thread, return action=\"control\" with control_op=\"cancel\" and thread_id.\n\
-         6. If ambiguous between two threads, return action=\"clarify\" and ask one brief spoken question.\n\
-         7. Set confirm_required=true ONLY for destructive/irreversible actions (delete, deploy production, send money, cancel critical task).\n\
-         8. Keep reply under 45 Chinese characters or 25 English words so TTS speaks immediately."
-    );
-    let user_prompt = serde_json::to_string(&json!({
-        "presence_mode": presence_mode,
-        "focus_thread_id": focus_thread_id,
-        "threads": board,
-        "transcript": transcript,
-    }))
-    .map_err(ApiError::internal)?;
-
-    match lightweight_responses_text(
-        state,
-        upstream,
-        model,
-        reasoning_effort,
-        &system_prompt,
-        &user_prompt,
-    )
-    .await
-    {
-        Ok(raw) => Ok(parse_router_decision(&raw, transcript, focus_thread_id)),
-        Err(error) => {
-            tracing::warn!(error = %error.message, "voice router call failed; falling back to focus/new thread");
-            if let Some(focus) = focus_thread_id.filter(|id| threads.iter().any(|t| t.id == *id)) {
-                Ok(RouterDecision {
-                    action: "append_input".to_owned(),
-                    thread_id: Some(focus.to_owned()),
-                    control_op: None,
-                    title: None,
-                    prompt: Some(transcript.to_owned()),
-                    reply: "收到，正在发给当前焦点线程。".to_owned(),
-                    confirm_required: false,
-                    ambient_reason: None,
-                })
-            } else {
-                Ok(RouterDecision {
-                    action: "start_thread".to_owned(),
-                    thread_id: None,
-                    control_op: None,
-                    title: Some(truncate_chars(transcript, 24)),
-                    prompt: Some(transcript.to_owned()),
-                    reply: "收到，正在为你新建线程处理。".to_owned(),
-                    confirm_required: false,
-                    ambient_reason: None,
-                })
-            }
-        }
-    }
-}
-
-pub(super) fn parse_router_decision(
-    raw: &str,
-    transcript: &str,
-    focus_thread_id: Option<&str>,
-) -> RouterDecision {
-    let trimmed = raw.trim();
-    let candidate = extract_json_object(trimmed).unwrap_or(trimmed);
-    if let Ok(mut decision) = serde_json::from_str::<RouterDecision>(candidate) {
-        let valid_action = matches!(
-            decision.action.as_str(),
-            "append_input"
-                | "start_thread"
-                | "answer_directly"
-                | "control"
-                | "clarify"
-                | "ignore_ambient"
-        );
-        if valid_action {
-            if decision.action == "append_input" && decision.thread_id.is_none() {
-                decision.thread_id = focus_thread_id.map(str::to_owned);
-            }
-            if matches!(decision.action.as_str(), "append_input" | "start_thread")
-                && decision
-                    .prompt
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .is_empty()
-            {
-                decision.prompt = Some(transcript.to_owned());
-            }
-            return decision;
-        }
-    }
-    RouterDecision {
-        action: "answer_directly".to_owned(),
-        thread_id: focus_thread_id.map(str::to_owned),
-        control_op: None,
-        title: None,
-        prompt: None,
-        reply: truncate_chars(&strip_markdown_for_speech(trimmed), 140),
-        confirm_required: false,
-        ambient_reason: None,
-    }
-}
-
-fn extract_json_object(text: &str) -> Option<&str> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    (end >= start).then_some(&text[start..=end])
 }
 
 /// Real-time sentence-splitting SSE emitter attached to the Voice Master Thread

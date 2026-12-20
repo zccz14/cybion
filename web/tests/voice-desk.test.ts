@@ -7,18 +7,11 @@ import {
   isAutoplayBlockedError,
 } from "../src/lib/voice-audio.ts"
 import {
-  appendAmbient,
-  appendTimeline,
   createSnrGateState,
   dequeueNextBriefing,
   effectivePriority,
   enqueueBriefing,
   filterVoiceOptions,
-  isConfirmCommand,
-  isUndoCommand,
-  MAX_AMBIENT_ITEMS,
-  MAX_TIMELINE_ITEMS,
-  sortVoiceThreads,
   stepSnrGate,
   VAD_BARGE_CONFIRM_VOICED_FRAMES,
   VAD_BARGE_ENTER_FRAMES,
@@ -37,22 +30,22 @@ import {
   warmVoiceFillers,
 } from "../src/lib/voice-fillers.ts"
 
-test("priority escalation promotes focused thread P2 briefings to P1", () => {
+test("priority escalation promotes blocked briefings and alerts to P1 without focus-thread state", () => {
   assert.equal(
-    effectivePriority({ priority: "P2", thread_id: "t1", blocked: false, event_type: "briefing" }, "t1"),
-    "P1",
-  )
-  assert.equal(
-    effectivePriority({ priority: "P2", thread_id: "t2", blocked: false, event_type: "briefing" }, "t1"),
+    effectivePriority({ priority: "P2", thread_id: "t1", blocked: false, event_type: "briefing" }),
     "P2",
   )
   assert.equal(
-    effectivePriority({ priority: "P2", thread_id: "t2", blocked: true, event_type: "briefing" }, "t1"),
+    effectivePriority({ priority: "P2", thread_id: "t2", blocked: true, event_type: "briefing" }),
     "P1",
   )
   assert.equal(
-    effectivePriority({ priority: "P2", thread_id: null, blocked: false, event_type: "alert" }, "t1"),
+    effectivePriority({ priority: "P2", thread_id: null, blocked: false, event_type: "alert" }),
     "P1",
+  )
+  assert.equal(
+    effectivePriority({ priority: "P0", thread_id: "t1", blocked: false, event_type: "briefing" }),
+    "P0",
   )
 })
 
@@ -93,36 +86,6 @@ test("briefing arbitration orders P0 > P1 > P2 and coalesces >=2 P2 items", () =
   assert.equal(second.item?.priority, "P2")
   assert.match(second.item?.summary ?? "", /2 个后台线程/)
   assert.equal(second.rest.length, 0)
-})
-
-test("timeline and ambient buffers enforce bounded rendering caps", () => {
-  let timeline = [] as Parameters<typeof appendTimeline>[0]
-  for (let i = 0; i < MAX_TIMELINE_ITEMS + 10; i += 1) {
-    timeline = appendTimeline(timeline, {
-      id: `item-${i}`,
-      role: "user",
-      priority: "P0",
-      threadId: null,
-      threadTitle: null,
-      text: `msg ${i}`,
-      sentences: [],
-      createdAt: i,
-    })
-  }
-  assert.equal(timeline.length, MAX_TIMELINE_ITEMS)
-  assert.equal(timeline[0].id, "item-10")
-
-  let ambient = [] as Parameters<typeof appendAmbient>[0]
-  for (let i = 0; i < MAX_AMBIENT_ITEMS + 5; i += 1) {
-    ambient = appendAmbient(ambient, {
-      id: `a-${i}`,
-      transcript: `noise ${i}`,
-      reason: "ambient",
-      createdAt: i,
-    })
-  }
-  assert.equal(ambient.length, MAX_AMBIENT_ITEMS)
-  assert.equal(ambient[0].id, `a-${MAX_AMBIENT_ITEMS + 4}`)
 })
 
 test("two-stage soft barge-in requires higher threshold, emits speech_start at 200ms and barge_in_confirm at 350ms", () => {
@@ -265,23 +228,7 @@ test("downsampleFloat32 and encodeMonoPcmWav produce valid 16kHz PCM WAV headers
   assert.equal(view.getUint16(34, true), 16)
 })
 
-test("voice thread sorting pins blocked then running then recent", () => {
-  const sorted = sortVoiceThreads([
-    { id: "idle", title: "Idle", status: "idle", display_status: "idle", blocked: false, running_summary: null, latest_preview: "", updated_at: 300 },
-    { id: "run", title: "Run", status: "running", display_status: "running", blocked: false, running_summary: "inference", latest_preview: "", updated_at: 100 },
-    { id: "blk", title: "Blocked", status: "idle", display_status: "blocked", blocked: true, running_summary: null, latest_preview: "", updated_at: 50 },
-  ])
-  assert.deepEqual(sorted.map((t) => t.id), ["blk", "run", "idle"])
-})
-
-test("undo, confirm helpers and EN/ZH flat copy stay complete", () => {
-  assert.equal(isUndoCommand("算了"), true)
-  assert.equal(isUndoCommand("cancel!"), true)
-  assert.equal(isUndoCommand("继续跑吧"), false)
-  assert.equal(isConfirmCommand("确认"), true)
-  assert.equal(isConfirmCommand("yes"), true)
-  assert.equal(isConfirmCommand("别发了"), false)
-
+test("EN/ZH flat voice copy stays complete and symmetric", () => {
   const enKeys = Object.keys(voiceCopy("en")).sort()
   const zhKeys = Object.keys(voiceCopy("zh")).sort()
   assert.deepEqual(enKeys, zhKeys)
@@ -312,7 +259,7 @@ test("filterVoiceOptions matches multi-token queries across value, label, and no
   assert.deepEqual(filterVoiceOptions(sample, "nonexistent"), [])
 })
 
-test("global Voice Desk mounts in AppShell headerSlot, preserves /voice redirect, and enforces iOS/barge-in/mobile invariants", () => {
+test("global Voice Desk enforces minimalist walkie-talkie architecture, idle economy, and iOS/barge-in/mobile invariants", () => {
   const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8")
   const runtime = readFileSync(new URL("../src/components/voice-desk-runtime.tsx", import.meta.url), "utf8")
   const audio = readFileSync(new URL("../src/lib/voice-audio.ts", import.meta.url), "utf8")
@@ -322,6 +269,15 @@ test("global Voice Desk mounts in AppShell headerSlot, preserves /voice redirect
   assert.match(main, /<VoiceDeskProvider[\s\S]*?<AppLayout[\s\S]*?headerSlot=\{<VoiceDeskHeaderControl \/>\}/)
   assert.doesNotMatch(main, /to: "\/voice"/)
   assert.match(main, /path="\/voice" element=\{<VoiceDeskRouteRedirect \/>\}/)
+
+  // Minimalist walkie-talkie contract: no legacy focus-thread board, chat log, text input, or /api/voice/dispatch
+  assert.doesNotMatch(panels, /VoiceThreadBoard/)
+  assert.doesNotMatch(desk, /VoiceThreadBoard/)
+  assert.doesNotMatch(desk, /voice-quick-input/)
+  assert.doesNotMatch(desk, /voice-pending-bar/)
+  assert.doesNotMatch(desk, /voice-ambient-bar/)
+  assert.doesNotMatch(runtime, /\/api\/voice\/dispatch/)
+  assert.doesNotMatch(runtime, /focusThreadId/)
 
   // Idle economy invariant: global SSE only connects when alwaysOn, micActive, or modalOpen
   assert.match(runtime, /const isLiveInterested = !globalMode \|\| alwaysOn \|\| micActive \|\| modalOpen/)
@@ -402,7 +358,6 @@ test("backchannel filler engine caches by voice profile, avoids repeats, and war
   assert.equal(fetched.length, 0)
   clearMemoryFillerCacheForTests()
 })
-
 
 test("isAutoplayBlockedError matches browser/iOS autoplay policy rejections only", () => {
   const domErr = Object.assign(new Error("The request is not allowed by the user agent or the platform in the current context."), {
