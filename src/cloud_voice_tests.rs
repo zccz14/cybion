@@ -752,3 +752,153 @@ async fn voice_utterance_silently_handles_upstream_asr_no_words_rejection() {
     server.abort();
     upstream_server.abort();
 }
+
+#[tokio::test]
+async fn voice_utterance_transcribes_once_and_sends_pure_audio_without_duplicate_text() {
+    let stt_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured_responses = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let stt_calls_for_route = Arc::clone(&stt_calls);
+    let captured_for_route = Arc::clone(&captured_responses);
+
+    let fake_upstream = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(move || {
+                let stt_calls_for_route = Arc::clone(&stt_calls_for_route);
+                async move {
+                    stt_calls_for_route.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({ "text": "检查一下生产服务是否正常" }))
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let captured_for_route = Arc::clone(&captured_for_route);
+                async move {
+                    captured_for_route.lock().await.push(body);
+                    let sse = concat!(
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-voice-once\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"生产服务一切正常。\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8,\"total_tokens\":18}}}\n\n",
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                }
+            }),
+        );
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_server = tokio::spawn(async move {
+        axum::serve(upstream_listener, fake_upstream).await.unwrap();
+    });
+
+    let (_root, state) = test_state();
+    let user = User {
+        id: "voice-single-stt-user".to_owned(),
+        path: state.data_dir.join("voice-single-stt-user.db"),
+    };
+    let app = Router::new()
+        .route("/api/voice/settings", put(voice::update_settings))
+        .route("/api/voice/utterance", post(voice::utterance))
+        .layer(identity(&user))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    insert_upstream_with_key(
+        &state,
+        &user,
+        "norm",
+        &format!("http://{upstream_addr}/v1"),
+        "sk-single-stt",
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let settings_resp = client
+        .put(format!("http://{address}/api/voice/settings"))
+        .json(&json!({
+            "stt_model": "qwen-asr",
+            "tts_model": "qwen-tts",
+            "tts_voice": "Cherry",
+            "router_model": "gpt-5.4-mini",
+            "router_reasoning_effort": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settings_resp.status(), reqwest::StatusCode::OK);
+
+    let wav_part = reqwest::multipart::Part::bytes(b"RIFF\x24\x00\x00\x00WAVEfmt-once".to_vec())
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let form = reqwest::multipart::Form::new()
+        .part("audio", wav_part)
+        .text("was_interrupting", "false")
+        .text("language", "zh");
+    let resp = client
+        .post(format!("http://{address}/api/voice/utterance"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["decision"]["action"], "master_thread");
+    let master_id = body["master_thread_id"].as_str().unwrap().to_owned();
+
+    // Wait until the Voice Master Thread turn finishes completely.
+    for _ in 0..100 {
+        let t = read_thread_for(&state, &user, master_id.clone())
+            .await
+            .unwrap();
+        if t.status != "running" {
+            assert_eq!(
+                t.audio_transcription_model.as_deref(),
+                Some("qwen-asr"),
+                "Voice Master Thread must sync audio_transcription_model from Voice Desk STT setting"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Strictly 1 STT call across both ingress gate and background master thread execution.
+    assert_eq!(
+        stt_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "utterance + master thread must never call STT twice for the same clip"
+    );
+
+    // Stored input record has ONLY the single input_audio part (no duplicate input_text).
+    let history = history_for(&state, &user, master_id.clone(), 0)
+        .await
+        .unwrap();
+    let input_record = history
+        .iter()
+        .find(|record| record.kind == "input")
+        .expect("master thread must store user input record");
+    let parts = input_record.payload["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["type"], "input_audio");
+    assert_eq!(parts[0]["transcript"], "检查一下生产服务是否正常");
+
+    // Upstream /v1/responses request contains the transcript exactly ONCE (not duplicated).
+    let responses = captured_responses.lock().await;
+    assert_eq!(responses.len(), 1);
+    let serialized = responses[0]["input"].to_string();
+    assert_eq!(
+        serialized.matches("检查一下生产服务是否正常").count(),
+        1,
+        "compiled model prompt must include the user's spoken transcript exactly once"
+    );
+
+    server.abort();
+    upstream_server.abort();
+}
