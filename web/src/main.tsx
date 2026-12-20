@@ -170,6 +170,7 @@ type Thread = ThreadSettings & {
   parent_thread_id?: string | null
   /** Its title, so a child opened from its own URL shows the way back by name. */
   parent_title?: string | null
+  workspace_control?: boolean
   title: string
   status: ThreadStatus
   display_status: ThreadDisplayStatus
@@ -190,7 +191,7 @@ type RequestAck = {
   record_idx: number
   status: "accepted"
 }
-type StartThreadInput = Pick<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> & { draft: string; input: string; images: string[]; audios: string[] } & Partial<Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast">>
+type StartThreadInput = Pick<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> & { draft: string; input: string; images: string[]; audios: string[]; workspace_control?: boolean } & Partial<Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast">>
 type ApiKey = {
   id: string
   label: string
@@ -558,7 +559,9 @@ const copy = {
     toolCreateThread: "Subcontract a Thread",
     toolListThreadTree: "Read the branch",
     toolWaitForThread: "Wait for a child Thread",
-    toolControlThread: "Steer a child Thread",
+    toolControlThread: "Steer a Thread",
+    toolListWorkspaceThreads: "List workspace Threads",
+    toolReadThread: "Read a Thread",
     toolListManuals: "List manuals",
     toolListWorkers: "List Workers",
     toolListUltimateMachines: "List Ultimate Machines",
@@ -855,7 +858,9 @@ const copy = {
     toolCreateThread: "分包一个线程",
     toolListThreadTree: "查看分支",
     toolWaitForThread: "等待子线程",
-    toolControlThread: "指挥子线程",
+    toolControlThread: "操控线程",
+    toolListWorkspaceThreads: "列出工作区线程",
+    toolReadThread: "读取线程消息",
     toolListManuals: "列出手册",
     toolListWorkers: "列出 Worker",
     toolListUltimateMachines: "列出终极机器",
@@ -1463,7 +1468,7 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
             </Field>
             {audio.phase === "idle" && <div className="flex items-center gap-3">
               <ComposerAttach language={language} disabled={!value || start.isPending} onFiles={attach} />
-              {value && <ThreadSettingsPopover value={value} onChange={edit} presetPicker={{ presets: settings.presets, value: settings.preset, onSelect: choosePreset }} language={language} disabled={start.isPending} />}
+              {value && <ThreadSettingsPopover value={value} onChange={edit} presetPicker={{ presets: settings.presets, value: settings.preset, onSelect: choosePreset }} workspaceControl={{ checked: settings.workspaceControl, onChange: (checked) => { settings.setWorkspaceControl(checked); start.reset() } }} language={language} disabled={start.isPending} />}
               <Button className="ml-auto" disabled={!value || (composed === "" && attachments.images.length === 0 && audio.audios.length === 0) || oversize || start.isPending}>{start.isPending ? <Spinner /> : <SendIcon data-icon="inline-start" />}{t("startThread")}</Button>
             </div>}
           </FieldGroup>
@@ -2771,6 +2776,8 @@ const toolLabels: Record<string, CopyKey> = {
   list_thread_tree: "toolListThreadTree",
   wait_for_thread: "toolWaitForThread",
   control_thread: "toolControlThread",
+  list_workspace_threads: "toolListWorkspaceThreads",
+  read_thread: "toolReadThread",
   cybion_list_ultimate_machines: "toolListUltimateMachines",
   cybion_get_ultimate_machine: "toolGetUltimateMachine",
   cybion_set_ultimate_machine: "toolSetUltimateMachine",
@@ -2789,7 +2796,7 @@ function ToolsPage() {
   // `manual` and `native` both run in the Controller, because the native tools
   // are intercepted there instead of being executed by the upstream.
   const groups = [
-    { title: t("phaseKernel"), hint: t("toolsKernelHint"), names: [...toolCatalog.kernel.map((tool) => tool.name), ...toolCatalog.note.map((tool) => tool.name), ...toolCatalog.thread.map((tool) => tool.name), ...Object.keys(toolCatalog.native)] },
+    { title: t("phaseKernel"), hint: t("toolsKernelHint"), names: [...toolCatalog.kernel.map((tool) => tool.name), ...toolCatalog.note.map((tool) => tool.name), ...toolCatalog.thread.map((tool) => tool.name), ...toolCatalog.workspace.map((tool) => tool.name), ...Object.keys(toolCatalog.native)] },
     { title: t("phaseDevice"), hint: t("toolsDeviceHint"), names: toolCatalog.worker.map((tool) => tool.name) },
   ]
   return <Page title={t("tools")} description={t("toolsDescription")}>{groups.map((group) => <Card key={group.title}>

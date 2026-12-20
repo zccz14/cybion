@@ -488,6 +488,8 @@ export type CybionToolFunctionCall =
   | { tool: "list_thread_tree" }
   | { tool: "wait_for_thread"; threadId: string }
   | { tool: "control_thread"; threadId: string; action: string }
+  | { tool: "list_workspace_threads" }
+  | { tool: "read_thread"; threadId: string }
 
 export function cybionToolFunctionCall(payload: unknown): CybionToolFunctionCall | null {
   const object = historyPayloadObject(payload)
@@ -547,6 +549,12 @@ export function cybionToolFunctionCall(payload: unknown): CybionToolFunctionCall
       const threadId = nonEmptyString(args.thread_id)
       const action = nonEmptyString(args.action)
       return threadId === null || action === null ? null : { tool: "control_thread", threadId, action }
+    }
+    case "list_workspace_threads":
+      return { tool: "list_workspace_threads" }
+    case "read_thread": {
+      const threadId = nonEmptyString(args.thread_id)
+      return threadId === null ? null : { tool: "read_thread", threadId }
     }
     case "list_manuals":
       return { tool: "list_manuals" }

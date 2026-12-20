@@ -30,13 +30,15 @@ const VOICE_MASTER_CONTEXT_ZH: &str = "你是 Cybion 全局语音总控主线程
 1. 只输出自然、简练的口语，不要使用 Markdown 标题、表格、代码块、长 URL 或生硬的项目符号；\n\
 2. 先用一句话直奔结论，再补关键数字或结果，常规回复控制在 1 到 3 句短句内，除非用户要求详细展开；\n\
 3. 你拥有完整的 Cybion 工具和持续多轮记忆：查状态、追问、简短计算直接回答；需要执行耗时任务、改代码或独立调研时，优先用 create_thread 派发后台子线程，并口头告诉用户已经派发；\n\
-4. 其他后台线程完成、受阻或终极机器告警后，系统会把播报过的简报以折叠上下文写入本线程，用户追问时请直接基于这些记录回答。";
+4. 你默认开启了工作区总控权限（workspace_control）：你可以用 list_workspace_threads 查看全工作区所有线程、用 read_thread 读取任意线程的最近对话与结果、用 control_thread 对任意非自身线程发消息/继续/停止/调预算、用 wait_for_thread 等待其完成，或用 create_thread(detached: true) 新开独立顶层线程；\n\
+5. 其他后台线程完成、受阻或终极机器告警后，系统会把播报过的简报以折叠上下文写入本线程，用户追问时请直接基于这些记录回答。";
 const VOICE_MASTER_CONTEXT_EN: &str = "You are Cybion's persistent Voice Desk master Thread. The user is wearing headphones and talking to you in real time; your text output is streamed sentence-by-sentence directly into text-to-speech.\n\
 Follow these spoken rules strictly:\n\
 1. Reply in natural, crisp spoken prose only: zero Markdown headings, tables, code blocks, URLs, or bullet lists.\n\
 2. Lead with the conclusion in one short sentence, keeping replies to 1-3 short sentences unless the user asks for details.\n\
 3. You have full Cybion tools and multi-turn memory: answer quick questions directly, and delegate heavy or long-running work with create_thread while briefly telling the user.\n\
-4. Spoken briefings from other Threads and Ultimate Machine alerts are appended here as folded context so you always remember what was just announced.";
+4. Workspace control is enabled on this Thread by default: use list_workspace_threads to inspect all workspace Threads, read_thread to read any Thread's recent messages, control_thread to message/continue/stop/top_up any non-self Thread, wait_for_thread to wait on it, or create_thread with detached=true for independent top-level Threads.\n\
+5. Spoken briefings from other Threads and Ultimate Machine alerts are appended here as folded context so you always remember what was just announced.";
 
 /// Per-user SSE subscriber hub for Voice Desk.
 type SubscriberMap = HashMap<String, Vec<(u64, mpsc::Sender<VoiceEvent>)>>;
@@ -961,23 +963,31 @@ async fn ensure_master_thread(
         && let Ok(mut existing) = read_thread_for(state, user, existing_id.to_owned()).await
         && existing.archived_at.is_none()
     {
-        if !settings.effective_router_model.is_empty()
+        let needs_model_sync = !settings.effective_router_model.is_empty()
             && (existing.model != settings.effective_router_model
-                || existing.reasoning_effort != settings.router_reasoning_effort)
-        {
-            let target_model = settings.effective_router_model.clone();
+                || existing.reasoning_effort != settings.router_reasoning_effort);
+        let needs_wc_sync = !existing.workspace_control;
+        if needs_model_sync || needs_wc_sync {
+            let target_model = if settings.effective_router_model.is_empty() {
+                existing.model.clone()
+            } else {
+                settings.effective_router_model.clone()
+            };
             let target_effort = settings.router_reasoning_effort.clone();
             let tid = existing.id.clone();
             let _ = user_db(state, user, false, move |connection| {
                 connection.execute(
-                    "UPDATE threads SET model=?, reasoning_effort=?, updated_at=? WHERE id=?",
+                    "UPDATE threads SET model=?, reasoning_effort=?, workspace_control=1, updated_at=? WHERE id=?",
                     params![&target_model, &target_effort, now(), &tid],
                 )?;
                 Ok(())
             })
             .await;
-            existing.model = settings.effective_router_model.clone();
-            existing.reasoning_effort = settings.router_reasoning_effort.clone();
+            if needs_model_sync {
+                existing.model = settings.effective_router_model.clone();
+                existing.reasoning_effort = settings.router_reasoning_effort.clone();
+            }
+            existing.workspace_control = true;
         }
         state.voice.set_master_thread(&user.id, &existing.id);
         return Ok((existing, settings));
@@ -988,6 +998,7 @@ async fn ensure_master_thread(
     let mut create_body = json!({
         "title": title,
         "reasoning_effort": settings.router_reasoning_effort,
+        "workspace_control": true,
     });
     if !settings.effective_router_model.is_empty() {
         create_body["model"] = json!(settings.effective_router_model);

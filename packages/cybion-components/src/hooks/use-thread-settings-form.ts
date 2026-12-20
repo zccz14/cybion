@@ -25,8 +25,11 @@ export type NewThreadSettings = {
   preset: string
   /** 套用一份预设快照；`custom` 只摘下预设标签，不改当前字段。 */
   selectPreset: (name: string) => void
+  /** 是否为新建的顶层 Thread 启用工作区总控权限（默认关闭，不随预设自动开启）。 */
+  workspaceControl: boolean
+  setWorkspaceControl: (checked: boolean) => void
   /** 第一条消息创建 Thread 时带上的设置。 */
-  payload: Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> | null
+  payload: (Omit<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> & { workspace_control?: boolean }) | null
   /** 模型与推理强度也要随消息发出。 */
   model: Pick<ThreadSettings, "model" | "reasoning_effort" | "service_tier_fast"> | null
   loading: boolean
@@ -38,6 +41,7 @@ export function useNewThreadSettings({ queryKey = ["thread-presets"], initialPre
   const { client } = useCybion()
   const [draft, setDraft] = useState<ThreadSettings | null>(null)
   const [preset, setPreset] = useState("default")
+  const [workspaceControl, setWorkspaceControl] = useState(false)
   const presets = useQuery({
     queryKey: [...queryKey],
     queryFn: ({ signal }) => client.request<ThreadPreset[]>("/api/thread-presets", { signal }),
@@ -69,8 +73,11 @@ export function useNewThreadSettings({ queryKey = ["thread-presets"], initialPre
     presets: list,
     preset,
     selectPreset,
+    workspaceControl,
+    setWorkspaceControl,
     payload: value && {
       context_budget_tokens: value.context_budget_tokens,
+      workspace_control: workspaceControl,
       minimal_mode: value.minimal_mode,
       image_generation_model: value.image_generation_model,
       audio_transcription_model: value.audio_transcription_model,

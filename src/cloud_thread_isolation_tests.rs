@@ -35,6 +35,7 @@ async fn new_thread(state: &AppState, user: &User, title: &str) -> ThreadView {
             initial_manual_ids: None,
             context_budget_tokens: None,
             minimal_mode: None,
+            workspace_control: None,
             image_generation_model: None,
             max_loaded_manuals: None,
             audio_transcription_model: None,

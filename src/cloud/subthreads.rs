@@ -245,6 +245,57 @@ pub(super) fn require_below(
         .ok_or_else(|| ApiError::not_found("no Thread below this one with that id"))
 }
 
+pub(super) fn has_workspace_control(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<bool, ApiError> {
+    Ok(connection
+        .query_row(
+            "SELECT workspace_control FROM threads WHERE id=?",
+            [thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some_and(|flag| flag != 0))
+}
+
+fn require_workspace_control(connection: &Connection, caller: &str) -> Result<(), ApiError> {
+    if has_workspace_control(connection, caller)? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "workspace control is not enabled on this Thread",
+        ))
+    }
+}
+
+/// Authorizes `caller` to inspect/wait/steer `target`:
+/// - Self-steering is always forbidden.
+/// - With `workspace_control`, any existing non-self Thread in this account is allowed.
+/// - Without `workspace_control`, strictly requires `target` to sit below `caller`.
+fn require_manageable(
+    connection: &Connection,
+    caller: &str,
+    target: &str,
+) -> Result<bool, ApiError> {
+    if caller == target {
+        return Err(ApiError::bad_request("a Thread cannot steer itself"));
+    }
+    if has_workspace_control(connection, caller)? {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?)",
+            [target],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(ApiError::not_found("thread not found"));
+        }
+        return Ok(true);
+    }
+    require_below(connection, caller, target)?;
+    Ok(false)
+}
+
 /// id, title, depth, status, blocked, slice, updated_at — one row of the branch
 /// listing before it is turned into a `TreeNode`.
 type BranchRow = (
@@ -646,6 +697,8 @@ struct CreateThreadArguments {
     preset: Option<String>,
     #[serde(default)]
     settings: Option<ChildSettings>,
+    #[serde(default)]
+    detached: bool,
 }
 
 /// The Thread settings a parent may name for its child. Everything omitted
@@ -727,6 +780,21 @@ fn start(state: AppState, user: User, thread_id: String, input: Value) {
     });
 }
 
+fn start_continue(state: AppState, user: User, thread_id: String) {
+    tokio::spawn(async move {
+        if let Err(error) = thread_controls::enqueue(
+            state,
+            user,
+            thread_id,
+            thread_controls::RequestInput::Continue,
+        )
+        .await
+        {
+            tracing::warn!(error = %error.message, "managed Thread did not continue");
+        }
+    });
+}
+
 pub(super) async fn create_tool_output(
     state: &AppState,
     user: &User,
@@ -748,6 +816,20 @@ pub(super) async fn create_tool_output(
     // repeat it.
     let budget_usd_nanos = arguments.budget_usd.map(slice_usd_nanos).transpose()?;
     let task = input_message(arguments.task, Vec::new(), Vec::new())?;
+    if arguments.detached {
+        let caller = thread_id.to_owned();
+        user_db(state, user, false, move |connection| {
+            require_workspace_control(connection, &caller)
+        })
+        .await?;
+    }
+    let origin = if arguments.detached {
+        ThreadOrigin::Web
+    } else {
+        ThreadOrigin::Child {
+            parent_thread_id: thread_id.to_owned(),
+        }
+    };
     let child = create_thread_for(
         state,
         user,
@@ -761,15 +843,15 @@ pub(super) async fn create_tool_output(
             initial_manual_ids: settings.initial_manual_ids,
             context_budget_tokens: None,
             minimal_mode: None,
+            // INVARIANT: Threads created by another Thread never inherit workspace control.
+            workspace_control: Some(false),
             image_generation_model: None,
             max_loaded_manuals: settings.max_loaded_manuals,
             audio_transcription_model: None,
             budget_usd_nanos,
             preset: arguments.preset,
         },
-        ThreadOrigin::Child {
-            parent_thread_id: thread_id.to_owned(),
-        },
+        origin,
     )
     .await?;
     let child_id = child.id.clone();
@@ -784,6 +866,7 @@ pub(super) async fn create_tool_output(
         "title": child.title,
         "model": child.model,
         "budget_usd": budget_usd_nanos.map(usd),
+        "detached": arguments.detached,
         "started": true,
         // The pool comes back with every grant, so a parent never has to do the
         // arithmetic itself or spend a read to learn what it has left.
@@ -839,7 +922,7 @@ pub(super) async fn wait_tool_output(
         .clamp(1, MAX_WAIT_SECONDS);
     user_db(state, user, false, {
         let target = target.clone();
-        move |connection| require_below(connection, &caller, &target)
+        move |connection| require_manageable(connection, &caller, &target).map(|_| ())
     })
     .await?;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
@@ -897,9 +980,9 @@ pub(super) async fn control_tool_output(
         ApiError::bad_request(format!("control_thread arguments are invalid: {error}"))
     })?;
     let target = super::thread_id(&arguments.thread_id)?;
-    user_db(state, user, false, {
+    let via_workspace = user_db(state, user, false, {
         let target = target.clone();
-        move |connection| require_below(connection, &caller, &target)
+        move |connection| require_manageable(connection, &caller, &target)
     })
     .await?;
     match arguments.action.as_str() {
@@ -918,6 +1001,19 @@ pub(super) async fn control_tool_output(
                 input_message(text, Vec::new(), Vec::new())?,
             );
         }
+        "continue" => {
+            let id = target.clone();
+            user_db(state, user, false, move |connection| {
+                let target_thread = load_thread(connection, &id)?;
+                if target_thread.status == "running" {
+                    return Err(ApiError::conflict("stop the current request first"));
+                }
+                latest_protocol_record_id(connection, &id)?;
+                Ok(())
+            })
+            .await?;
+            start_continue(state.clone(), user.clone(), target.clone());
+        }
         "top_up" => {
             let nanos = slice_usd_nanos(
                 arguments
@@ -926,7 +1022,7 @@ pub(super) async fn control_tool_output(
             )?;
             let id = target.clone();
             user_db(state, user, true, move |connection| {
-                allot(connection, &id, Some(nanos))
+                allot_or_set_root_budget(connection, &id, Some(nanos), via_workspace)
             })
             .await?;
         }
@@ -935,7 +1031,7 @@ pub(super) async fn control_tool_output(
         }
         other => {
             return Err(ApiError::bad_request(format!(
-                "action must be message, top_up or stop, not {other}"
+                "action must be message, continue, top_up or stop, not {other}"
             )));
         }
     }
@@ -1003,4 +1099,284 @@ fn allot(
     }
     transaction.commit()?;
     Ok(())
+}
+
+fn allot_or_set_root_budget(
+    connection: &mut Connection,
+    target_id: &str,
+    budget_usd_nanos: Option<i64>,
+    allow_root: bool,
+) -> Result<(), ApiError> {
+    let is_root: bool = connection
+        .query_row(
+            "SELECT parent_thread_id IS NULL FROM threads WHERE id=?",
+            [target_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or_else(|| ApiError::not_found("thread not found"))?
+        != 0;
+    if !is_root {
+        return allot(connection, target_id, budget_usd_nanos);
+    }
+    if !allow_root {
+        return Err(ApiError::bad_request(
+            "a root Thread has no slice to change",
+        ));
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target = load_thread(&transaction, target_id)?;
+    let ceiling = budget_usd_nanos.unwrap_or(0);
+    transaction.execute(
+        "UPDATE threads SET budget_usd_nanos=?,updated_at=? WHERE id=?",
+        params![ceiling, now(), target_id],
+    )?;
+    if ceiling == 0 || ceiling > target.subtree_usage.cost_usd_nanos {
+        blocked::clear_on_parent_action(&transaction, target_id)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListWorkspaceThreadsArguments {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadThreadArguments {
+    thread_id: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+fn truncate_text(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn extract_readable_message(kind: &str, payload: &Value) -> Option<(String, String)> {
+    match kind {
+        "input" => {
+            if let Some(text) = payload.get("content").and_then(Value::as_str) {
+                return Some(("user".to_owned(), truncate_text(text, 800)));
+            }
+            if let Some(parts) = payload.get("content").and_then(Value::as_array) {
+                let mut chunks = Vec::new();
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        chunks.push(text);
+                    } else if let Some(transcript) = part.get("transcript").and_then(Value::as_str)
+                    {
+                        chunks.push(transcript);
+                    }
+                }
+                if !chunks.is_empty() {
+                    return Some(("user".to_owned(), truncate_text(&chunks.join(" "), 800)));
+                }
+            }
+            None
+        }
+        "response_output" => {
+            if payload.get("type").and_then(Value::as_str) != Some("message") {
+                return None;
+            }
+            let text = response_text(&json!({ "output": [payload] }))?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(("assistant".to_owned(), truncate_text(&text, 800)))
+        }
+        _ => None,
+    }
+}
+
+pub(super) async fn list_workspace_tool_output(
+    state: &AppState,
+    user: &User,
+    thread_id: &str,
+    input: &str,
+) -> Result<Value, ApiError> {
+    let caller = thread_id.to_owned();
+    let arguments: ListWorkspaceThreadsArguments =
+        serde_json::from_str(input).map_err(|error| {
+            ApiError::bad_request(format!(
+                "list_workspace_threads arguments are invalid: {error}"
+            ))
+        })?;
+    let status_filter = arguments
+        .status
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_owned();
+    if !matches!(
+        status_filter.as_str(),
+        "all" | "running" | "blocked" | "idle" | "failed"
+    ) {
+        return Err(ApiError::bad_request(
+            "status must be all, running, blocked, idle, or failed",
+        ));
+    }
+    let limit = arguments.limit.unwrap_or(20).clamp(1, 50);
+    let include_archived = arguments.include_archived;
+
+    let rows = user_db(state, user, false, move |connection| {
+        require_workspace_control(connection, &caller)?;
+        let mut statement = connection.prepare(
+            "SELECT id, title, status, blocked, parent_thread_id, model, workspace_control, archived_at, updated_at
+             FROM threads
+             WHERE (?1 != 0 OR archived_at IS NULL)
+             ORDER BY CASE
+               WHEN status='running' THEN 0
+               WHEN blocked!=0 AND status!='failed' THEN 1
+               ELSE 2
+             END, updated_at DESC, id
+             LIMIT 100",
+        )?;
+        let raw = statement
+            .query_map([include_archived as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)? != 0,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut threads = Vec::new();
+        for (id, title, status, blocked, parent_thread_id, model, workspace_control, archived_at, updated_at) in raw {
+            let display_status = if status == "running" {
+                "running"
+            } else if blocked && status != "failed" {
+                "blocked"
+            } else {
+                status.as_str()
+            };
+            let matches = match status_filter.as_str() {
+                "all" => true,
+                "blocked" => blocked && status != "failed",
+                other => status == other,
+            };
+            if !matches {
+                continue;
+            }
+            let (preview, _) = answer(connection, &id)?;
+            threads.push(json!({
+                "thread_id": id,
+                "title": title,
+                "status": status,
+                "display_status": display_status,
+                "blocked": blocked,
+                "parent_thread_id": parent_thread_id,
+                "model": model,
+                "workspace_control": workspace_control,
+                "archived": archived_at.is_some(),
+                "is_self": id == caller,
+                "latest_preview": truncate_text(&preview, 200),
+                "updated_at": updated_at,
+            }));
+            if threads.len() >= limit as usize {
+                break;
+            }
+        }
+        Ok(threads)
+    })
+    .await?;
+
+    Ok(json!({
+        "threads": rows,
+    }))
+}
+
+pub(super) async fn read_thread_tool_output(
+    state: &AppState,
+    user: &User,
+    thread_id: &str,
+    input: &str,
+) -> Result<Value, ApiError> {
+    let caller = thread_id.to_owned();
+    let arguments: ReadThreadArguments = serde_json::from_str(input).map_err(|error| {
+        ApiError::bad_request(format!("read_thread arguments are invalid: {error}"))
+    })?;
+    let target = super::thread_id(&arguments.thread_id)?;
+    let limit = arguments.limit.unwrap_or(8).clamp(1, 20);
+
+    user_db(state, user, false, move |connection| {
+        require_workspace_control(connection, &caller)?;
+        let thread = load_thread(connection, &target)?;
+        let (final_answer, truncated) = answer(connection, &target)?;
+        let spend = pool(connection, &target)?;
+
+        let mut statement = connection.prepare(
+            "SELECT kind, payload, created_at
+             FROM history_records
+             WHERE thread_id=? AND kind IN ('input','response_output')
+             ORDER BY id DESC
+             LIMIT 60",
+        )?;
+        let raw_records = statement
+            .query_map([&target], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut messages = Vec::new();
+        for (kind, payload_str, created_at) in raw_records {
+            if let Ok(payload) = serde_json::from_str::<Value>(&payload_str)
+                && let Some((role, text)) = extract_readable_message(&kind, &payload)
+            {
+                messages.push(json!({
+                    "role": role,
+                    "text": text,
+                    "created_at": created_at,
+                }));
+                if messages.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        messages.reverse();
+
+        Ok(json!({
+            "thread_id": thread.id,
+            "title": thread.title,
+            "status": thread.status,
+            "display_status": thread.display_status,
+            "blocked": thread.display_status == "blocked",
+            "parent_thread_id": thread.parent_thread_id,
+            "model": thread.model,
+            "reasoning_effort": thread.reasoning_effort,
+            "workspace_control": thread.workspace_control,
+            "budget_usd": spend.budget_usd,
+            "subtree_spent_usd": spend.subtree_spent_usd,
+            "answer": final_answer,
+            "answer_truncated": truncated,
+            "recent_messages": messages,
+            "updated_at": thread.updated_at,
+        }))
+    })
+    .await
 }

@@ -423,7 +423,7 @@
     {
       "type": "function",
       "name": "create_thread",
-      "description": "Hand one task to a new child Thread and give it a slice of this Thread's USD budget. It starts at once, and its final message is its deliverable: a child cannot see this Thread's history, so state the goal, the acceptance test and the shape of the answer in `task`. Returns immediately with the child's id and this Thread's remaining pool; use wait_for_thread to collect the result and list_thread_tree to see the branch. Omit `budget_usd` to leave the child without a ceiling of its own — every ceiling above it still applies. Its settings come from a named `preset` when you name one, otherwise from the account defaults; `model` and `upstream_id` follow this Thread's unless you name them — normally you name neither. A preset pins the model, endpoint, reasoning effort, initial Manuals, cap and budget of a job type, so name the preset instead of repeating its fields.",
+      "description": "Hand one task to a new child Thread and give it a slice of this Thread's USD budget. It starts at once, and its final message is its deliverable: a child cannot see this Thread's history, so state the goal, the acceptance test and the shape of the answer in `task`. Returns immediately with the child's id and this Thread's remaining pool; use wait_for_thread to collect the result and list_thread_tree to see the branch. Omit `budget_usd` to leave the child without a ceiling of its own — every ceiling above it still applies. Its settings come from a named `preset` when you name one, otherwise from the account defaults; `model` and `upstream_id` follow this Thread's unless you name them — normally you name neither. A preset pins the model, endpoint, reasoning effort, initial Manuals, cap and budget of a job type, so name the preset instead of repeating its fields. When workspace control is enabled on this Thread, pass `detached: true` to create an independent top-level Thread instead of a child.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -477,6 +477,10 @@
               }
             },
             "additionalProperties": false
+          },
+          "detached": {
+            "type": "boolean",
+            "description": "仅当本线程开启了工作区总控权限（workspace_control）时可用：true 表示创建一个独立顶层线程而非当前线程的子线程；子线程或新线程永不继承总控权限。"
           }
         },
         "required": [
@@ -518,7 +522,7 @@
     {
       "type": "function",
       "name": "wait_for_thread",
-      "description": "Wait for a child Thread to settle, then read its final message and its spend. Returns as soon as the child settles or when `timeout_seconds` runs out: `settled: false` means it is still working, `blocked: true` means it stopped and is waiting on you. Waiting holds no request, so a long wait costs nothing until it answers.",
+      "description": "Wait for a managed Thread to settle (any child Thread, or any non-self Thread when workspace control is enabled), then read its final message and its spend. Returns as soon as the Thread settles or when `timeout_seconds` runs out: `settled: false` means it is still working, `blocked: true` means it stopped and is waiting on a person. Waiting holds no request, so a long wait costs nothing until it answers.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -539,7 +543,7 @@
     {
       "type": "function",
       "name": "control_thread",
-      "description": "Steer one of the Threads below this one. `message` sends it an input, which also clears it when it stopped to wait on you. `top_up` sets a new slice of this Thread's budget it may spend, and raising it resumes a child stopped on its ceiling. `stop` cancels the turn it is running. Only Threads below this one can be steered: a parent is not yours to steer.",
+      "description": "Steer a Thread you are allowed to manage: for ordinary Threads, only Threads below this one; for a Thread with workspace control enabled, any non-self Thread in the account. `message` sends it an input, which also clears it when it stopped to wait on you. `continue` resumes an idle/blocked Thread without adding a new prompt. `top_up` sets a new USD budget limit (a slice for a child Thread, or own ceiling for a root Thread under workspace control), and raising it resumes a Thread stopped on its ceiling. `stop` cancels the turn it is running.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -550,6 +554,7 @@
             "type": "string",
             "enum": [
               "message",
+              "continue",
               "top_up",
               "stop"
             ]
@@ -566,6 +571,61 @@
         "required": [
           "thread_id",
           "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "workspace": [
+    {
+      "type": "function",
+      "name": "list_workspace_threads",
+      "description": "List Threads across the user's entire workspace (root Threads, Ultimate Machine repair Threads, and active subthreads) ordered by running, blocked, and most recently updated. Available only when workspace control is enabled on this Thread.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "all",
+              "running",
+              "blocked",
+              "idle",
+              "failed"
+            ],
+            "description": "按状态筛选，默认 all。"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "返回条数上限，1-50，默认 20。"
+          },
+          "include_archived": {
+            "type": "boolean",
+            "description": "是否包含已归档线程，默认 false。"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "function",
+      "name": "read_thread",
+      "description": "Read another Thread's current status, final answer, and recent conversation messages across the workspace (read-only, truncated to stay compact). Available only when workspace control is enabled on this Thread.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "description": "目标线程的精确 thread_id。"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "返回最近多少条对话记录，1-20，默认 8。"
+          }
+        },
+        "required": [
+          "thread_id"
         ],
         "additionalProperties": false
       }
