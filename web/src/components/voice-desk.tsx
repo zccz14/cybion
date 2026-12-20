@@ -2,7 +2,7 @@ import type { ReactNode } from "react"
 import { Link } from "react-router-dom"
 import {
   AlertCircleIcon,
-  ExternalLinkIcon,
+  ArrowUpRightIcon,
   MessageSquareIcon,
   MicIcon,
   MicOffIcon,
@@ -10,11 +10,11 @@ import {
   RotateCcwIcon,
   Settings2Icon,
   SkipForwardIcon,
+  SquareIcon,
 } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent } from "@/components/ui/card"
 import {
   Dialog,
   DialogContent,
@@ -73,6 +73,7 @@ export function VoiceDeskHeaderControl() {
 
   const needsSetup = settings !== null && !settings.ready
   const isLive = micActive || speaking || processing || (alwaysOn && sseConnected)
+  const isActiveAudio = speaking || (micActive && !muted)
 
   const statusText = speaking
     ? t.stateSpeaking
@@ -90,15 +91,15 @@ export function VoiceDeskHeaderControl() {
             ? t.headerOnline
             : t.headerIdle
 
-  const dotClass = speaking || (micActive && !muted)
-    ? "bg-emerald-500 animate-pulse"
+  const dotClass = isActiveAudio
+    ? "bg-emerald-500"
     : processing
       ? "bg-foreground animate-pulse"
       : muted && micActive
         ? "bg-amber-500"
         : alwaysOn && sseConnected
           ? "bg-emerald-500"
-          : "bg-muted-foreground/50"
+          : "bg-muted-foreground/45"
 
   return (
     <div className="flex items-center gap-1" data-slot="voice-header-control">
@@ -106,15 +107,20 @@ export function VoiceDeskHeaderControl() {
         type="button"
         onClick={() => openModal(needsSetup ? "settings" : "control")}
         className={cn(
-          "inline-flex h-8 items-center gap-2 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           isLive
-            ? "border-foreground/30 bg-accent/80 text-foreground hover:bg-accent"
-            : "border-border bg-background/80 text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+            ? "border-foreground/25 bg-accent/80 text-foreground shadow-xs hover:bg-accent"
+            : "border-border/80 bg-background/80 text-muted-foreground hover:border-foreground/20 hover:bg-accent/50 hover:text-foreground",
         )}
         data-slot="voice-header-trigger"
         aria-label={t.title}
       >
-        <span className={cn("size-2 shrink-0 rounded-full", dotClass)} />
+        <span className="relative flex size-2 shrink-0 items-center justify-center">
+          {isActiveAudio && (
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500/60" />
+          )}
+          <span className={cn("relative size-1.5 rounded-full", dotClass)} />
+        </span>
         {micActive && muted ? (
           <MicOffIcon className="size-3.5 shrink-0" />
         ) : (
@@ -203,73 +209,91 @@ function VoiceDeskModal() {
     setSelectedTtsModelForVoices,
   } = runtime
 
+  const isWide = modalTab === "settings" || (settings !== null && !settings.ready)
+
   return (
     <Dialog open={modalOpen} onOpenChange={setModalOpen}>
       <DialogContent
-        className="fixed left-2 right-2 top-[max(0.5rem,env(safe-area-inset-top))] bottom-[max(0.5rem,env(safe-area-inset-bottom))] flex h-auto max-h-none w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:right-auto sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:h-auto sm:max-h-[88dvh] sm:w-[min(92vw,34rem)] sm:max-w-xl sm:-translate-x-1/2 sm:-translate-y-1/2"
+        className={cn(
+          "fixed left-2 right-2 top-[max(0.5rem,env(safe-area-inset-top))] bottom-[max(0.5rem,env(safe-area-inset-bottom))] flex h-auto max-h-none w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden rounded-2xl border-border/80 bg-card p-0 shadow-2xl transition-[max-width,width] duration-200 sm:right-auto sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:h-auto sm:max-h-[88dvh] sm:-translate-x-1/2 sm:-translate-y-1/2",
+          isWide
+            ? "sm:w-[min(92vw,34rem)] sm:max-w-[34rem]"
+            : "sm:w-[min(92vw,27rem)] sm:max-w-[27rem]",
+        )}
         data-slot="voice-desk-modal"
       >
-        <DialogHeader className="flex shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 pr-12 sm:px-5 sm:py-3.5 sm:pr-14">
-          <div className="flex flex-wrap items-center gap-2">
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <MicIcon className="size-4" />
-              <span>{t.title}</span>
-            </DialogTitle>
-            <Badge variant={sseConnected ? "default" : "outline"} className="gap-1.5 font-mono text-[11px]">
+        <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-4 py-3 pr-11 sm:px-5 sm:pr-12">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span
+              title={sseConnected ? t.connected : t.disconnected}
+              className="relative flex size-2 shrink-0 items-center justify-center"
+            >
+              {sseConnected && (
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500/45" />
+              )}
               <span
                 className={cn(
-                  "size-1.5 rounded-full",
-                  sseConnected ? "bg-background" : "bg-muted-foreground",
+                  "relative size-1.5 rounded-full",
+                  sseConnected ? "bg-emerald-500" : "bg-muted-foreground/45",
                 )}
               />
-              {sseConnected ? t.connected : t.disconnected}
-            </Badge>
+            </span>
+            <DialogTitle className="truncate text-sm font-semibold tracking-tight">
+              {t.title}
+            </DialogTitle>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => setAlwaysOn(!alwaysOn)}
               title={t.alwaysOnHint}
               aria-pressed={alwaysOn}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors",
                 alwaysOn
                   ? "border-foreground bg-foreground text-background"
-                  : "border-border bg-background text-muted-foreground hover:text-foreground",
+                  : "border-border/80 bg-transparent text-muted-foreground hover:border-foreground/25 hover:text-foreground",
               )}
               data-slot="voice-always-on-toggle"
             >
               <RadioIcon className="size-3" />
-              <span>{t.alwaysOnLabel}</span>
+              <span className="hidden xs:inline sm:inline">{t.alwaysOnLabel}</span>
             </button>
-          </div>
 
-          <div className="inline-flex items-center rounded-md border border-border bg-card p-0.5">
-            <button
-              type="button"
-              onClick={() => setModalTab("control")}
-              className={cn(
-                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                modalTab === "control" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-              )}
-              data-slot="voice-tab-control"
-            >
-              {t.tabControl}
-            </button>
-            <button
-              type="button"
-              onClick={() => setModalTab("settings")}
-              className={cn(
-                "inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                modalTab === "settings" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-              )}
-              data-slot="voice-tab-settings"
-            >
-              <Settings2Icon className="size-3.5" />
-              <span>{t.tabSettings}</span>
-            </button>
+            <div className="inline-flex h-7 items-center rounded-full border border-border/80 bg-muted/40 p-0.5">
+              <button
+                type="button"
+                onClick={() => setModalTab("control")}
+                className={cn(
+                  "h-full rounded-full px-2.5 text-[11px] font-medium transition-colors",
+                  modalTab === "control"
+                    ? "bg-foreground text-background shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-slot="voice-tab-control"
+              >
+                {t.tabControl}
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalTab("settings")}
+                className={cn(
+                  "inline-flex h-full items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+                  modalTab === "settings"
+                    ? "bg-foreground text-background shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-slot="voice-tab-settings"
+              >
+                <Settings2Icon className="size-3" />
+                <span>{t.tabSettings}</span>
+              </button>
+            </div>
           </div>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5 sm:py-5">
           {modalTab === "settings" && settings ? (
             <VoiceSettingsPanel
               active={modalTab === "settings"}
@@ -337,7 +361,7 @@ function VoiceDeskStandalone(props: VoiceDeskProps) {
   }
 
   return (
-    <div className="mx-auto w-full max-w-xl">
+    <div className="mx-auto w-full max-w-md rounded-2xl border border-border/80 bg-card p-5 shadow-sm">
       <VoiceDeskControlBody runtime={runtime} inModal={false} />
       {settings && (
         <VoiceSettingsDialog
@@ -409,7 +433,6 @@ function VoiceDeskControlBody({
     errorBanner,
     setErrorBanner,
     setSettingsOpen,
-    setModalTab,
     testingVoice,
     masterRunning,
     masterToolStatus,
@@ -483,8 +506,25 @@ function VoiceDeskControlBody({
     )
   }
 
+  const runningSubLabel = masterRunning
+    ? masterToolStatus
+      ? t.masterThreadTool.replace("{tool}", masterToolStatus)
+      : t.masterThreadThinking
+    : null
+
+  const primaryLabel =
+    inputMode === "ptt" && micActive
+      ? pttHolding
+        ? t.releaseToSend
+        : t.holdToTalk
+      : micActive
+        ? t.stopVad
+        : t.startVad
+
+  const showLiveHalo = (micActive && !muted) || speaking
+
   return (
-    <div className="flex flex-col gap-4" data-slot="voice-desk">
+    <div className={cn("flex flex-col gap-5", inModal && "min-h-full justify-between")} data-slot="voice-desk">
       {errorBanner && (
         <Alert variant="destructive" data-slot="voice-error-banner">
           <AlertCircleIcon className="size-4" />
@@ -498,228 +538,287 @@ function VoiceDeskControlBody({
         </Alert>
       )}
 
-      {/* Compact mode strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/60 px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {!inModal && (
-            <Badge variant={sseConnected ? "default" : "outline"} className="gap-1.5 font-mono text-[11px]">
-              <span
-                className={cn(
-                  "size-1.5 rounded-full",
-                  sseConnected ? "bg-background" : "bg-muted-foreground",
-                )}
-              />
-              {sseConnected ? t.connected : t.disconnected}
-            </Badge>
-          )}
-
-          <div className="inline-flex items-center rounded-md border border-border bg-background p-0.5">
-            <button
-              type="button"
-              onClick={() => saveSettingsMutation.mutate({ presence_mode: "solo" })}
+      {/* Standalone-only compact header row */}
+      {!inModal && (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+            <span
               className={cn(
-                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                presenceMode === "solo" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
+                "size-2 rounded-full",
+                sseConnected ? "bg-emerald-500" : "bg-muted-foreground/45",
               )}
-            >
-              {t.modeSolo}
-            </button>
-            <button
-              type="button"
-              onClick={() => saveSettingsMutation.mutate({ presence_mode: "shared" })}
-              className={cn(
-                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                presenceMode === "shared" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {t.modeShared}
-            </button>
+            />
+            <span>{t.title}</span>
           </div>
-
-          <div className="inline-flex items-center rounded-md border border-border bg-background p-0.5">
-            <button
-              type="button"
-              onClick={() => saveSettingsMutation.mutate({ input_mode: "vad" })}
-              className={cn(
-                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                inputMode === "vad" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {t.inputVad}
-            </button>
-            <button
-              type="button"
-              onClick={() => saveSettingsMutation.mutate({ input_mode: "ptt" })}
-              className={cn(
-                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                inputMode === "ptt" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {t.inputPtt}
-            </button>
-          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 rounded-full px-2.5 text-xs"
+            onClick={() => setSettingsOpen(true)}
+            aria-label={t.settings}
+            data-slot="voice-settings-trigger"
+          >
+            <Settings2Icon className="size-3.5" />
+            <span>{t.settings}</span>
+          </Button>
         </div>
+      )}
 
-        <div className="flex items-center gap-1.5">
-          {!inModal && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setSettingsOpen(true)}
-              aria-label={t.settings}
-              data-slot="voice-settings-trigger"
-            >
-              <Settings2Icon className="size-3.5" />
-              <span className="hidden sm:inline">{t.settings}</span>
-            </Button>
-          )}
-          {inModal && settings && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setModalTab("settings")}
-              aria-label={t.settings}
-            >
-              <Settings2Icon className="size-3.5" />
-              <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">
-                {settings.router_reasoning_effort}
-              </span>
-            </Button>
-          )}
+      {/* Minimalist acoustic hero stage */}
+      <div className={cn("flex flex-col items-center gap-5", inModal && "my-auto py-2 sm:my-0 sm:py-0")}>
+        <VoiceLevelMeter
+          state={meterState}
+          levels={levels}
+          language={language}
+          hotWindowSeconds={hotWindowSeconds}
+          subLabel={runningSubLabel}
+        />
+
+        {/* Tactile symmetric walkie-talkie control deck */}
+        <div className="flex flex-col items-center gap-3">
+          <div className="flex items-center justify-center gap-5">
+            {/* Left symmetric auxiliary button: Mute */}
+            <div className="flex w-11 justify-center">
+              {micActive && (
+                <button
+                  type="button"
+                  onClick={() => setMuted((prev) => !prev)}
+                  aria-label={muted ? t.unmute : t.mute}
+                  title={muted ? t.unmute : t.mute}
+                  data-slot="voice-mute-toggle"
+                  className={cn(
+                    "inline-flex size-11 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    muted
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-500"
+                      : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                  )}
+                >
+                  {muted ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
+                </button>
+              )}
+            </div>
+
+            {/* Center hero tactile circular trigger */}
+            <div className="relative flex items-center justify-center">
+              {showLiveHalo && (
+                <span
+                  aria-hidden="true"
+                  style={{ animation: "voice-ring-breathe 2.4s ease-in-out infinite" }}
+                  className="pointer-events-none absolute -inset-2 rounded-full border border-foreground/30"
+                />
+              )}
+              {inputMode === "vad" ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleMic()}
+                  aria-label={micActive ? t.stopVad : t.startVad}
+                  data-slot="voice-mic-toggle"
+                  className={cn(
+                    "relative inline-flex size-[4.5rem] items-center justify-center rounded-full shadow-md transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                    micActive
+                      ? "bg-destructive text-white hover:bg-destructive/90"
+                      : "bg-foreground text-background hover:bg-foreground/90",
+                  )}
+                >
+                  {micActive ? <SquareIcon className="size-5 fill-current" /> : <MicIcon className="size-6" />}
+                </button>
+              ) : micActive ? (
+                <button
+                  type="button"
+                  onPointerDown={startPttHold}
+                  onPointerUp={stopPttHold}
+                  onPointerLeave={stopPttHold}
+                  onPointerCancel={stopPttHold}
+                  aria-label={pttHolding ? t.releaseToSend : t.holdToTalk}
+                  data-slot="voice-ptt-button"
+                  className={cn(
+                    "relative inline-flex size-[4.5rem] select-none touch-none items-center justify-center rounded-full shadow-md transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                    pttHolding
+                      ? "scale-95 bg-foreground text-background ring-4 ring-foreground/20"
+                      : "border border-border bg-secondary text-secondary-foreground hover:bg-accent",
+                  )}
+                >
+                  <MicIcon className="size-6" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void toggleMic()}
+                  aria-label={t.startVad}
+                  data-slot="voice-mic-toggle"
+                  className="relative inline-flex size-[4.5rem] items-center justify-center rounded-full bg-foreground text-background shadow-md transition-all hover:bg-foreground/90 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                >
+                  <MicIcon className="size-6" />
+                </button>
+              )}
+            </div>
+
+            {/* Right symmetric auxiliary button: Skip speech (or disconnect in PTT) */}
+            <div className="flex w-11 justify-center">
+              {speaking ? (
+                <button
+                  type="button"
+                  onClick={handleSkipSpeech}
+                  aria-label={t.skipSpeech}
+                  title={t.skipSpeech}
+                  data-slot="voice-skip-speech"
+                  className="inline-flex size-11 items-center justify-center rounded-full border border-border/80 bg-background/70 text-muted-foreground transition-all hover:border-foreground/30 hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <SkipForwardIcon className="size-4" />
+                </button>
+              ) : micActive && inputMode === "ptt" ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleMic()}
+                  aria-label={t.stopVad}
+                  title={t.stopVad}
+                  data-slot="voice-mic-toggle"
+                  className="inline-flex size-11 items-center justify-center rounded-full border border-border/80 bg-background/70 text-muted-foreground transition-all hover:border-destructive/50 hover:text-destructive active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <SquareIcon className="size-3.5 fill-current" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <span className="text-xs font-medium tracking-tight text-foreground">
+            {primaryLabel}
+          </span>
+
+          {/* Crisp keycap shortcut row */}
+          <div className="hidden flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/80 sm:flex">
+            <span className="inline-flex items-center gap-1">
+              <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
+                Space
+              </kbd>
+              <span>{t.shortcutTalk}</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
+                M
+              </kbd>
+              <span>{t.shortcutMute}</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
+                Esc
+              </kbd>
+              <span>{t.shortcutSkip}</span>
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Walkie-talkie core card */}
-      <Card>
-        <CardContent className="flex flex-col gap-4 pt-5">
-          <VoiceLevelMeter
-            state={meterState}
-            levels={levels}
-            language={language}
-            hotWindowSeconds={hotWindowSeconds}
-          />
-
-          <div className="flex flex-wrap items-center justify-center gap-2.5">
-            {inputMode === "vad" ? (
-              <Button
-                size="lg"
-                variant={micActive ? "destructive" : "default"}
-                onClick={() => void toggleMic()}
-                className="min-w-44"
-                data-slot="voice-mic-toggle"
-              >
-                {micActive ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
-                <span>{micActive ? t.stopVad : t.startVad}</span>
-              </Button>
-            ) : micActive ? (
-              <Button
-                size="lg"
-                variant={pttHolding ? "default" : "secondary"}
-                onPointerDown={startPttHold}
-                onPointerUp={stopPttHold}
-                onPointerLeave={stopPttHold}
-                onPointerCancel={stopPttHold}
-                className="min-w-44 select-none touch-none"
-                data-slot="voice-ptt-button"
-              >
-                <MicIcon className="size-4" />
-                <span>{pttHolding ? t.releaseToSend : t.holdToTalk}</span>
-              </Button>
-            ) : (
-              <Button
-                size="lg"
-                onClick={() => void toggleMic()}
-                className="min-w-44"
-                data-slot="voice-mic-toggle"
-              >
-                <MicIcon className="size-4" />
-                <span>{t.startVad}</span>
-              </Button>
+      {/* Frameless centered mode pills */}
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        <div className="inline-flex items-center rounded-full border border-border/70 bg-muted/35 p-0.5">
+          <button
+            type="button"
+            onClick={() => saveSettingsMutation.mutate({ presence_mode: "solo" })}
+            className={cn(
+              "rounded-full px-3 py-1 text-[11px] font-medium transition-colors",
+              presenceMode === "solo"
+                ? "bg-foreground text-background shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
             )}
-
-            {micActive && (
-              <Button
-                size="lg"
-                variant={muted ? "secondary" : "outline"}
-                onClick={() => setMuted((prev) => !prev)}
-                data-slot="voice-mute-toggle"
-              >
-                {muted ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
-                <span>{muted ? t.unmute : t.mute}</span>
-              </Button>
-            )}
-
-            {speaking && (
-              <Button size="lg" variant="outline" onClick={handleSkipSpeech} data-slot="voice-skip-speech">
-                <SkipForwardIcon className="size-4" />
-                <span>{t.skipSpeech}</span>
-              </Button>
-            )}
-          </div>
-
-          <p className="text-center text-[11px] text-muted-foreground">{t.shortcutsHint}</p>
-
-          {/* Voice Master Thread bar: open real Thread for full history or text input, or reset session */}
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/25 px-3 py-2 text-xs"
-            data-slot="voice-master-thread-bar"
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="text-muted-foreground">{t.masterThreadLabel}:</span>
-              <span className="truncate font-medium text-foreground">
-                {masterThread ? masterThread.title : t.masterThreadEmpty}
-              </span>
-              {masterRunning && (
-                <Badge variant="outline" className="gap-1 font-mono text-[10px]">
-                  <Spinner className="size-2.5" />
-                  <span>
-                    {masterToolStatus
-                      ? t.masterThreadTool.replace("{tool}", masterToolStatus)
-                      : t.masterThreadThinking}
-                  </span>
-                </Badge>
-              )}
-            </div>
-            <div className="flex items-center gap-1.5">
-              {masterThread && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  asChild
-                  className="h-7 px-2 text-xs"
-                  data-slot="voice-master-open"
-                >
-                  <Link
-                    to={`/threads/${masterThread.id}`}
-                    onClick={() => onNavigateToThread?.()}
-                  >
-                    <ExternalLinkIcon className="size-3" />
-                    <span>{t.masterThreadOpen}</span>
-                  </Link>
-                </Button>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-7 px-2 text-xs"
-                disabled={resetMasterThreadMutation.isPending}
-                onClick={() => resetMasterThreadMutation.mutate()}
-                data-slot="voice-master-reset"
+            {t.modeSolo}
+          </button>
+          <button
+            type="button"
+            onClick={() => saveSettingsMutation.mutate({ presence_mode: "shared" })}
+            className={cn(
+              "rounded-full px-3 py-1 text-[11px] font-medium transition-colors",
+              presenceMode === "shared"
+                ? "bg-foreground text-background shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t.modeShared}
+          </button>
+        </div>
+
+        <span aria-hidden="true" className="hidden h-3.5 w-px bg-border/70 sm:inline-block" />
+
+        <div className="inline-flex items-center rounded-full border border-border/70 bg-muted/35 p-0.5">
+          <button
+            type="button"
+            onClick={() => saveSettingsMutation.mutate({ input_mode: "vad" })}
+            className={cn(
+              "rounded-full px-3 py-1 text-[11px] font-medium transition-colors",
+              inputMode === "vad"
+                ? "bg-foreground text-background shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t.inputVad}
+          </button>
+          <button
+            type="button"
+            onClick={() => saveSettingsMutation.mutate({ input_mode: "ptt" })}
+            className={cn(
+              "rounded-full px-3 py-1 text-[11px] font-medium transition-colors",
+              inputMode === "ptt"
+                ? "bg-foreground text-background shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t.inputPtt}
+          </button>
+        </div>
+      </div>
+
+      {/* Subtle footer bar for persistent Voice Master Thread */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3 text-xs"
+        data-slot="voice-master-thread-bar"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground/80" />
+          <span className="truncate font-medium text-foreground">
+            {masterThread ? masterThread.title : t.masterThreadEmpty}
+          </span>
+          {masterRunning && (
+            <Spinner className="size-3 shrink-0 text-muted-foreground" />
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {masterThread && (
+            <Button
+              size="sm"
+              variant="ghost"
+              asChild
+              className="h-7 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              data-slot="voice-master-open"
+            >
+              <Link
+                to={`/threads/${masterThread.id}`}
+                onClick={() => onNavigateToThread?.()}
               >
-                {resetMasterThreadMutation.isPending ? (
-                  <Spinner className="size-3" />
-                ) : (
-                  <RotateCcwIcon className="size-3" />
-                )}
-                <span>
-                  {resetMasterThreadMutation.isPending ? t.masterThreadResetting : t.masterThreadReset}
-                </span>
-              </Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+                <span>{t.masterThreadOpen}</span>
+                <ArrowUpRightIcon className="size-3" />
+              </Link>
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+            disabled={resetMasterThreadMutation.isPending}
+            onClick={() => resetMasterThreadMutation.mutate()}
+            data-slot="voice-master-reset"
+          >
+            {resetMasterThreadMutation.isPending ? (
+              <Spinner className="size-3" />
+            ) : (
+              <RotateCcwIcon className="size-3" />
+            )}
+            <span>
+              {resetMasterThreadMutation.isPending ? t.masterThreadResetting : t.masterThreadReset}
+            </span>
+          </Button>
+        </div>
+      </div>
     </div>
   )
 }

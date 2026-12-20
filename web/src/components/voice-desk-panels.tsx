@@ -4,7 +4,6 @@ import {
   AlertCircleIcon,
   CheckIcon,
   ChevronDownIcon,
-  RadioIcon,
   SearchIcon,
   Volume2Icon,
 } from "lucide-react"
@@ -54,25 +53,32 @@ const DEFAULT_MODEL_SENTINEL = "__account_default__"
 const DECISION_OFF_SENTINEL = "__decision_off__"
 
 function meterBarHeights(state: DeskMeterState, levels: readonly number[]): number[] {
-  const count = 24
-  if (state === "listening" && levels.length === count) {
-    return levels.map((v) => Math.max(14, Math.min(100, Math.round(v * 100))))
+  const count = 32
+  if (state === "listening" && levels.length > 0) {
+    return Array.from({ length: count }, (_, i) => {
+      const srcIdx = Math.min(levels.length - 1, Math.floor((i / count) * levels.length))
+      const distance = Math.abs(i - (count - 1) / 2) / ((count - 1) / 2)
+      const envelope = 0.55 + (1 - distance) * 0.45
+      return Math.max(10, Math.min(100, Math.round(levels[srcIdx] * 100 * envelope)))
+    })
   }
   const out: number[] = []
   for (let i = 0; i < count; i += 1) {
     const distance = Math.abs(i - (count - 1) / 2) / ((count - 1) / 2)
+    const bell = Math.cos((distance * Math.PI) / 2)
     if (state === "muted") {
-      out.push(10)
+      out.push(8)
     } else if (state === "idle") {
-      out.push(16 + Math.round((1 - distance) * 14))
+      out.push(10 + Math.round(bell * bell * 22))
     } else if (state === "hot_window") {
-      out.push(24 + Math.round((1 - distance) * 28))
+      out.push(16 + Math.round(bell * 36))
     } else if (state === "processing") {
-      out.push(26 + ((i * 19) % 44))
+      out.push(24 + Math.round(bell * 54))
     } else if (state === "speaking") {
-      out.push(22 + Math.round((1 - distance * 0.7) * (35 + ((i * 23) % 40))))
+      const ripple = 0.62 + 0.38 * Math.abs(Math.sin(i * 0.85))
+      out.push(16 + Math.round(bell * 72 * ripple))
     } else {
-      out.push(18)
+      out.push(12)
     }
   }
   return out
@@ -83,11 +89,13 @@ export function VoiceLevelMeter({
   levels,
   language,
   hotWindowSeconds,
+  subLabel,
 }: {
   state: DeskMeterState
   levels: readonly number[]
   language: VoiceLanguage
   hotWindowSeconds: number
+  subLabel?: string | null
 }) {
   const t = voiceCopy(language)
   const bars = meterBarHeights(state, levels)
@@ -104,35 +112,94 @@ export function VoiceLevelMeter({
               ? t.hotWindowSeconds.replace("{seconds}", String(hotWindowSeconds))
               : t.stateIdle
 
+  const isActive = state === "listening" || state === "speaking" || state === "hot_window"
+  const dotClass =
+    state === "listening" || state === "speaking"
+      ? "bg-emerald-500"
+      : state === "processing"
+        ? "bg-foreground animate-pulse"
+        : state === "muted"
+          ? "bg-amber-500"
+          : state === "hot_window"
+            ? "bg-foreground"
+            : "bg-muted-foreground/45"
+
   return (
     <div
-      className="flex flex-col items-center gap-3 rounded-lg border border-border bg-card/70 px-4 py-5"
+      className="relative flex w-full flex-col items-center justify-center gap-4 overflow-hidden rounded-2xl bg-gradient-to-b from-muted/35 via-muted/15 to-transparent px-5 pt-6 pb-4"
       data-slot="voice-level-meter"
       data-state={state}
     >
-      <div className="flex h-16 w-full max-w-md items-center justify-center gap-1" aria-hidden="true">
-        {bars.map((height, index) => (
-          <span
-            key={index}
-            style={{ height: `${height}%` }}
-            className={cn(
-              "w-1.5 rounded-xs transition-[height,opacity] duration-150",
-              state === "muted"
-                ? "bg-muted-foreground/30"
-                : state === "listening" || state === "speaking"
-                  ? "bg-foreground"
-                  : state === "processing"
-                    ? "bg-foreground/75 animate-pulse"
-                    : state === "hot_window"
-                      ? "bg-foreground/85"
-                      : "bg-muted-foreground/45",
+      {/* Subtle monochrome acoustic radial glow */}
+      <div
+        aria-hidden="true"
+        className={cn(
+          "pointer-events-none absolute top-1/2 left-1/2 h-32 w-56 -translate-x-1/2 -translate-y-1/2 rounded-full blur-2xl transition-opacity duration-500",
+          isActive
+            ? "bg-foreground/[0.08] opacity-100"
+            : state === "processing"
+              ? "bg-foreground/[0.06] opacity-90"
+              : "bg-foreground/[0.03] opacity-60",
+        )}
+      />
+
+      {/* Minimal status pill */}
+      <div className="relative flex flex-col items-center gap-1">
+        <div className="inline-flex items-center gap-2 text-[11px] font-medium tracking-[0.14em] uppercase">
+          <span className="relative flex size-2 items-center justify-center">
+            {(state === "listening" || state === "speaking") && (
+              <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500/60" />
             )}
-          />
-        ))}
+            <span className={cn("relative size-1.5 rounded-full", dotClass)} />
+          </span>
+          <span className={cn("tabular-nums", isActive || state === "processing" ? "text-foreground" : "text-muted-foreground")}>
+            {stateLabel}
+          </span>
+        </div>
+        {subLabel && (
+          <span className="max-w-[16rem] truncate font-mono text-[11px] text-muted-foreground">
+            {subLabel}
+          </span>
+        )}
       </div>
-      <div className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-        <RadioIcon className={cn("size-3.5", state === "listening" || state === "speaking" ? "text-foreground" : "text-muted-foreground")} />
-        <span className="tabular-nums text-foreground">{stateLabel}</span>
+
+      {/* 32-bar symmetric precision waveform */}
+      <div
+        className="relative flex h-20 w-full max-w-[20rem] items-center justify-center gap-[3px]"
+        aria-hidden="true"
+      >
+        {bars.map((height, index) => {
+          const distance = Math.abs(index - (bars.length - 1) / 2) / ((bars.length - 1) / 2)
+          const waveStyle =
+            state === "processing"
+              ? {
+                  height: `${height}%`,
+                  animation: `voice-bar-wave 1.15s ease-in-out ${((index % 10) * 70)}ms infinite`,
+                }
+              : { height: `${height}%` }
+          return (
+            <span
+              key={index}
+              style={waveStyle}
+              className={cn(
+                "w-[3px] rounded-full transition-[height,opacity,background-color] duration-150",
+                state === "muted"
+                  ? "bg-muted-foreground/25"
+                  : state === "listening" || state === "speaking"
+                    ? distance < 0.45
+                      ? "bg-foreground"
+                      : "bg-foreground/65"
+                    : state === "processing"
+                      ? "bg-foreground/80"
+                      : state === "hot_window"
+                        ? "bg-foreground/80"
+                        : distance < 0.5
+                          ? "bg-muted-foreground/45"
+                          : "bg-muted-foreground/25",
+              )}
+            />
+          )
+        })}
       </div>
     </div>
   )
@@ -464,7 +531,11 @@ function VoiceConfigFields({
 
   return (
     <div className="grid gap-4">
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid gap-3.5">
+        <p className="text-[11px] font-medium tracking-[0.12em] text-muted-foreground/80 uppercase">
+          {t.sectionChannels}
+        </p>
+        <div className="grid gap-3.5 sm:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-1.5">
           <Label htmlFor="voice-stt-select">{t.sttModel}</Label>
           <VoiceSearchSelect
@@ -565,9 +636,15 @@ function VoiceConfigFields({
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <Label htmlFor="voice-effort-select">{t.routerReasoningEffort}</Label>
+      </div>
+
+      <div className="grid gap-3.5 border-t border-border/60 pt-4">
+        <p className="text-[11px] font-medium tracking-[0.12em] text-muted-foreground/80 uppercase">
+          {t.sectionBehavior}
+        </p>
+        <div className="grid gap-3.5 sm:grid-cols-2">
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <Label htmlFor="voice-effort-select">{t.routerReasoningEffort}</Label>
           <Select
             value={draft.router_reasoning_effort}
             onValueChange={(value) => onChange({ ...draft, router_reasoning_effort: value as VoiceReasoningEffort })}
@@ -614,10 +691,11 @@ function VoiceConfigFields({
         />
           <p className="text-xs text-muted-foreground">{t.wakeWordsHint}</p>
         </div>
+        </div>
       </div>
 
       <div
-        className="flex flex-col gap-3 rounded-md border border-border bg-muted/20 px-3 py-2.5"
+        className="flex flex-col gap-3 rounded-xl border border-border/80 bg-muted/20 px-3.5 py-3"
         data-slot="voice-fillers-setting"
       >
         {onFillersEnabledChange && (

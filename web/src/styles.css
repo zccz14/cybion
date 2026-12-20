@@ -367,3 +367,25 @@
     min-height: 20rem;
   }
 }
+
+@keyframes voice-bar-wave {
+  0%, 100% {
+    transform: scaleY(0.45);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 0.95;
+  }
+}
+
+@keyframes voice-ring-breathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.32;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.08;
+  }
+}
