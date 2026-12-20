@@ -31,14 +31,16 @@ const VOICE_MASTER_CONTEXT_ZH: &str = "你是 Cybion 全局语音总控主线程
 2. 先用一句话直奔结论，再补关键数字或结果，常规回复控制在 1 到 3 句短句内，除非用户要求详细展开；\n\
 3. 你拥有完整的 Cybion 工具和持续多轮记忆：查状态、追问、简短计算直接回答；需要执行耗时任务、改代码或独立调研时，优先用 create_thread 派发后台子线程，并口头告诉用户已经派发；\n\
 4. 你默认开启了工作区总控权限（workspace_control）：你可以用 list_workspace_threads 查看全工作区所有线程、用 read_thread 读取任意线程的最近对话与结果、用 control_thread 对任意非自身线程发消息/继续/停止/调预算、用 wait_for_thread 等待其完成，或用 create_thread(detached: true) 新开独立顶层线程；\n\
-5. 其他后台线程完成、受阻或终极机器告警后，系统会把播报过的简报以折叠上下文写入本线程，用户追问时请直接基于这些记录回答。";
+5. 其他后台线程完成、受阻或终极机器告警后，系统会把播报过的简报以折叠上下文写入本线程，用户追问时请直接基于这些记录回答；\n\
+6. 当收到 [语音打断上下文] 时，说明用户在你上一轮播报中途插话：请自然承接用户的插话，不要机械重复用户已经听过的句子；若用户示意继续，则从尚未播出的断点处自然接着说完。";
 const VOICE_MASTER_CONTEXT_EN: &str = "You are Cybion's persistent Voice Desk master Thread. The user is wearing headphones and talking to you in real time; your text output is streamed sentence-by-sentence directly into text-to-speech.\n\
 Follow these spoken rules strictly:\n\
 1. Reply in natural, crisp spoken prose only: zero Markdown headings, tables, code blocks, URLs, or bullet lists.\n\
 2. Lead with the conclusion in one short sentence, keeping replies to 1-3 short sentences unless the user asks for details.\n\
 3. You have full Cybion tools and multi-turn memory: answer quick questions directly, and delegate heavy or long-running work with create_thread while briefly telling the user.\n\
 4. Workspace control is enabled on this Thread by default: use list_workspace_threads to inspect all workspace Threads, read_thread to read any Thread's recent messages, control_thread to message/continue/stop/top_up any non-self Thread, wait_for_thread to wait on it, or create_thread with detached=true for independent top-level Threads.\n\
-5. Spoken briefings from other Threads and Ultimate Machine alerts are appended here as folded context so you always remember what was just announced.";
+5. Spoken briefings from other Threads and Ultimate Machine alerts are appended here as folded context so you always remember what was just announced.\n\
+6. When a [Voice Interruption Context] note is present, the user stepped in mid-utterance: respond naturally to their interruption without repeating what they already heard, and if they ask you to continue, pick up smoothly from the unspoken remainder.";
 
 /// Per-user SSE subscriber hub for Voice Desk.
 type SubscriberMap = HashMap<String, Vec<(u64, mpsc::Sender<VoiceEvent>)>>;
@@ -1088,6 +1090,196 @@ pub(super) async fn reset_master_thread(
     }))
 }
 
+#[derive(Debug, Serialize)]
+pub(super) struct InterruptMasterView {
+    pub(super) ok: bool,
+    pub(super) cancelled: bool,
+    pub(super) thread_id: Option<String>,
+}
+
+/// Immediately cancels any in-flight Voice Master Thread inference when the user
+/// confirms a barge-in interruption, stopping stale SSE sentences from racing
+/// against the user's new spoken turn.
+pub(super) async fn interrupt_master_thread(
+    State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<Caller>,
+) -> Result<Json<InterruptMasterView>, ApiError> {
+    let master_id = user_db(&state, &identity.user, false, |connection| {
+        let stored = load_stored_settings(connection)?;
+        live_master_thread_id(connection, &stored.master_thread_id)
+    })
+    .await?;
+    let Some(thread_id) = master_id else {
+        return Ok(Json(InterruptMasterView {
+            ok: true,
+            cancelled: false,
+            thread_id: None,
+        }));
+    };
+    match thread_controls::cancel_for(&state, &identity.user, thread_id.clone()).await {
+        Ok(_) => Ok(Json(InterruptMasterView {
+            ok: true,
+            cancelled: true,
+            thread_id: Some(thread_id),
+        })),
+        Err(error)
+            if error.status == StatusCode::CONFLICT || error.status == StatusCode::NOT_FOUND =>
+        {
+            Ok(Json(InterruptMasterView {
+                ok: true,
+                cancelled: false,
+                thread_id: Some(thread_id),
+            }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn normalize_spoken_probe(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    '。' | '，'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '；'
+                        | '：'
+                        | '…'
+                        | '—'
+                        | '.'
+                        | ','
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '-'
+                        | '\''
+                        | '"'
+                        | '“'
+                        | '”'
+                        | '（'
+                        | '）'
+                        | '('
+                        | ')'
+                        | '~'
+                        | '～'
+                )
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub(super) fn is_no_speech_asr_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "asr_response_have_no_words",
+        "no_words",
+        "no words",
+        "no_speech",
+        "no speech",
+        "empty_audio",
+        "empty audio",
+        "empty_transcript",
+        "empty transcript",
+        "audio_too_short",
+        "audio too short",
+        "no_audio_content",
+        "no audio content",
+        "speech_not_detected",
+        "speech not detected",
+        "no valid speech",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub(super) fn is_empty_or_asr_hallucination(transcript: &str) -> bool {
+    let normalized = normalize_spoken_probe(transcript);
+    if normalized.is_empty() {
+        return true;
+    }
+    const EXACT_HALLUCINATIONS: &[&str] = &[
+        "谢谢观看",
+        "感谢观看",
+        "谢谢收看",
+        "感谢收看",
+        "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+        "请不吝点赞",
+        "thankyouforwatching",
+        "thanksforwatching",
+        "subtitlesby",
+        "mbc",
+        "ご視聴ありがとうございました",
+    ];
+    if EXACT_HALLUCINATIONS.contains(&normalized.as_str()) {
+        return true;
+    }
+    normalized.starts_with("字幕由") || normalized.starts_with("subtitlesby")
+}
+
+/// Pure backchannel / listener agreement utterances spoken while the assistant is
+/// talking. Explicit stop/interrupt words ("等等", "停", "不对", "wait", "stop",
+/// "hold on", "no") are deliberately excluded so real interruptions always go through.
+pub(super) fn is_backchannel_continuation(transcript: &str) -> bool {
+    let normalized = normalize_spoken_probe(transcript);
+    if normalized.is_empty() {
+        return false;
+    }
+    const BACKCHANNELS: &[&str] = &[
+        // Chinese short listener backchannels & explicit "keep talking" cues
+        "嗯",
+        "嗯嗯",
+        "嗯哼",
+        "哦",
+        "哦哦",
+        "噢",
+        "啊",
+        "对",
+        "对对",
+        "对的",
+        "好",
+        "好的",
+        "好呀",
+        "行",
+        "明白",
+        "明白了",
+        "了解",
+        "知道了",
+        "收到",
+        "是",
+        "是的",
+        "没错",
+        "继续",
+        "继续说",
+        "接着说",
+        "说下去",
+        "然后呢",
+        // English short listener backchannels & explicit "keep talking" cues
+        "mm",
+        "mmm",
+        "mmhmm",
+        "mhm",
+        "uhhuh",
+        "yeah",
+        "yep",
+        "yes",
+        "ok",
+        "okay",
+        "right",
+        "sure",
+        "gotit",
+        "isee",
+        "goon",
+        "goahead",
+        "continue",
+        "keepgoing",
+    ];
+    BACKCHANNELS.contains(&normalized.as_str())
+}
+
 pub(super) async fn utterance(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
@@ -1101,6 +1293,9 @@ pub(super) async fn utterance(
     let mut hot_window_active = false;
     let mut language: Option<String> = None;
     let mut auto_dispatch = false;
+    let mut was_interrupting = false;
+    let mut interrupted_spoken: Option<String> = None;
+    let mut interrupted_unspoken: Option<String> = None;
 
     while let Some(field) = multipart
         .next_field()
@@ -1170,6 +1365,24 @@ pub(super) async fn utterance(
                 let value = field.text().await.unwrap_or_default();
                 auto_dispatch = matches!(value.trim(), "1" | "true" | "yes");
             }
+            "was_interrupting" => {
+                let value = field.text().await.unwrap_or_default();
+                was_interrupting = matches!(value.trim(), "1" | "true" | "yes");
+            }
+            "interrupted_spoken" => {
+                let value = field.text().await.unwrap_or_default();
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    interrupted_spoken = Some(truncate_chars(trimmed, 1000));
+                }
+            }
+            "interrupted_unspoken" => {
+                let value = field.text().await.unwrap_or_default();
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    interrupted_unspoken = Some(truncate_chars(trimmed, 1000));
+                }
+            }
             _ => {}
         }
     }
@@ -1193,7 +1406,7 @@ pub(super) async fn utterance(
             ));
         }
         let reference = objects::put(&state.data_dir, &bytes)?;
-        let (text, _req_id) = transcribe_audio(
+        let (text, _req_id) = match transcribe_audio(
             &state,
             &upstream,
             bytes,
@@ -1202,7 +1415,40 @@ pub(super) async fn utterance(
             language.as_deref(),
             None,
         )
-        .await?;
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) if is_no_speech_asr_error(&err.message) => {
+                let action = if was_interrupting {
+                    "resume_playback"
+                } else {
+                    "ignore_ambient"
+                };
+                return Ok(Json(UtteranceView {
+                    transcript: String::new(),
+                    audio_ref: Some(reference),
+                    media_type: Some(audio_media_type),
+                    decision: RouterDecision {
+                        action: action.to_owned(),
+                        thread_id: None,
+                        control_op: None,
+                        title: None,
+                        prompt: None,
+                        reply: String::new(),
+                        confirm_required: false,
+                        ambient_reason: Some("no_speech_detected".to_owned()),
+                    },
+                    sentences: Vec::new(),
+                    dispatched: false,
+                    dispatched_thread_id: None,
+                    target_thread_title: None,
+                    master_thread_id: settings.master_thread_id.clone(),
+                    turn_record_idx: None,
+                    streaming: false,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
         let stt_model = settings.effective_stt_model.clone();
         let ref_for_db = reference.clone();
         let text_for_db = text.clone();
@@ -1218,6 +1464,61 @@ pub(super) async fn utterance(
             "either an audio clip or text input is required",
         ));
     };
+
+    if is_empty_or_asr_hallucination(&transcript) {
+        let action = if was_interrupting {
+            "resume_playback"
+        } else {
+            "ignore_ambient"
+        };
+        return Ok(Json(UtteranceView {
+            transcript,
+            audio_ref,
+            media_type,
+            decision: RouterDecision {
+                action: action.to_owned(),
+                thread_id: None,
+                control_op: None,
+                title: None,
+                prompt: None,
+                reply: String::new(),
+                confirm_required: false,
+                ambient_reason: Some("empty_or_hallucination".to_owned()),
+            },
+            sentences: Vec::new(),
+            dispatched: false,
+            dispatched_thread_id: None,
+            target_thread_title: None,
+            master_thread_id: settings.master_thread_id.clone(),
+            turn_record_idx: None,
+            streaming: false,
+        }));
+    }
+
+    if was_interrupting && is_backchannel_continuation(&transcript) {
+        return Ok(Json(UtteranceView {
+            transcript,
+            audio_ref,
+            media_type,
+            decision: RouterDecision {
+                action: "resume_playback".to_owned(),
+                thread_id: None,
+                control_op: None,
+                title: None,
+                prompt: None,
+                reply: String::new(),
+                confirm_required: false,
+                ambient_reason: Some("backchannel_continue".to_owned()),
+            },
+            sentences: Vec::new(),
+            dispatched: false,
+            dispatched_thread_id: None,
+            target_thread_title: None,
+            master_thread_id: settings.master_thread_id.clone(),
+            turn_record_idx: None,
+            streaming: false,
+        }));
+    }
 
     let presence_mode = presence_override.unwrap_or_else(|| settings.presence_mode.clone());
     if presence_mode == "shared"
@@ -1263,6 +1564,26 @@ pub(super) async fn utterance(
             "[用户当前聚焦线程] 《{}》(id: {}, 状态: {})",
             focused.title, focused.id, focused.display_status
         );
+        append_master_context(&state, &identity.user, &note).await;
+    }
+
+    if was_interrupting && (interrupted_spoken.is_some() || interrupted_unspoken.is_some()) {
+        let spoken = interrupted_spoken.as_deref().unwrap_or("");
+        let unspoken = interrupted_unspoken.as_deref().unwrap_or("");
+        let is_en = language
+            .as_deref()
+            .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
+        let note = if is_en {
+            format!(
+                "[Voice Interruption Context] The user stepped in while you were speaking. Already spoken: \"{}\". Unspoken remainder: \"{}\". Address their interruption naturally without repeating what they already heard; if they ask you to continue, pick up from the unspoken remainder.",
+                spoken, unspoken
+            )
+        } else {
+            format!(
+                "[语音打断上下文] 你上一轮播报中途被用户插话打断。用户已听到的部分：「{}」；尚未播出的后半段：「{}」。请自然承接用户的插话，不要机械重复用户已经听过的内容；如果用户示意继续，则从尚未播出的断点处自然接着说完。",
+                spoken, unspoken
+            )
+        };
         append_master_context(&state, &identity.user, &note).await;
     }
 

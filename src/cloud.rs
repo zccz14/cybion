@@ -942,8 +942,16 @@ async fn transcribe_audio(
     language: Option<&str>,
     prompt: Option<&str>,
 ) -> Result<(String, Option<String>), ApiError> {
+    let file_name = match media_type {
+        "audio/wav" | "audio/wave" | "audio/x-wav" => "audio.wav",
+        "audio/webm" => "audio.webm",
+        "audio/ogg" => "audio.ogg",
+        "audio/mpeg" | "audio/mp3" => "audio.mp3",
+        "audio/mp4" | "audio/m4a" => "audio.m4a",
+        _ => "audio",
+    };
     let part = reqwest::multipart::Part::bytes(bytes)
-        .file_name("audio")
+        .file_name(file_name)
         .mime_str(media_type)
         .map_err(ApiError::internal)?;
     let mut form = reqwest::multipart::Form::new()
@@ -1543,6 +1551,7 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/voice/dispatch", post(voice::dispatch))
         .route("/api/voice/master/reset", post(voice::reset_master_thread))
+        .route("/api/voice/interrupt", post(voice::interrupt_master_thread))
         .route(
             "/api/integrations/linkit",
             get(linkit_notifications::read)

@@ -47,7 +47,7 @@ export type VoiceDeskState = {
 }
 
 export type RouterDecision = {
-  action: "master_thread" | "append_input" | "start_thread" | "answer_directly" | "control" | "clarify" | "ignore_ambient"
+  action: "master_thread" | "append_input" | "start_thread" | "answer_directly" | "control" | "clarify" | "ignore_ambient" | "resume_playback"
   thread_id?: string | null
   control_op?: "cancel" | "focus" | "brief_status" | null
   title?: string | null
@@ -239,10 +239,28 @@ export function sortVoiceThreads(threads: readonly VoiceThreadSummary[]): VoiceT
  * Tracks an exponential moving average of ambient noise floor and compares
  * current RMS against SNR thresholds (raised during playback for barge-in).
  */
+export type SnrGateEvent = "speech_start" | "barge_in_confirm" | "speech_end" | "speech_abort" | "none"
+
+export const VAD_FRAME_MS = 50
+export const VAD_IDLE_ENTER_FRAMES = 3          // 150ms to start listening when idle
+export const VAD_BARGE_ENTER_FRAMES = 4         // 200ms sustained speech to soft-duck playback
+export const VAD_BARGE_CONFIRM_VOICED_FRAMES = 7 // 350ms cumulative voiced energy to confirm real interruption
+export const VAD_MIN_VALID_VOICED_FRAMES = 5    // <250ms total voiced energy is treated as transient noise/cough
+export const VAD_SILENCE_END_FRAMES = 16        // 800ms natural pause hangover before finalizing a turn
+export const VAD_UNCONFIRMED_ABORT_FRAMES = 8   // 400ms silence after unconfirmed soft-duck quickly resumes playback
+export const VAD_POST_PLAYBACK_GUARD_FRAMES = 5 // 250ms echo-tail guard after playback stops
+export const VAD_MAX_SPEECH_FRAMES = 900        // 45s hard cap per single utterance segment
+export const VAD_MIN_VOICE_BAND_RATIO = 0.25    // 300-3400Hz energy ratio required to reject thumps/desk taps
+
 export type SnrGateState = {
   noiseFloor: number
   speechFrames: number
   silenceFrames: number
+  voicedFrames: number
+  totalSpeechFrames: number
+  bargeInStartedDuringPlayback: boolean
+  bargeInConfirmed: boolean
+  postPlaybackHoldFrames: number
   speaking: boolean
 }
 
@@ -251,6 +269,11 @@ export function createSnrGateState(): SnrGateState {
     noiseFloor: 0.012,
     speechFrames: 0,
     silenceFrames: 0,
+    voicedFrames: 0,
+    totalSpeechFrames: 0,
+    bargeInStartedDuringPlayback: false,
+    bargeInConfirmed: false,
+    postPlaybackHoldFrames: 0,
     speaking: false,
   }
 }
@@ -258,37 +281,143 @@ export function createSnrGateState(): SnrGateState {
 export function stepSnrGate(
   state: SnrGateState,
   rms: number,
-  options: { playbackActive: boolean; presenceMode: PresenceMode },
-): { next: SnrGateState; event: "speech_start" | "speech_end" | "none" } {
-  const snrMultiplier = options.playbackActive ? 4.2 : options.presenceMode === "shared" ? 2.8 : 2.1
-  const minRms = options.playbackActive ? 0.065 : options.presenceMode === "shared" ? 0.032 : 0.02
-  const threshold = Math.max(minRms, state.noiseFloor * snrMultiplier)
-  const isVoice = rms >= threshold
+  options: { playbackActive: boolean; presenceMode: PresenceMode; voiceBandRatio?: number },
+): { next: SnrGateState; event: SnrGateEvent } {
+  const nextHoldFrames = options.playbackActive
+    ? VAD_POST_PLAYBACK_GUARD_FRAMES
+    : Math.max(0, state.postPlaybackHoldFrames - 1)
+  const effectivePlaybackGuard = options.playbackActive || state.postPlaybackHoldFrames > 0
+
+  const enterMultiplier = effectivePlaybackGuard ? 3.8 : options.presenceMode === "shared" ? 2.8 : 2.1
+  const enterMinRms = effectivePlaybackGuard ? 0.055 : options.presenceMode === "shared" ? 0.032 : 0.02
+  const enterThreshold = Math.max(enterMinRms, state.noiseFloor * enterMultiplier)
+  // Lower hold threshold (hysteresis) keeps natural trailing syllables and mid-sentence
+  // dips from prematurely tripping the silence counter.
+  const holdThreshold = Math.max(0.014, enterThreshold * (effectivePlaybackGuard ? 0.55 : 0.58))
+  const voiceBandOk = options.voiceBandRatio === undefined || options.voiceBandRatio >= VAD_MIN_VOICE_BAND_RATIO
 
   if (!state.speaking) {
-    const noiseFloor = isVoice ? state.noiseFloor : state.noiseFloor * 0.94 + Math.min(rms, 0.08) * 0.06
+    const isVoice = rms >= enterThreshold && voiceBandOk
+    // Freeze noise floor tracking during playback / echo tail so assistant audio never inflates it.
+    const noiseFloor =
+      isVoice || effectivePlaybackGuard
+        ? state.noiseFloor
+        : state.noiseFloor * 0.94 + Math.min(rms, 0.08) * 0.06
     const speechFrames = isVoice ? state.speechFrames + 1 : 0
-    if (speechFrames >= 3) {
+    const requiredEnter = effectivePlaybackGuard ? VAD_BARGE_ENTER_FRAMES : VAD_IDLE_ENTER_FRAMES
+    if (speechFrames >= requiredEnter) {
       return {
-        next: { noiseFloor, speechFrames: 0, silenceFrames: 0, speaking: true },
+        next: {
+          noiseFloor,
+          speechFrames: 0,
+          silenceFrames: 0,
+          voicedFrames: speechFrames,
+          totalSpeechFrames: speechFrames,
+          bargeInStartedDuringPlayback: options.playbackActive,
+          bargeInConfirmed: false,
+          postPlaybackHoldFrames: nextHoldFrames,
+          speaking: true,
+        },
         event: "speech_start",
       }
     }
     return {
-      next: { noiseFloor, speechFrames, silenceFrames: 0, speaking: false },
+      next: {
+        noiseFloor,
+        speechFrames,
+        silenceFrames: 0,
+        voicedFrames: 0,
+        totalSpeechFrames: 0,
+        bargeInStartedDuringPlayback: false,
+        bargeInConfirmed: false,
+        postPlaybackHoldFrames: nextHoldFrames,
+        speaking: false,
+      },
       event: "none",
     }
   }
 
+  // Once speaking, use the lower hold threshold so natural cadence never gets chopped mid-sentence.
+  const isVoice = rms >= holdThreshold && (options.voiceBandRatio === undefined || options.voiceBandRatio >= 0.18)
   const silenceFrames = isVoice ? 0 : state.silenceFrames + 1
-  if (silenceFrames >= 8) {
+  const voicedFrames = isVoice ? state.voicedFrames + 1 : state.voicedFrames
+  const totalSpeechFrames = state.totalSpeechFrames + 1
+
+  // If this turn began as a soft-duck during playback and never reached real-speech duration,
+  // abort faster (400ms silence) so playback resumes smoothly without an awkward gap.
+  if (
+    state.bargeInStartedDuringPlayback &&
+    !state.bargeInConfirmed &&
+    voicedFrames < VAD_MIN_VALID_VOICED_FRAMES &&
+    silenceFrames >= VAD_UNCONFIRMED_ABORT_FRAMES
+  ) {
     return {
-      next: { noiseFloor: state.noiseFloor, speechFrames: 0, silenceFrames: 0, speaking: false },
-      event: "speech_end",
+      next: {
+        noiseFloor: state.noiseFloor,
+        speechFrames: 0,
+        silenceFrames: 0,
+        voicedFrames: 0,
+        totalSpeechFrames: 0,
+        bargeInStartedDuringPlayback: false,
+        bargeInConfirmed: false,
+        postPlaybackHoldFrames: nextHoldFrames,
+        speaking: false,
+      },
+      event: "speech_abort",
     }
   }
+
+  if (silenceFrames >= VAD_SILENCE_END_FRAMES || totalSpeechFrames >= VAD_MAX_SPEECH_FRAMES) {
+    const valid = voicedFrames >= VAD_MIN_VALID_VOICED_FRAMES
+    return {
+      next: {
+        noiseFloor: state.noiseFloor,
+        speechFrames: 0,
+        silenceFrames: 0,
+        voicedFrames: 0,
+        totalSpeechFrames: 0,
+        bargeInStartedDuringPlayback: false,
+        bargeInConfirmed: false,
+        postPlaybackHoldFrames: nextHoldFrames,
+        speaking: false,
+      },
+      event: valid ? "speech_end" : "speech_abort",
+    }
+  }
+
+  if (
+    state.bargeInStartedDuringPlayback &&
+    !state.bargeInConfirmed &&
+    voicedFrames >= VAD_BARGE_CONFIRM_VOICED_FRAMES
+  ) {
+    return {
+      next: {
+        noiseFloor: state.noiseFloor,
+        speechFrames: 0,
+        silenceFrames,
+        voicedFrames,
+        totalSpeechFrames,
+        bargeInStartedDuringPlayback: true,
+        bargeInConfirmed: true,
+        postPlaybackHoldFrames: nextHoldFrames,
+        speaking: true,
+      },
+      event: "barge_in_confirm",
+    }
+  }
+
   return {
-    next: { noiseFloor: state.noiseFloor, speechFrames: 0, silenceFrames, speaking: true },
+    next: {
+      noiseFloor: state.noiseFloor,
+      speechFrames: 0,
+      silenceFrames,
+      voicedFrames,
+      totalSpeechFrames,
+      bargeInStartedDuringPlayback: state.bargeInStartedDuringPlayback,
+      bargeInConfirmed: state.bargeInConfirmed,
+      postPlaybackHoldFrames: nextHoldFrames,
+      speaking: true,
+    },
     event: "none",
   }
 }
