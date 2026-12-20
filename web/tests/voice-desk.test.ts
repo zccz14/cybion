@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import {
   appendAmbient,
@@ -14,6 +15,7 @@ import {
   MAX_TIMELINE_ITEMS,
   sortVoiceThreads,
   stepSnrGate,
+  VOICE_REASONING_EFFORTS,
   voiceCopy,
 } from "../src/lib/voice-desk.ts"
 
@@ -180,4 +182,23 @@ test("filterVoiceOptions matches multi-token queries across value, label, and no
     ["deepseek-tts"],
   )
   assert.deepEqual(filterVoiceOptions(sample, "nonexistent"), [])
+})
+
+test("global Voice Desk mounts in AppShell headerSlot, preserves /voice redirect, and exposes reasoning effort options", () => {
+  const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8")
+  const runtime = readFileSync(new URL("../src/components/voice-desk-runtime.tsx", import.meta.url), "utf8")
+  const panels = readFileSync(new URL("../src/components/voice-desk-panels.tsx", import.meta.url), "utf8")
+
+  assert.match(main, /<VoiceDeskProvider[\s\S]*?<AppLayout[\s\S]*?headerSlot=\{<VoiceDeskHeaderControl \/>\}/)
+  assert.doesNotMatch(main, /to: "\/voice"/)
+  assert.match(main, /path="\/voice" element=\{<VoiceDeskRouteRedirect \/>\}/)
+
+  // Idle economy invariant: global SSE only connects when alwaysOn, micActive, or modalOpen
+  assert.match(runtime, /const isLiveInterested = !globalMode \|\| alwaysOn \|\| micActive \|\| modalOpen/)
+  assert.match(runtime, /const shortcutsActive = !globalMode \|\| modalOpen/)
+  assert.match(runtime, /router_reasoning_effort: draft\.router_reasoning_effort/)
+
+  assert.deepEqual([...VOICE_REASONING_EFFORTS], ["none", "low", "medium", "high", "xhigh", "max"])
+  assert.match(panels, /VOICE_REASONING_EFFORTS/)
+  assert.match(panels, /export function VoiceSettingsPanel/)
 })

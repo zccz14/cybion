@@ -37,7 +37,7 @@ test("Work holds the Thread list, its presets and the devices, and there is no e
   // Sharing is a category of the Thread list, not a destination of its own, and a preset
   // configures how a Thread is built, so it belongs beside the list rather than under
   // configuration.
-  assert.deepEqual([...work.matchAll(/to: "([^\"]+)"/g)].map((match) => match[1]), ["/threads", "/voice", "/presets", "/workers", "/machines"])
+  assert.deepEqual([...work.matchAll(/to: "([^\"]+)"/g)].map((match) => match[1]), ["/threads", "/presets", "/workers", "/machines"])
   const configuration = main.match(/const configurationNav = \[([\s\S]*?)\n  \]/)![1]
   assert.doesNotMatch(configuration, /\/presets/)
   assert.doesNotMatch(main, /navSystem|systemNav/)

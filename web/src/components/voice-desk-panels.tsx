@@ -25,6 +25,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@zccz14/cybion-components/internal"
 import {
@@ -34,7 +35,9 @@ import {
   type DeskMeterState,
   type SelectableVoiceOption,
   type VoiceLanguage,
+  VOICE_REASONING_EFFORTS,
   type VoiceOption,
+  type VoiceReasoningEffort,
   type VoiceSettings,
   type VoiceThreadSummary,
 } from "@/lib/voice-desk"
@@ -44,6 +47,7 @@ export type VoiceSettingsDraft = {
   tts_model: string
   tts_voice: string
   router_model: string
+  router_reasoning_effort: VoiceReasoningEffort
   wake_words: string[]
 }
 
@@ -142,6 +146,7 @@ export function VoiceThreadBoard({
   hideHeader = false,
   onSelectFocus,
   onStopThread,
+  onOpenThread,
 }: {
   threads: readonly VoiceThreadSummary[]
   focusThreadId: string | null
@@ -150,6 +155,7 @@ export function VoiceThreadBoard({
   hideHeader?: boolean
   onSelectFocus: (threadId: string | null) => void
   onStopThread: (threadId: string) => void
+  onOpenThread?: (threadId: string) => void
 }) {
   const t = voiceCopy(language)
   const ordered = sortVoiceThreads(threads)
@@ -265,7 +271,7 @@ export function VoiceThreadBoard({
                       variant="ghost"
                       className="h-6 px-2 text-[11px]"
                     >
-                      <Link to={`/threads/${thread.id}`}>
+                      <Link to={`/threads/${thread.id}`} onClick={() => onOpenThread?.(thread.id)}>
                         {t.openThread}
                         <ExternalLinkIcon className="ml-1 size-3" />
                       </Link>
@@ -586,7 +592,7 @@ function VoiceConfigFields({
   return (
     <div className="grid gap-4">
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="grid gap-1.5">
+        <div className="grid min-w-0 gap-1.5">
           <Label htmlFor="voice-stt-select">{t.sttModel}</Label>
           <VoiceSearchSelect
             id="voice-stt-select"
@@ -605,7 +611,7 @@ function VoiceConfigFields({
           />
         </div>
 
-        <div className="grid gap-1.5">
+        <div className="grid min-w-0 gap-1.5">
           <Label htmlFor="voice-tts-select">{t.ttsModel}</Label>
           <VoiceSearchSelect
             id="voice-tts-select"
@@ -632,7 +638,7 @@ function VoiceConfigFields({
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="grid gap-1.5">
+        <div className="grid min-w-0 gap-1.5">
           <div className="flex min-h-6 items-center justify-between">
             <Label htmlFor="voice-voice-select">{t.ttsVoice}</Label>
             <Button
@@ -664,7 +670,7 @@ function VoiceConfigFields({
           />
         </div>
 
-        <div className="grid gap-1.5">
+        <div className="grid min-w-0 gap-1.5">
           <div className="flex min-h-6 items-center"><Label htmlFor="voice-router-select">{t.routerModel}</Label></div>
           <VoiceSearchSelect
             id="voice-router-select"
@@ -686,8 +692,39 @@ function VoiceConfigFields({
         </div>
       </div>
 
-      <div className="grid gap-1.5">
-        <Label htmlFor="voice-wake-words">{t.wakeWords}</Label>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid min-w-0 gap-1.5">
+          <Label htmlFor="voice-effort-select">{t.routerReasoningEffort}</Label>
+          <Select
+            value={draft.router_reasoning_effort}
+            onValueChange={(value) => onChange({ ...draft, router_reasoning_effort: value as VoiceReasoningEffort })}
+          >
+            <SelectTrigger id="voice-effort-select" aria-label={t.routerReasoningEffort} className="w-full min-w-0 [&_[data-slot=select-value]]:truncate">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {VOICE_REASONING_EFFORTS.map((effort) => (
+                <SelectItem key={effort} value={effort}>
+                  {effort === "none"
+                    ? t.effortNone
+                    : effort === "low"
+                      ? t.effortLow
+                      : effort === "medium"
+                        ? t.effortMedium
+                        : effort === "high"
+                          ? t.effortHigh
+                          : effort === "xhigh"
+                            ? t.effortXhigh
+                            : t.effortMax}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-xs text-muted-foreground">{t.routerReasoningEffortHint}</p>
+        </div>
+
+        <div className="grid min-w-0 gap-1.5">
+          <Label htmlFor="voice-wake-words">{t.wakeWords}</Label>
         <Input
           id="voice-wake-words"
           value={wakeText}
@@ -702,7 +739,8 @@ function VoiceConfigFields({
           }
           placeholder="Cybion, 赛比翁"
         />
-        <p className="text-xs text-muted-foreground">{t.wakeWordsHint}</p>
+          <p className="text-xs text-muted-foreground">{t.wakeWordsHint}</p>
+        </div>
       </div>
     </div>
   )
@@ -716,6 +754,7 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
   onSave: (draft: VoiceSettingsDraft) => void
   onTestVoice: (model: string, voice: string) => void
   onTtsModelChange: (model: string) => void
+  onNavigateConfig?: () => void
 }) {
   const {
     language,
@@ -736,6 +775,7 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
     router_model: settings.router_model,
+    router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
   })
 
@@ -777,7 +817,7 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
             <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
               <span>{t.setupNormMissing}</span>
               <Button asChild size="sm" variant="outline">
-                <Link to="/configuration">{t.setupOpenConfig}</Link>
+                <Link to="/configuration" onClick={() => props.onNavigateConfig?.()}>{t.setupOpenConfig}</Link>
               </Button>
             </AlertDescription>
           </Alert>
@@ -835,6 +875,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
     router_model: settings.router_model,
+    router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
   })
 
@@ -847,6 +888,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
         tts_model: settings.tts_model,
         tts_voice: settings.tts_voice,
         router_model: settings.router_model,
+        router_reasoning_effort: settings.router_reasoning_effort ?? "none",
         wake_words: settings.wake_words,
       })
     }
@@ -892,5 +934,105 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+
+export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
+  active: boolean
+  language: VoiceLanguage
+  settings: VoiceSettings
+  saving: boolean
+  testingVoice: boolean
+  onSave: (draft: VoiceSettingsDraft) => void
+  onCancel?: () => void
+  onNavigateConfig?: () => void
+  onTestVoice: (model: string, voice: string) => void
+  onTtsModelChange: (model: string) => void
+}) {
+  const {
+    active,
+    language,
+    settings,
+    voices,
+    voicesModel,
+    loadingVoices,
+    saving,
+    onSave,
+    onCancel,
+    onTestVoice,
+    onTtsModelChange,
+  } = props
+  const t = voiceCopy(language)
+  const wasActiveRef = useRef(false)
+  const [draft, setDraft] = useState<VoiceSettingsDraft>({
+    stt_model: settings.stt_model || settings.effective_stt_model,
+    tts_model: settings.tts_model,
+    tts_voice: settings.tts_voice,
+    router_model: settings.router_model,
+    router_reasoning_effort: settings.router_reasoning_effort ?? "none",
+    wake_words: settings.wake_words,
+  })
+
+  useEffect(() => {
+    if (active && !wasActiveRef.current) {
+      setDraft({
+        stt_model: settings.stt_model || settings.effective_stt_model,
+        tts_model: settings.tts_model,
+        tts_voice: settings.tts_voice,
+        router_model: settings.router_model,
+        router_reasoning_effort: settings.router_reasoning_effort ?? "none",
+        wake_words: settings.wake_words,
+      })
+    }
+    wasActiveRef.current = active
+  }, [active, settings])
+
+  useEffect(() => {
+    if (active) onTtsModelChange(draft.tts_model)
+  }, [active, draft.tts_model, onTtsModelChange])
+
+  useEffect(() => {
+    if (!active || loadingVoices || !draft.tts_model || voicesModel !== draft.tts_model || voices.length === 0) return
+    setDraft((prev) => {
+      if (prev.tts_model !== voicesModel) return prev
+      if (prev.tts_voice && voices.some((v) => v.id === prev.tts_voice)) return prev
+      return { ...prev, tts_voice: voices[0].id }
+    })
+  }, [active, draft.tts_model, loadingVoices, voices, voicesModel])
+
+  const canSave = Boolean(draft.stt_model.trim() && draft.tts_model.trim() && draft.tts_voice.trim())
+
+  return (
+    <div className="flex flex-col gap-4" data-slot="voice-settings-panel">
+      {!settings.norm_configured && (
+        <Alert variant="destructive">
+          <AlertCircleIcon className="size-4" />
+          <AlertTitle>{t.setupTitle}</AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>{t.setupNormMissing}</span>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/configuration" onClick={() => props.onNavigateConfig?.()}>{t.setupOpenConfig}</Link>
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+      <VoiceConfigFields
+        {...props}
+        draft={draft}
+        onChange={setDraft}
+        onTestVoice={() => onTestVoice(draft.tts_model, draft.tts_voice)}
+      />
+      <div className="flex justify-end gap-2 border-t border-border pt-3">
+        {onCancel && (
+          <Button type="button" variant="outline" onClick={onCancel}>
+            {t.close}
+          </Button>
+        )}
+        <Button type="button" disabled={saving || !canSave} onClick={() => onSave(draft)}>
+          {saving ? t.saving : t.saveSettings}
+        </Button>
+      </div>
+    </div>
   )
 }

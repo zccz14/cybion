@@ -3,6 +3,8 @@ export type PresenceMode = "solo" | "shared"
 export type InputMode = "vad" | "ptt"
 export type VoicePriority = "P0" | "P1" | "P2"
 export type DeskMeterState = "idle" | "listening" | "processing" | "speaking" | "muted" | "hot_window"
+export type VoiceReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max"
+export const VOICE_REASONING_EFFORTS: readonly VoiceReasoningEffort[] = ["none", "low", "medium", "high", "xhigh", "max"]
 
 export type VoiceSettings = {
   stt_model: string
@@ -11,6 +13,7 @@ export type VoiceSettings = {
   tts_voice: string
   router_model: string
   effective_router_model: string
+  router_reasoning_effort: VoiceReasoningEffort
   presence_mode: PresenceMode
   wake_words: string[]
   input_mode: InputMode
@@ -359,6 +362,21 @@ const copy = {
     ttsModel: "Text-to-speech (TTS)",
     ttsVoice: "Voice",
     routerModel: "Fast router model (optional)",
+    routerReasoningEffort: "Reasoning effort",
+    routerReasoningEffortHint: "Used by Voice Router and spoken briefings. Default is none for lowest latency.",
+    effortNone: "none (fastest · no thinking)",
+    effortLow: "low",
+    effortMedium: "medium",
+    effortHigh: "high",
+    effortXhigh: "xhigh",
+    effortMax: "max",
+    headerIdle: "Voice",
+    headerOnline: "Voice live",
+    headerSetup: "Voice setup",
+    alwaysOnLabel: "Stay online",
+    alwaysOnHint: "Keep voice link & briefings alive across pages",
+    tabControl: "Control",
+    tabSettings: "Settings",
     wakeWords: "Wake words (Shared room)",
     wakeWordsHint: "Comma-separated names used to open a 45s conversation window in Shared room mode.",
     pickModel: "Select model",
@@ -447,6 +465,21 @@ const copy = {
     ttsModel: "语音合成模型（TTS）",
     ttsVoice: "播报音色",
     routerModel: "快路由模型（可选）",
+    routerReasoningEffort: "推理强度（Reasoning effort）",
+    routerReasoningEffortHint: "用于语音路由与主播简报语音稿生成，默认 none 以获得最低延迟。",
+    effortNone: "none（默认 · 关闭思考，最快）",
+    effortLow: "low（低）",
+    effortMedium: "medium（中）",
+    effortHigh: "high（高）",
+    effortXhigh: "xhigh（极高）",
+    effortMax: "max（最大）",
+    headerIdle: "语音总控",
+    headerOnline: "语音在线",
+    headerSetup: "配置语音",
+    alwaysOnLabel: "后台常驻",
+    alwaysOnHint: "切换线程页面时保持播报与挂机不断线",
+    tabControl: "总控台",
+    tabSettings: "语音配置",
     wakeWords: "唤醒称呼（有人模式）",
     wakeWordsHint: "用逗号分隔。有人模式下命中称呼即可开启 45 秒连续对话热窗。",
     pickModel: "选择模型",

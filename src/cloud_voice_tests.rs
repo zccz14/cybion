@@ -81,6 +81,7 @@ async fn voice_settings_crud_and_readiness_work() {
     assert!(!initial.ready);
     assert_eq!(initial.presence_mode, "solo");
     assert_eq!(initial.input_mode, "vad");
+    assert_eq!(initial.router_reasoning_effort, "none");
 
     insert_upstream_with_key(&state, &user, "norm", "http://127.0.0.1:9/v1", "sk-norm").await;
 
@@ -92,6 +93,7 @@ async fn voice_settings_crud_and_readiness_work() {
             tts_model: Some("qwen3-tts-flash".to_owned()),
             tts_voice: Some("Cherry".to_owned()),
             router_model: Some("gpt-5-mini".to_owned()),
+            router_reasoning_effort: Some("low".to_owned()),
             presence_mode: Some("shared".to_owned()),
             wake_words: Some(vec!["Cybion".to_owned(), "总控".to_owned()]),
             input_mode: Some("ptt".to_owned()),
@@ -105,6 +107,7 @@ async fn voice_settings_crud_and_readiness_work() {
     assert_eq!(updated.tts_model, "qwen3-tts-flash");
     assert_eq!(updated.tts_voice, "Cherry");
     assert_eq!(updated.effective_router_model, "gpt-5-mini");
+    assert_eq!(updated.router_reasoning_effort, "low");
     assert_eq!(updated.presence_mode, "shared");
     assert_eq!(updated.input_mode, "ptt");
     assert_eq!(updated.wake_words, vec!["Cybion", "总控"]);
@@ -223,4 +226,122 @@ async fn voice_voices_and_speak_proxy_to_account_upstream() {
         Some("audio/wav")
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn voice_settings_reject_invalid_reasoning_effort_and_forward_effort_to_responses() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "voice-effort-user").unwrap();
+
+    let invalid = voice::update_settings(
+        State(state.clone()),
+        identity(&user),
+        Json(voice::UpdateVoiceSettingsInput {
+            stt_model: None,
+            tts_model: None,
+            tts_voice: None,
+            router_model: None,
+            router_reasoning_effort: Some("ultra".to_owned()),
+            presence_mode: None,
+            wake_words: None,
+            input_mode: None,
+        }),
+    )
+    .await;
+    assert!(invalid.is_err());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(idx) = text.find("\r\n\r\n") {
+                    let head = &text[..idx];
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= idx + 4 + content_len {
+                        let body_slice = &raw[idx + 4..idx + 4 + content_len];
+                        captured.push(serde_json::from_slice::<Value>(body_slice).unwrap());
+                        break;
+                    }
+                }
+            }
+            let body = json!({
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "简报完成。" }]
+                }]
+            })
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        captured
+    });
+
+    insert_upstream_with_key(
+        &state,
+        &user,
+        "norm",
+        &format!("http://127.0.0.1:{port}/v1"),
+        "sk-effort",
+    )
+    .await;
+
+    let (mut rx, _guard) = state.voice.subscribe(&user.id);
+    // Default effort is "none"
+    voice::on_machine_alert(&state, &user, Some("t-effort-1"), "check disk").await;
+    let first = rx.recv().await.unwrap();
+    assert_eq!(first.summary, "简报完成。");
+
+    // Update effort to "low"
+    let _ = voice::update_settings(
+        State(state.clone()),
+        identity(&user),
+        Json(voice::UpdateVoiceSettingsInput {
+            stt_model: None,
+            tts_model: None,
+            tts_voice: None,
+            router_model: None,
+            router_reasoning_effort: Some("low".to_owned()),
+            presence_mode: None,
+            wake_words: None,
+            input_mode: None,
+        }),
+    )
+    .await
+    .unwrap();
+    voice::on_machine_alert(&state, &user, Some("t-effort-2"), "check cpu").await;
+    let second = rx.recv().await.unwrap();
+    assert_eq!(second.summary, "简报完成。");
+
+    let captured = server.await.unwrap();
+    assert_eq!(captured[0]["reasoning"]["effort"], json!("none"));
+    assert_eq!(captured[1]["reasoning"]["effort"], json!("low"));
 }
