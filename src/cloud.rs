@@ -187,7 +187,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 75;
+const USER_SCHEMA_VERSION: i64 = 76;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2326,6 +2326,7 @@ CREATE TABLE IF NOT EXISTS voice_settings (
   wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
   input_mode TEXT NOT NULL DEFAULT 'vad' CHECK(input_mode IN ('vad','ptt')),
   master_thread_id TEXT NOT NULL DEFAULT '',
+  filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 "#;
@@ -2858,6 +2859,23 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
         transaction
             .execute(
                 "ALTER TABLE threads ADD COLUMN workspace_control INTEGER NOT NULL DEFAULT 0 CHECK(workspace_control IN (0,1))",
+                [],
+            )
+            .map_err(ApiError::internal)?;
+    }
+    // Schema 76 adds `filler_decision_model` to `voice_settings` so Voice Desk
+    // can classify spoken utterances into semantic filler buckets in parallel
+    // with STT via Norm `POST /v1/decisions` (defaulting to `gemini-decision-1`,
+    // empty string disables opening filler classification).
+    let has_filler_decision_model: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='filler_decision_model')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_filler_decision_model {
+        transaction
+            .execute(
+                "ALTER TABLE voice_settings ADD COLUMN filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1'",
                 [],
             )
             .map_err(ApiError::internal)?;

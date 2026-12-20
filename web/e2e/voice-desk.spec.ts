@@ -16,6 +16,7 @@ async function stubVoiceApi(page: Page, ready = true) {
     wake_words: ["Cybion", "赛比翁"],
     input_mode: "vad",
     master_thread_id: ready ? "th-master-1" : null,
+    filler_decision_model: "gemini-decision-1",
     norm_configured: true,
     ready,
     updated_at: 1,
@@ -92,7 +93,9 @@ async function stubVoiceApi(page: Page, ready = true) {
         ? ["cosyvoice-v3.5-flash", "deepseek-tts", "eleven_v3", "qwen3-tts-flash"]
         : kind === "sst"
           ? ["gpt-4o-transcribe", "qwen-audio-3.0-asr-flash", "scribe_v2"]
-          : ["claude-sonnet-4-6", "gpt-5.4", "gpt-5.4-mini"]
+          : kind === "decision"
+            ? ["gemini-decision-1", "gpt-6-luna-decision", "jev-1.14"]
+            : ["claude-sonnet-4-6", "gpt-5.4", "gpt-5.4-mini"]
     return route.fulfill({
       json: { upstreams: [{ name: "norm.ntnl.io", models, error: null }] },
     })
@@ -143,7 +146,7 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
   const dialog = page.getByRole("dialog", { name: "语音配置" })
   await expect(dialog).toBeVisible()
 
-  await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["sst", "tts", "chat"]))
+  await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["sst", "tts", "chat", "decision"]))
 
   const ttsTrigger = dialog.locator("#voice-tts-select")
   await ttsTrigger.click()
@@ -167,12 +170,21 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
   await effortTrigger.click()
   await page.getByRole("option", { name: /low/ }).click()
 
+  // Verify filler decision model defaults to gemini-decision-1 and can be switched
+  const decisionTrigger = dialog.locator("#voice-filler-decision-select")
+  await expect(decisionTrigger).toContainText("gemini-decision-1")
+  await decisionTrigger.click()
+  const decisionListbox = page.getByRole("listbox", { name: "垫音决策模型" })
+  await expect(decisionListbox).toContainText("jev-1.14")
+  await decisionListbox.getByRole("option", { name: /jev-1\.14/ }).click()
+
   await dialog.getByRole("button", { name: "保存并启用" }).click()
   await expect(dialog).toBeHidden()
   expect(savedPayloads.at(-1)).toMatchObject({
     tts_model: "eleven_v3",
     tts_voice: "rachel",
     router_reasoning_effort: "low",
+    filler_decision_model: "jev-1.14",
   })
 })
 

@@ -83,6 +83,7 @@ async fn voice_settings_crud_and_readiness_work() {
             presence_mode: Some("shared".to_owned()),
             wake_words: Some(vec!["Cybion".to_owned(), "总控".to_owned()]),
             input_mode: Some("ptt".to_owned()),
+            filler_decision_model: Some("jev-1.14".to_owned()),
         }),
     )
     .await
@@ -97,6 +98,7 @@ async fn voice_settings_crud_and_readiness_work() {
     assert_eq!(updated.presence_mode, "shared");
     assert_eq!(updated.input_mode, "ptt");
     assert_eq!(updated.wake_words, vec!["Cybion", "总控"]);
+    assert_eq!(updated.filler_decision_model, "jev-1.14");
 }
 
 #[tokio::test]
@@ -231,6 +233,7 @@ async fn voice_settings_reject_invalid_reasoning_effort_and_forward_effort_to_re
             presence_mode: None,
             wake_words: None,
             input_mode: None,
+            filler_decision_model: None,
         }),
     )
     .await;
@@ -319,6 +322,7 @@ async fn voice_settings_reject_invalid_reasoning_effort_and_forward_effort_to_re
             presence_mode: None,
             wake_words: None,
             input_mode: None,
+            filler_decision_model: None,
         }),
     )
     .await
@@ -446,6 +450,7 @@ async fn voice_master_thread_lifecycle_reset_and_briefing_context_memory() {
             presence_mode: None,
             wake_words: None,
             input_mode: None,
+            filler_decision_model: None,
         }),
     )
     .await
@@ -898,6 +903,265 @@ async fn voice_utterance_transcribes_once_and_sends_pure_audio_without_duplicate
         1,
         "compiled model prompt must include the user's spoken transcript exactly once"
     );
+
+    server.abort();
+    upstream_server.abort();
+}
+
+#[test]
+fn filler_decision_helpers_enforce_whitelist_confidence_and_audio_support() {
+    assert!(voice::decision_model_supports_audio("gemini-decision-1"));
+    assert!(voice::decision_model_supports_audio(
+        "google/gemini-decision-2"
+    ));
+    assert!(voice::decision_model_supports_audio("clef-omni"));
+    assert!(!voice::decision_model_supports_audio("jev-1.14"));
+    assert!(!voice::decision_model_supports_audio("gpt-6-luna-decision"));
+
+    assert_eq!(voice::audio_format_from_media_type("audio/wav"), "wav");
+    assert_eq!(
+        voice::audio_format_from_media_type("audio/x-wav; codecs=pcm"),
+        "wav"
+    );
+    assert_eq!(voice::audio_format_from_media_type("audio/mpeg"), "mp3");
+    assert_eq!(
+        voice::audio_format_from_media_type("audio/webm;codecs=opus"),
+        "webm"
+    );
+
+    // High-confidence whitelisted bucket passes
+    assert_eq!(
+        voice::parse_filler_decision_bucket(&json!({
+            "answers": {
+                "filler": {
+                    "type": "choice",
+                    "choice": "check_lookup",
+                    "confidence": 0.88,
+                    "probabilities": { "check_lookup": 0.88, "none": 0.05 }
+                }
+            }
+        })),
+        "check_lookup"
+    );
+    // Low confidence (< 0.70) falls back to none
+    assert_eq!(
+        voice::parse_filler_decision_bucket(&json!({
+            "answers": {
+                "filler": {
+                    "type": "choice",
+                    "choice": "execute_action",
+                    "confidence": 0.52,
+                    "probabilities": { "execute_action": 0.52, "none": 0.40 }
+                }
+            }
+        })),
+        "none"
+    );
+    // Unknown choice falls back to none
+    assert_eq!(
+        voice::parse_filler_decision_bucket(&json!({
+            "answers": {
+                "filler": {
+                    "type": "choice",
+                    "choice": "unexpected_bucket",
+                    "confidence": 0.99
+                }
+            }
+        })),
+        "none"
+    );
+    // Missing confidence falls back to probabilities[choice]
+    assert_eq!(
+        voice::parse_filler_decision_bucket(&json!({
+            "answers": {
+                "filler": {
+                    "type": "choice",
+                    "choice": "think_analyze",
+                    "probabilities": { "think_analyze": 0.81 }
+                }
+            }
+        })),
+        "think_analyze"
+    );
+}
+
+#[tokio::test]
+async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_and_disabled() {
+    let decision_requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let decision_requests_cb = decision_requests.clone();
+    let decision_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let decision_status_cb = decision_status.clone();
+
+    let fake_upstream = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(|| async {
+                Json(json!({ "text": "帮我看看生产服务器磁盘还剩多少" }))
+            }),
+        )
+        .route(
+            "/v1/decisions",
+            post(move |Json(body): Json<Value>| {
+                let captured = decision_requests_cb.clone();
+                let status = decision_status_cb.clone();
+                async move {
+                    captured.lock().await.push(body);
+                    let code = status.load(std::sync::atomic::Ordering::SeqCst);
+                    if code != 200 {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "upstream_boom" })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "object": "decision",
+                            "model": "gemini-decision-1",
+                            "answers": {
+                                "filler": {
+                                    "type": "choice",
+                                    "choice": "check_lookup",
+                                    "confidence": 0.94,
+                                    "probabilities": {
+                                        "check_lookup": 0.94,
+                                        "none": 0.03
+                                    }
+                                }
+                            }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(|| async {
+                let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"磁盘充足。\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_filler\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"磁盘充足。\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n";
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+            }),
+        );
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_server = tokio::spawn(async move {
+        axum::serve(upstream_listener, fake_upstream).await.unwrap();
+    });
+
+    let (_root, state) = test_state();
+    let user = User {
+        id: "voice-filler-decision-user".to_owned(),
+        path: state.data_dir.join("voice-filler-decision-user.db"),
+    };
+    let app = Router::new()
+        .route("/api/voice/settings", put(voice::update_settings))
+        .route("/api/voice/utterance", post(voice::utterance))
+        .layer(identity(&user))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    insert_upstream_with_key(
+        &state,
+        &user,
+        "norm",
+        &format!("http://{upstream_addr}/v1"),
+        "sk-filler-test",
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    // 1. Default filler_decision_model is gemini-decision-1 -> audio WAV sent directly as input_audio
+    let settings_resp = client
+        .put(format!("http://{address}/api/voice/settings"))
+        .json(&json!({
+            "stt_model": "qwen-asr",
+            "tts_model": "qwen-tts",
+            "tts_voice": "Cherry",
+            "router_model": "gpt-5.4-mini",
+            "router_reasoning_effort": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settings_resp.status(), reqwest::StatusCode::OK);
+    let settings_json: Value = settings_resp.json().await.unwrap();
+    assert_eq!(settings_json["filler_decision_model"], "gemini-decision-1");
+
+    let send_wav = |client: &reqwest::Client| {
+        let wav_part =
+            reqwest::multipart::Part::bytes(b"RIFF\x24\x00\x00\x00WAVEfmt-filler".to_vec())
+                .file_name("utterance.wav")
+                .mime_str("audio/wav")
+                .unwrap();
+        let form = reqwest::multipart::Form::new()
+            .part("audio", wav_part)
+            .text("was_interrupting", "false")
+            .text("language", "zh");
+        client
+            .post(format!("http://{address}/api/voice/utterance"))
+            .multipart(form)
+            .send()
+    };
+
+    let resp = send_wav(&client).await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["decision"]["action"], "master_thread");
+    assert_eq!(body["filler_bucket"], "check_lookup");
+    {
+        let reqs = decision_requests.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["model"], "gemini-decision-1");
+        assert_eq!(reqs[0]["state"][0]["type"], "input_audio");
+        assert_eq!(reqs[0]["state"][0]["input_audio"]["format"], "wav");
+    }
+
+    // 2. Upstream /v1/decisions 500 degrades gracefully to "none" without breaking enqueue
+    decision_status.store(500, std::sync::atomic::Ordering::SeqCst);
+    let resp_err = send_wav(&client).await.unwrap();
+    assert_eq!(resp_err.status(), reqwest::StatusCode::OK);
+    let body_err: Value = resp_err.json().await.unwrap();
+    assert_eq!(body_err["decision"]["action"], "master_thread");
+    assert_eq!(body_err["filler_bucket"], "none");
+
+    // 3. Text-only decision model (jev-1.14) sends transcript text state instead of input_audio
+    decision_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    client
+        .put(format!("http://{address}/api/voice/settings"))
+        .json(&json!({ "filler_decision_model": "jev-1.14" }))
+        .send()
+        .await
+        .unwrap();
+    let resp_text = send_wav(&client).await.unwrap();
+    assert_eq!(resp_text.status(), reqwest::StatusCode::OK);
+    let body_text: Value = resp_text.json().await.unwrap();
+    assert_eq!(body_text["filler_bucket"], "check_lookup");
+    {
+        let reqs = decision_requests.lock().await;
+        let last = reqs.last().unwrap();
+        assert_eq!(last["model"], "jev-1.14");
+        assert_eq!(last["state"], "帮我看看生产服务器磁盘还剩多少");
+    }
+
+    // 4. Empty filler_decision_model disables /v1/decisions completely (0 extra calls)
+    let count_before_disable = decision_requests.lock().await.len();
+    client
+        .put(format!("http://{address}/api/voice/settings"))
+        .json(&json!({ "filler_decision_model": "" }))
+        .send()
+        .await
+        .unwrap();
+    let resp_off = send_wav(&client).await.unwrap();
+    assert_eq!(resp_off.status(), reqwest::StatusCode::OK);
+    let body_off: Value = resp_off.json().await.unwrap();
+    assert_eq!(body_off["filler_bucket"], "none");
+    assert_eq!(decision_requests.lock().await.len(), count_before_disable);
 
     server.abort();
     upstream_server.abort();

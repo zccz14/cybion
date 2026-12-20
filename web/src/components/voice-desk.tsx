@@ -180,12 +180,15 @@ function VoiceDeskModal() {
     sttModels,
     ttsModels,
     chatModels,
+    decisionModels,
     sttLoading,
     ttsLoading,
     chatLoading,
+    decisionLoading,
     sttError,
     ttsError,
     chatError,
+    decisionError,
     voices,
     voicesModel,
     voicesLoading,
@@ -275,12 +278,15 @@ function VoiceDeskModal() {
               sttModels={sttModels}
               ttsModels={ttsModels}
               chatModels={chatModels}
+              decisionModels={decisionModels}
               loadingStt={sttLoading}
               loadingTts={ttsLoading}
               loadingChat={chatLoading}
+              loadingDecision={decisionLoading}
               sttError={sttError}
               ttsError={ttsError}
               chatError={chatError}
+              decisionError={decisionError}
               voices={voices}
               voicesModel={voicesModel}
               loadingVoices={voicesLoading}
@@ -342,12 +348,15 @@ function VoiceDeskStandalone(props: VoiceDeskProps) {
           sttModels={runtime.sttModels}
           ttsModels={runtime.ttsModels}
           chatModels={runtime.chatModels}
+          decisionModels={runtime.decisionModels}
           loadingStt={runtime.sttLoading}
           loadingTts={runtime.ttsLoading}
           loadingChat={runtime.chatLoading}
+          loadingDecision={runtime.decisionLoading}
           sttError={runtime.sttError}
           ttsError={runtime.ttsError}
           chatError={runtime.chatError}
+          decisionError={runtime.decisionError}
           voices={runtime.voices}
           voicesModel={runtime.voicesModel}
           loadingVoices={runtime.voicesLoading}
@@ -407,12 +416,15 @@ function VoiceDeskControlBody({
     sttModels,
     ttsModels,
     chatModels,
+    decisionModels,
     sttLoading,
     ttsLoading,
     chatLoading,
+    decisionLoading,
     sttError,
     ttsError,
     chatError,
+    decisionError,
     voices,
     voicesModel,
     voicesLoading,
@@ -448,12 +460,15 @@ function VoiceDeskControlBody({
         sttModels={sttModels}
         ttsModels={ttsModels}
         chatModels={chatModels}
+        decisionModels={decisionModels}
         loadingStt={sttLoading}
         loadingTts={ttsLoading}
         loadingChat={chatLoading}
+        loadingDecision={decisionLoading}
         sttError={sttError}
         ttsError={ttsError}
         chatError={chatError}
+        decisionError={decisionError}
         voices={voices}
         voicesModel={voicesModel}
         loadingVoices={voicesLoading}
