@@ -52,7 +52,6 @@ import {
   LayersIcon,
   LogsIcon,
   MessagesSquareIcon,
-  MicIcon,
   MonitorIcon,
   PencilIcon,
   PlusIcon,
@@ -113,7 +112,7 @@ import { SqlPerformance } from "@/components/sql-performance"
 import { WorkerAudit } from "@/components/worker-audit"
 import { WorkerConnections } from "@/components/worker-connections"
 import { UltimateMachines } from "@/components/ultimate-machines"
-import { VoiceDesk } from "@/components/voice-desk"
+import { VoiceDeskHeaderControl, VoiceDeskProvider, useOptionalGlobalVoiceDesk } from "@/components/voice-desk"
 import { UltimateMachineHelp } from "@/components/ultimate-machine-help"
 import { AdminUsers } from "@/components/admin-users"
 import { LinkitNotifications } from "@/components/linkit-notifications"
@@ -1189,7 +1188,6 @@ function WorkspaceShell({
   // categories, sharing included), what a Thread can be made of, and the devices.
   const workNav = [
     { to: "/threads", label: t("threadsLabel"), icon: MessagesSquareIcon },
-    { to: "/voice", label: t("voiceDesk"), icon: MicIcon },
     { to: "/presets", label: t("presets"), icon: LayersIcon },
     { to: "/workers", label: t("workers"), icon: MonitorIcon },
     { to: "/machines", label: t("machines"), icon: PowerIcon },
@@ -1235,12 +1233,20 @@ function WorkspaceShell({
     items: group.items.map((item) => ({ to: item.to, label: item.label, icon: <item.icon /> })),
   }))
 
-  return <AppLayout
+  return <VoiceDeskProvider
+    language={language}
+    sessionId={sdk.session.getState().sessionId}
+    request={(path, init) => api(sdk, path, init)}
+    requestForm={(path, form) => apiForm(sdk, path, form)}
+    requestSpeechBlob={(payload, signal) => apiSpeechBlob(sdk, payload, signal)}
+    getBearer={() => accessToken(sdk)}
+  >
+  <AppLayout
     logo={<CybionMark className="size-6 shrink-0" />}
     title="Cybion"
     nav={nav}
     pageTitle={routeTitle}
-    headerSlot={<span className="flex items-center gap-2 text-xs text-muted-foreground"><span className="size-2 rounded-full bg-emerald-500" aria-hidden="true" /><span className="hidden sm:inline">{t("hosted")}</span></span>}
+    headerSlot={<VoiceDeskHeaderControl />}
   >
         <ErrorBoundary
           resetKeys={[location.pathname]}
@@ -1276,7 +1282,7 @@ function WorkspaceShell({
             <Route path="/system" element={<SystemPage sdk={sdk} />} />
             <Route path="/resources" element={<SystemPage sdk={sdk} />} />
             <Route path="/workers" element={<WorkersPage sdk={sdk} userId={userId} />} />
-            <Route path="/voice" element={<VoiceDeskPage sdk={sdk} />} />
+            <Route path="/voice" element={<VoiceDeskRouteRedirect />} />
             <Route path="/machines" element={<UltimateMachinesPage sdk={sdk} />} />
             <Route path="/presets" element={<ThreadPresetsPage sdk={sdk} />} />
             <Route path="/admin/configuration" element={<SystemConfigurationPage sdk={sdk} />} />
@@ -1290,6 +1296,7 @@ function WorkspaceShell({
           </CybionThreadProvider>
         </ErrorBoundary>
   </AppLayout>
+  </VoiceDeskProvider>
 }
 
 function pageTitle(pathname: string, t: (key: CopyKey) => string) {
@@ -2566,20 +2573,12 @@ async function apiSpeechBlob(
   return response.blob()
 }
 
-function VoiceDeskPage({ sdk }: { sdk: AuthMiniApi }) {
-  const { language, t } = useUi()
-  return (
-    <Page title={t("voiceDesk")} description={t("voiceDeskDescription")}>
-      <VoiceDesk
-        language={language}
-        sessionId={sdk.session.getState().sessionId}
-        request={(path, init) => api(sdk, path, init)}
-        requestForm={(path, form) => apiForm(sdk, path, form)}
-        requestSpeechBlob={(payload, signal) => apiSpeechBlob(sdk, payload, signal)}
-        getBearer={() => accessToken(sdk)}
-      />
-    </Page>
-  )
+function VoiceDeskRouteRedirect() {
+  const voice = useOptionalGlobalVoiceDesk()
+  useEffect(() => {
+    voice?.openModal("control")
+  }, [voice])
+  return <Navigate to="/threads" replace />
 }
 
 function UltimateMachinesPage({ sdk }: { sdk: AuthMiniApi }) {

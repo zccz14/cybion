@@ -187,7 +187,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 72;
+const USER_SCHEMA_VERSION: i64 = 73;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2311,6 +2311,7 @@ CREATE TABLE IF NOT EXISTS voice_settings (
   tts_model TEXT NOT NULL DEFAULT '',
   tts_voice TEXT NOT NULL DEFAULT '',
   router_model TEXT NOT NULL DEFAULT '',
+  router_reasoning_effort TEXT NOT NULL DEFAULT 'none' CHECK(router_reasoning_effort IN ('none','low','medium','high','xhigh','max')),
   presence_mode TEXT NOT NULL DEFAULT 'solo' CHECK(presence_mode IN ('solo','shared')),
   wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
   input_mode TEXT NOT NULL DEFAULT 'vad' CHECK(input_mode IN ('vad','ptt')),
@@ -2801,6 +2802,22 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     // statement in it is `IF NOT EXISTS`/`OR IGNORE`, and running it again also
     // repairs a database an earlier runaway stamp skipped.
     transaction.execute_batch(USER_SCHEMA)?;
+    // Schema 73 adds `router_reasoning_effort` to `voice_settings` so the
+    // spoken router and briefing anchor default to low-latency `none` instead
+    // of inheriting an upstream model's default reasoning depth.
+    let has_voice_effort: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='router_reasoning_effort')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_voice_effort {
+        transaction
+            .execute(
+                "ALTER TABLE voice_settings ADD COLUMN router_reasoning_effort TEXT NOT NULL DEFAULT 'none' CHECK(router_reasoning_effort IN ('none','low','medium','high','xhigh','max'))",
+                [],
+            )
+            .map_err(ApiError::internal)?;
+    }
     // Unconditional on purpose: `migrate_user_schema_through_53` only runs for a
     // database below 53, so an index added there never reaches one already at a
     // later version. This one has to land on every hosted database, so it sits

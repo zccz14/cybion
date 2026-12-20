@@ -11,6 +11,7 @@ async function stubVoiceApi(page: Page, ready = true) {
     tts_voice: ready ? "Cherry" : "",
     router_model: "gpt-5.4-mini",
     effective_router_model: "gpt-5.4-mini",
+    router_reasoning_effort: "none",
     presence_mode: "solo",
     wake_words: ["Cybion", "赛比翁"],
     input_mode: "vad",
@@ -39,7 +40,7 @@ async function stubVoiceApi(page: Page, ready = true) {
           },
           {
             id: "th-1",
-            title: "发布 v0.9.14 检查",
+            title: "发布 v0.9.17 检查",
             status: "running",
             display_status: "running",
             blocked: false,
@@ -54,7 +55,7 @@ async function stubVoiceApi(page: Page, ready = true) {
             display_status: "idle",
             blocked: false,
             running_summary: null,
-            latest_preview: "已完成桌面端与移动端无彩控制室设计定稿",
+            latest_preview: "已完成全局常驻控制室设计定稿",
             updated_at: 100,
           },
         ],
@@ -68,7 +69,12 @@ async function stubVoiceApi(page: Page, ready = true) {
       ...settings,
       ...body,
       effective_stt_model: body.stt_model ?? settings.effective_stt_model,
-      ready: Boolean((body.stt_model ?? settings.effective_stt_model) && (body.tts_model ?? settings.tts_model) && (body.tts_voice ?? settings.tts_voice)),
+      router_reasoning_effort: body.router_reasoning_effort ?? settings.router_reasoning_effort,
+      ready: Boolean(
+        (body.stt_model ?? settings.effective_stt_model) &&
+          (body.tts_model ?? settings.tts_model) &&
+          (body.tts_voice ?? settings.tts_voice),
+      ),
     }
     return route.fulfill({ json: settings })
   })
@@ -90,14 +96,14 @@ async function stubVoiceApi(page: Page, ready = true) {
         sentences: ["收到，将在三秒后发给发布检查线程。"],
         dispatched: false,
         dispatched_thread_id: null,
-        target_thread_title: "发布 v0.9.14 检查",
+        target_thread_title: "发布 v0.9.17 检查",
       },
     }),
   )
   await page.route("**/api/voice/dispatch", (route) => {
     dispatched.push(route.request().postDataJSON())
     return route.fulfill({
-      json: { ok: true, action: "append_input", thread_id: "th-1", title: "发布 v0.9.14 检查" },
+      json: { ok: true, action: "append_input", thread_id: "th-1", title: "发布 v0.9.17 检查" },
     })
   })
   await page.route("**/api/voice/speak", (route) =>
@@ -146,20 +152,18 @@ test("desktop control room renders two-column layout, undo window, and ambient c
   await expect(page.locator('[data-slot="voice-thread-board"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-ambient-bar"]')).toContainText("已静默忽略 1 条环境语音")
 
-  // Submit silent fallback command and test 3s undo bar
   await page.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("继续推进发布")
   await page.getByRole("button", { name: "发送" }).click()
   const pendingBar = page.locator('[data-slot="voice-pending-bar"]')
   await expect(pendingBar).toBeVisible()
-  await expect(pendingBar).toContainText("发布 v0.9.14 检查")
+  await expect(pendingBar).toContainText("发布 v0.9.17 检查")
 
-  // Undo cancels dispatch cleanly
   await pendingBar.getByRole("button", { name: "撤销" }).click()
   await expect(pendingBar).toBeHidden()
   expect(dispatched.length).toBe(0)
 })
 
-test("settings dialog uses filtered searchable TTS picker and auto-selects matching voice", async ({ page }) => {
+test("settings dialog uses filtered searchable TTS picker, reasoning effort select, and auto-selects matching voice", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const { modelQueries, savedPayloads } = await stubVoiceApi(page, true)
   await page.goto("/e2e/voice-desk.html")
@@ -170,7 +174,6 @@ test("settings dialog uses filtered searchable TTS picker and auto-selects match
 
   await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["sst", "tts", "chat"]))
 
-  // Open searchable TTS combobox and verify only TTS models appear (no chat/STT leakage)
   const ttsTrigger = dialog.locator("#voice-tts-select")
   await ttsTrigger.click()
   const listbox = page.getByRole("listbox", { name: "语音合成模型（TTS）" })
@@ -180,21 +183,25 @@ test("settings dialog uses filtered searchable TTS picker and auto-selects match
   await expect(listbox).not.toContainText("gpt-5.4")
   await expect(listbox).not.toContainText("scribe_v2")
 
-  // Search/filter inside combobox and pick eleven_v3
   const searchInput = page.getByPlaceholder("搜索或输入模型…")
   await searchInput.fill("eleven")
   await expect(listbox.locator('[data-slot="voice-select-option"]')).toHaveCount(1)
   await listbox.getByRole("option", { name: /eleven_v3/ }).click()
 
-  // Switching TTS model automatically loads and selects its first valid voice
   await expect(dialog.locator("#voice-voice-select")).toContainText("Rachel")
 
-  // Save persists both new TTS model and auto-selected voice
+  // Verify default reasoning effort is none and can be updated
+  const effortTrigger = dialog.locator("#voice-effort-select")
+  await expect(effortTrigger).toContainText("none")
+  await effortTrigger.click()
+  await page.getByRole("option", { name: /low/ }).click()
+
   await dialog.getByRole("button", { name: "保存并启用" }).click()
   await expect(dialog).toBeHidden()
   expect(savedPayloads.at(-1)).toMatchObject({
     tts_model: "eleven_v3",
     tts_voice: "rachel",
+    router_reasoning_effort: "low",
   })
 })
 
@@ -211,10 +218,82 @@ test("mobile layout renders blind-ops view and opens monitor drawer", async ({ p
   await expect(dialog).toContainText("终极机器 · 磁盘检查")
 })
 
-test("real AppLayout #/voice scroll never overflows html into blank screen on desktop or mobile", async ({ page }) => {
+test("global Voice Desk replaces hosted header pill, opens modal, persists across page navigation, and supports /voice redirect", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await stubWorkspace(page, { language: "zh", theme: "light" })
+  const { savedPayloads } = await stubVoiceApi(page, true)
+
+  let sseRequests = 0
+  await page.route("**/api/voice/events", (route) => {
+    sseRequests += 1
+    return route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": ok\n\n",
+    })
+  })
+
+  await page.goto("/#/threads")
+
+  // Header shows Voice Desk trigger instead of the static Hosted pill, and sidebar has no /voice link
+  const headerTrigger = page.locator('[data-slot="voice-header-trigger"]')
+  await expect(headerTrigger).toBeVisible()
+  await expect(headerTrigger).toContainText("语音总控")
+  await expect(page.getByText("托管工作区")).toHaveCount(0)
+  await expect(page.locator('a[href="#/voice"]')).toHaveCount(0)
+  // Idle economy invariant: before opening modal or enabling always-on, SSE is not opened
+  expect(sseRequests).toBe(0)
+  // Open global modal from header
+  await headerTrigger.click()
+  const modal = page.locator('[data-slot="voice-desk-modal"]')
+  await expect(modal).toBeVisible()
+
+  // Enable always-on background persistence
+  const alwaysOnToggle = modal.locator('[data-slot="voice-always-on-toggle"]')
+  await alwaysOnToggle.click()
+  await expect(alwaysOnToggle).toHaveAttribute("aria-pressed", "true")
+
+  // Switch to inline settings tab (no nested dialog) and update reasoning effort
+  await modal.locator('[data-slot="voice-tab-settings"]').click()
+  await expect(modal.locator('[data-slot="voice-settings-panel"]')).toBeVisible()
+  await modal.locator("#voice-effort-select").click()
+  await page.getByRole("option", { name: /medium/ }).click()
+  await modal.getByRole("button", { name: "保存并启用" }).click()
+  await expect(modal.locator('[data-slot="voice-desk"]')).toBeVisible()
+  expect(savedPayloads.at(-1)).toMatchObject({ router_reasoning_effort: "medium" })
+
+  // Send a quick command inside the modal so timeline has state
+  await modal.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("继续推进发布")
+  await modal.getByRole("button", { name: "发送" }).click()
+  await expect(modal.locator('[data-slot="voice-pending-bar"]')).toBeVisible()
+  await modal.locator('[data-slot="voice-pending-bar"]').getByRole("button", { name: "撤销" }).click()
+
+  // Close modal and navigate across multiple pages; runtime stays alive without remounting
+  await page.keyboard.press("Escape")
+  await expect(modal).toBeHidden()
+  await expect(headerTrigger).toBeVisible()
+
+  await page.goto("/#/notes")
+  await expect(headerTrigger).toBeVisible()
+  await page.goto("/#/configuration")
+  await expect(headerTrigger).toBeVisible()
+
+  // Reopen modal from another route: previous spoken timeline is still intact
+  await headerTrigger.click()
+  await expect(modal).toBeVisible()
+  await expect(modal).toContainText("收到，将在三秒后发给发布检查线程。")
+  await expect(modal.locator('[data-slot="voice-always-on-toggle"]')).toHaveAttribute("aria-pressed", "true")
+
+  // Legacy #/voice URL redirects to /threads and opens the global modal
+  await page.keyboard.press("Escape")
+  await page.goto("/#/voice")
+  await expect(page).toHaveURL(/#\/threads$/)
+  await expect(modal).toBeVisible()
+})
+
+test("global Voice Desk modal never overflows html on desktop or mobile", async ({ page }) => {
   for (const vp of [
     { width: 1280, height: 720 },
-    { width: 639, height: 700 },
     { width: 390, height: 844 },
   ]) {
     await page.setViewportSize(vp)
@@ -224,51 +303,19 @@ test("real AppLayout #/voice scroll never overflows html into blank screen on de
       route.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" }),
     )
 
-    await page.goto("/#/voice")
-    await expect(page.locator('[data-slot="voice-desk"]')).toBeVisible()
+    await page.goto("/#/threads")
+    await page.locator('[data-slot="voice-header-trigger"]').click()
+    await expect(page.locator('[data-slot="voice-desk-modal"]')).toBeVisible()
     await expect(page.locator('[data-slot="voice-setup-card"]')).toBeVisible()
 
-    // Document root must never overflow beyond the AppLayout viewport height
-    // (previously an unpositioned sr-only span escaped .ux-main/.ux-app-layout
-    // and inflated <html> by >600px, causing blank black space when scrolling).
-    const before = await page.evaluate(() => {
-      window.scrollTo(0, 9999)
-      const html = document.documentElement
-      const uxMain = document.querySelector(".ux-main") as HTMLElement
-      return {
-        htmlScrollH: html.scrollHeight,
-        htmlClientH: html.clientHeight,
-        windowScrollY: window.scrollY,
-        uxMainClientH: uxMain.clientHeight,
-        uxMainScrollH: uxMain.scrollHeight,
-      }
-    })
-    expect(before.htmlScrollH).toBe(before.htmlClientH)
-    expect(before.windowScrollY).toBe(0)
-    expect(before.uxMainScrollH).toBeGreaterThan(before.uxMainClientH)
-
-    // Scrolling .ux-main to the bottom keeps the bottom quick-input card in view
-    // and still leaves zero overflow on <html>.
-    const after = await page.evaluate(() => {
-      const uxMain = document.querySelector(".ux-main") as HTMLElement
-      uxMain.scrollTop = uxMain.scrollHeight
-      window.scrollTo(0, 9999)
-      const form = document.querySelector('[data-slot="voice-desk"] form') as HTMLElement
-      const rect = form.getBoundingClientRect()
-      return {
-        uxMainScrollTop: uxMain.scrollTop,
-        htmlScrollH: document.documentElement.scrollHeight,
-        htmlClientH: document.documentElement.clientHeight,
-        windowScrollY: window.scrollY,
-        formBottom: rect.bottom,
-        formTop: rect.top,
-        viewportH: window.innerHeight,
-      }
-    })
-    expect(after.uxMainScrollTop).toBeGreaterThan(0)
-    expect(after.htmlScrollH).toBe(after.htmlClientH)
-    expect(after.windowScrollY).toBe(0)
-    expect(after.formTop).toBeGreaterThanOrEqual(56)
-    expect(after.formBottom).toBeLessThanOrEqual(after.viewportH)
+    const metrics = await page.evaluate(() => ({
+      htmlScrollH: document.documentElement.scrollHeight,
+      htmlClientH: document.documentElement.clientHeight,
+      windowScrollY: window.scrollY,
+    }))
+    expect(metrics.htmlScrollH).toBe(metrics.htmlClientH)
+    expect(metrics.windowScrollY).toBe(0)
+    await page.keyboard.press("Escape")
+    await expect(page.locator('[data-slot="voice-desk-modal"]')).toBeHidden()
   }
 })

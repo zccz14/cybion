@@ -24,6 +24,7 @@ const MAX_VOICE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SPEAK_CHARS: usize = 2000;
 const MAX_WAKE_WORDS: usize = 16;
 const DEFAULT_WAKE_WORDS: &[&str] = &["Cybion", "赛比翁"];
+const DEFAULT_ROUTER_REASONING_EFFORT: &str = "none";
 
 /// Per-user SSE subscriber hub for Voice Desk.
 type SubscriberMap = HashMap<String, Vec<(u64, mpsc::Sender<VoiceEvent>)>>;
@@ -135,6 +136,7 @@ pub(super) struct VoiceSettingsView {
     pub(super) tts_voice: String,
     pub(super) router_model: String,
     pub(super) effective_router_model: String,
+    pub(super) router_reasoning_effort: String,
     pub(super) presence_mode: String,
     pub(super) wake_words: Vec<String>,
     pub(super) input_mode: String,
@@ -155,6 +157,8 @@ pub(super) struct UpdateVoiceSettingsInput {
     #[serde(default)]
     pub(super) router_model: Option<String>,
     #[serde(default)]
+    pub(super) router_reasoning_effort: Option<String>,
+    #[serde(default)]
     pub(super) presence_mode: Option<String>,
     #[serde(default)]
     pub(super) wake_words: Option<Vec<String>>,
@@ -168,6 +172,7 @@ struct StoredVoiceSettings {
     tts_model: String,
     tts_voice: String,
     router_model: String,
+    router_reasoning_effort: String,
     presence_mode: String,
     wake_words: Vec<String>,
     input_mode: String,
@@ -181,6 +186,7 @@ impl Default for StoredVoiceSettings {
             tts_model: String::new(),
             tts_voice: String::new(),
             router_model: String::new(),
+            router_reasoning_effort: DEFAULT_ROUTER_REASONING_EFFORT.to_owned(),
             presence_mode: "solo".to_owned(),
             wake_words: DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
             input_mode: "vad".to_owned(),
@@ -192,22 +198,29 @@ impl Default for StoredVoiceSettings {
 fn load_stored_settings(connection: &Connection) -> Result<StoredVoiceSettings, ApiError> {
     let row = connection
         .query_row(
-            "SELECT stt_model,tts_model,tts_voice,router_model,presence_mode,wake_words,input_mode,updated_at
+            "SELECT stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,updated_at
              FROM voice_settings WHERE id=1",
             [],
             |row| {
-                let wake_json: String = row.get(5)?;
+                let wake_json: String = row.get(6)?;
                 let wake_words = serde_json::from_str::<Vec<String>>(&wake_json)
                     .unwrap_or_else(|_| DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect());
+                let raw_effort: String = row.get(4)?;
+                let router_reasoning_effort = if raw_effort.trim().is_empty() {
+                    DEFAULT_ROUTER_REASONING_EFFORT.to_owned()
+                } else {
+                    raw_effort
+                };
                 Ok(StoredVoiceSettings {
                     stt_model: row.get(0)?,
                     tts_model: row.get(1)?,
                     tts_voice: row.get(2)?,
                     router_model: row.get(3)?,
-                    presence_mode: row.get(4)?,
+                    router_reasoning_effort,
+                    presence_mode: row.get(5)?,
                     wake_words,
-                    input_mode: row.get(6)?,
-                    updated_at: row.get(7)?,
+                    input_mode: row.get(7)?,
+                    updated_at: row.get(8)?,
                 })
             },
         )
@@ -240,6 +253,7 @@ fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, Api
         tts_voice: stored.tts_voice,
         router_model: stored.router_model,
         effective_router_model,
+        router_reasoning_effort: stored.router_reasoning_effort,
         presence_mode: stored.presence_mode,
         wake_words: stored.wake_words,
         input_mode: stored.input_mode,
@@ -316,6 +330,9 @@ pub(super) async fn update_settings(
         if let Some(value) = input.router_model {
             current.router_model = clean_optional_field(value, "router_model", 160)?;
         }
+        if let Some(value) = input.router_reasoning_effort {
+            current.router_reasoning_effort = reasoning_effort(value.trim().to_owned())?;
+        }
         if let Some(value) = input.presence_mode {
             match value.trim() {
                 "solo" => current.presence_mode = "solo".to_owned(),
@@ -341,13 +358,14 @@ pub(super) async fn update_settings(
         let wake_json =
             serde_json::to_string(&current.wake_words).map_err(ApiError::internal)?;
         connection.execute(
-            "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,presence_mode,wake_words,input_mode,updated_at)
-             VALUES(1,?,?,?,?,?,?,?,?)
+            "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,updated_at)
+             VALUES(1,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET
                stt_model=excluded.stt_model,
                tts_model=excluded.tts_model,
                tts_voice=excluded.tts_voice,
                router_model=excluded.router_model,
+               router_reasoning_effort=excluded.router_reasoning_effort,
                presence_mode=excluded.presence_mode,
                wake_words=excluded.wake_words,
                input_mode=excluded.input_mode,
@@ -357,6 +375,7 @@ pub(super) async fn update_settings(
                 current.tts_model,
                 current.tts_voice,
                 current.router_model,
+                current.router_reasoning_effort,
                 current.presence_mode,
                 wake_json,
                 current.input_mode,
@@ -892,6 +911,7 @@ pub(super) async fn utterance(
         &state,
         &upstream,
         &settings.effective_router_model,
+        &settings.router_reasoning_effort,
         &transcript,
         focus_thread_id.as_deref(),
         &presence_mode,
@@ -1098,12 +1118,14 @@ async fn lightweight_responses_text(
     state: &AppState,
     upstream: &Upstream,
     model: &str,
+    reasoning_effort: &str,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, ApiError> {
     let payload = json!({
         "model": model,
         "stream": false,
+        "reasoning": { "effort": reasoning_effort },
         "input": [
             { "role": "developer", "content": system_prompt },
             { "role": "user", "content": user_prompt },
@@ -1147,6 +1169,7 @@ async fn call_voice_router(
     state: &AppState,
     upstream: &Upstream,
     model: &str,
+    reasoning_effort: &str,
     transcript: &str,
     focus_thread_id: Option<&str>,
     presence_mode: &str,
@@ -1196,7 +1219,16 @@ async fn call_voice_router(
     }))
     .map_err(ApiError::internal)?;
 
-    match lightweight_responses_text(state, upstream, model, &system_prompt, &user_prompt).await {
+    match lightweight_responses_text(
+        state,
+        upstream,
+        model,
+        reasoning_effort,
+        &system_prompt,
+        &user_prompt,
+    )
+    .await
+    {
         Ok(raw) => Ok(parse_router_decision(&raw, transcript, focus_thread_id)),
         Err(error) => {
             tracing::warn!(error = %error.message, "voice router call failed; falling back to focus/new thread");
@@ -1415,6 +1447,7 @@ async fn build_briefing_script(
         state,
         &upstream,
         &settings.effective_router_model,
+        &settings.router_reasoning_effort,
         system_prompt,
         &user_prompt,
     )
