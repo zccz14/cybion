@@ -7,8 +7,10 @@ import {
   ExternalLinkIcon,
   ListTreeIcon,
   MicIcon,
+  MessageSquareIcon,
   MicOffIcon,
   RadioIcon,
+  RotateCcwIcon,
   SendIcon,
   Settings2Icon,
   SkipForwardIcon,
@@ -197,6 +199,9 @@ function VoiceDeskModal() {
     voicesError,
     saveSettingsMutation,
     testingVoice,
+    fillersEnabled,
+    setFillersEnabled,
+    fillerProgress,
     handleSaveSettings,
     handleTestVoice,
     setSelectedTtsModelForVoices,
@@ -290,6 +295,9 @@ function VoiceDeskModal() {
               ttsError={ttsError}
               chatError={chatError}
               voicesError={voicesError}
+              fillersEnabled={fillersEnabled}
+              onFillersEnabledChange={setFillersEnabled}
+              fillerProgress={fillerProgress}
               saving={saveSettingsMutation.isPending}
               testingVoice={testingVoice}
               onSave={handleSaveSettings}
@@ -352,6 +360,9 @@ function VoiceDeskStandalone(props: VoiceDeskProps) {
           ttsError={runtime.ttsError}
           chatError={runtime.chatError}
           voicesError={runtime.voicesError}
+          fillersEnabled={runtime.fillersEnabled}
+          onFillersEnabledChange={runtime.setFillersEnabled}
+          fillerProgress={runtime.fillerProgress}
           saving={runtime.saveSettingsMutation.isPending}
           testingVoice={runtime.testingVoice}
           onSave={runtime.handleSaveSettings}
@@ -376,6 +387,10 @@ function VoiceDeskControlBody({
   const {
     language,
     settings,
+    masterThread,
+    masterRunning,
+    masterToolStatus,
+    resetMasterThreadMutation,
     threads,
     presenceMode,
     inputMode,
@@ -690,6 +705,63 @@ function VoiceDeskControlBody({
                   </div>
                 )}
 
+                {/* Persistent Voice Master Thread bar */}
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs"
+                  data-slot="voice-master-thread-bar"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="shrink-0 text-muted-foreground">{t.masterThreadLabel}:</span>
+                    <span className="truncate font-medium">
+                      {masterThread ? masterThread.title : t.masterThreadEmpty}
+                    </span>
+                    {(masterRunning || masterThread?.display_status === "running") && (
+                      <Badge variant="secondary" className="gap-1 px-1.5 font-mono text-[10px]">
+                        <Spinner className="size-2.5" />
+                        <span>
+                          {masterToolStatus
+                            ? t.masterThreadTool.replace("{tool}", masterToolStatus)
+                            : t.masterThreadThinking}
+                        </span>
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {masterThread && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-xs"
+                        asChild
+                        onClick={onNavigateThread}
+                      >
+                        <Link to={`/threads/${masterThread.id}`}>
+                          <ExternalLinkIcon className="mr-1 size-3" />
+                          {t.masterThreadOpen}
+                        </Link>
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 gap-1 px-2 text-xs"
+                      disabled={resetMasterThreadMutation.isPending}
+                      onClick={() => resetMasterThreadMutation.mutate()}
+                      data-slot="voice-master-reset"
+                    >
+                      <RotateCcwIcon className="size-3" />
+                      <span>
+                        {resetMasterThreadMutation.isPending
+                          ? t.masterThreadResetting
+                          : t.masterThreadReset}
+                      </span>
+                    </Button>
+                  </div>
+                </div>
+
                 {/* Active focus pill */}
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs">
                   <div className="flex min-w-0 items-center gap-2">
@@ -818,7 +890,23 @@ function VoiceDeskControlBody({
                             )}
                           </div>
                         </div>
-                        <p className="whitespace-pre-wrap break-words leading-relaxed">{entry.text}</p>
+                        {entry.text ? (
+                          <p className="whitespace-pre-wrap break-words leading-relaxed">
+                            {entry.text}
+                            {entry.streaming && (
+                              <span className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-xs bg-foreground/60 align-middle" />
+                            )}
+                          </p>
+                        ) : entry.streaming ? (
+                          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <Spinner className="size-3" />
+                            <span>
+                              {masterToolStatus
+                                ? t.masterThreadTool.replace("{tool}", masterToolStatus)
+                                : t.masterThreadThinking}
+                            </span>
+                          </p>
+                        ) : null}
                       </div>
                     )
                   })

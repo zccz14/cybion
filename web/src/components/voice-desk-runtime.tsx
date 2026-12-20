@@ -17,6 +17,15 @@ import {
   VoiceCaptureEngine,
 } from "@/lib/voice-audio"
 import {
+  allFillerEntries,
+  pickCachedFiller,
+  readFillersEnabled,
+  warmVoiceFillers,
+  writeFillersEnabled,
+  type FillerCategory,
+  type FillerProgress,
+} from "@/lib/voice-fillers"
+import {
   appendAmbient,
   appendTimeline,
   dequeueNextBriefing,
@@ -42,6 +51,7 @@ import {
   type VoiceOption,
   type VoiceServerEvent,
   type VoiceSettings,
+  type VoiceThreadSummary,
 } from "@/lib/voice-desk"
 
 const ALWAYS_ON_STORAGE_KEY = "cybion:voice-always-on"
@@ -155,6 +165,14 @@ export function useVoiceDeskRuntime(
   const [quickText, setQuickText] = useState("")
   const [testingVoice, setTestingVoice] = useState(false)
   const [selectedTtsModelForVoices, setSelectedTtsModelForVoices] = useState("")
+  const [masterRunning, setMasterRunning] = useState(false)
+  const [masterToolStatus, setMasterToolStatus] = useState<string | null>(null)
+  const [fillersEnabled, setFillersEnabledState] = useState<boolean>(() => readFillersEnabled())
+  const [fillerProgress, setFillerProgress] = useState<FillerProgress>(() => ({
+    ready: 0,
+    total: allFillerEntries(language).length,
+    warming: false,
+  }))
 
   const captureRef = useRef<VoiceCaptureEngine | null>(null)
   const playerRef = useRef<SentenceSpeechPlayer | null>(null)
@@ -165,6 +183,16 @@ export function useVoiceDeskRuntime(
   const pendingRef = useRef<PendingDispatch | null>(initialPending)
   const settingsRef = useRef<VoiceSettings | null>(null)
   const modalOpenRef = useRef(false)
+  const activeMasterTurnRef = useRef<string | null>(null)
+  const lastFillerByCategoryRef = useRef<Record<string, string | null>>({})
+  const lastFillerAtRef = useRef<number>(0)
+  const fillersEnabledRef = useRef<boolean>(fillersEnabled)
+
+  const setFillersEnabled = useCallback((enabled: boolean) => {
+    setFillersEnabledState(enabled)
+    fillersEnabledRef.current = enabled
+    writeFillersEnabled(enabled)
+  }, [])
 
   const setModalOpen = useCallback((open: boolean) => {
     setModalOpenState(open)
@@ -195,6 +223,7 @@ export function useVoiceDeskRuntime(
   })
 
   const settings = stateQuery.data?.settings ?? null
+  const masterThread: VoiceThreadSummary | null = stateQuery.data?.master_thread ?? null
   const threads = useMemo(() => sortVoiceThreads(stateQuery.data?.threads ?? []), [stateQuery.data?.threads])
   const presenceMode: PresenceMode = settings?.presence_mode ?? "solo"
   const inputMode: InputMode = settings?.input_mode ?? "vad"
@@ -296,11 +325,88 @@ export function useVoiceDeskRuntime(
     onError: (error) => setErrorBanner(errorMessage(error)),
   })
 
+  const resetMasterThreadMutation = useMutation({
+    mutationFn: () =>
+      request<{ master_thread: VoiceThreadSummary; settings: VoiceSettings }>("/api/voice/master/reset", {
+        method: "POST",
+        body: JSON.stringify({ language }),
+      }),
+    onSuccess: (res) => {
+      activeMasterTurnRef.current = null
+      setMasterRunning(false)
+      setMasterToolStatus(null)
+      queryClient.setQueryData<VoiceDeskState | undefined>(
+        ["voice-desk-state", sessionId],
+        (prev) =>
+          prev
+            ? { ...prev, settings: res.settings, master_thread: res.master_thread }
+            : { settings: res.settings, master_thread: res.master_thread, threads: [] },
+      )
+      setErrorBanner(null)
+      void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
+    },
+    onError: (error) => setErrorBanner(errorMessage(error)),
+  })
+
+  const playCachedFiller = useCallback(
+    (category: FillerCategory, options?: { minGapMs?: number }): boolean => {
+      if (!fillersEnabledRef.current) return false
+      const currentSettings = settingsRef.current
+      if (!currentSettings?.tts_model || !currentSettings?.tts_voice) return false
+      const nowMs = Date.now()
+      const minGap = options?.minGapMs ?? 0
+      if (minGap > 0 && nowMs - lastFillerAtRef.current < minGap) return false
+      const picked = pickCachedFiller(
+        {
+          ttsModel: currentSettings.tts_model,
+          ttsVoice: currentSettings.tts_voice,
+          language,
+        },
+        category,
+        lastFillerByCategoryRef.current[category] ?? null,
+      )
+      if (!picked) return false
+      lastFillerByCategoryRef.current[category] = picked.phrase
+      lastFillerAtRef.current = nowMs
+      if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
+      playerRef.current.enqueueBlob(
+        picked.blob,
+        (isPlaying) => setSpeaking(isPlaying),
+        (error) => setErrorBanner(errorMessage(error)),
+      )
+      return true
+    },
+    [language],
+  )
+
+  const enqueueStreamSentence = useCallback(
+    (sentence: string) => {
+      const currentSettings = settingsRef.current
+      if (!currentSettings?.tts_model || !currentSettings?.tts_voice || !sentence.trim()) return
+      if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
+      playerRef.current.enqueueSentence(
+        sentence,
+        (text, signal) => requestSpeechBlob({ text }, signal),
+        (isPlaying) => setSpeaking(isPlaying),
+        (error) => setErrorBanner(errorMessage(error)),
+      )
+    },
+    [requestSpeechBlob],
+  )
+
   const speakNow = useCallback(
-    async (sentences: readonly string[]) => {
+    async (sentences: readonly string[], leadFiller?: FillerCategory) => {
       const currentSettings = settingsRef.current
       if (!currentSettings?.tts_model || !currentSettings?.tts_voice || sentences.length === 0) return
       if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
+      if (leadFiller) {
+        playerRef.current.stop()
+        playCachedFiller(leadFiller)
+        for (const sentence of sentences) {
+          enqueueStreamSentence(sentence)
+        }
+        return
+      }
       try {
         await playerRef.current.speakSentences(
           sentences,
@@ -311,7 +417,7 @@ export function useVoiceDeskRuntime(
         setErrorBanner(errorMessage(error))
       }
     },
-    [requestSpeechBlob],
+    [enqueueStreamSentence, playCachedFiller, requestSpeechBlob],
   )
 
   const commitPending = useCallback(
@@ -387,6 +493,29 @@ export function useVoiceDeskRuntime(
         }),
       )
 
+      if (res.streaming && res.master_thread_id) {
+        const turnKey = res.turn_record_idx ? String(res.turn_record_idx) : `turn-${createdAt}`
+        activeMasterTurnRef.current = turnKey
+        setMasterRunning(true)
+        setMasterToolStatus(null)
+        setTimeline((prev) =>
+          appendTimeline(prev, {
+            id: `m-${turnKey}`,
+            role: "router",
+            priority: "P0",
+            threadId: res.master_thread_id ?? null,
+            threadTitle: res.target_thread_title ?? null,
+            turnId: turnKey,
+            streaming: true,
+            text: "",
+            sentences: [],
+            createdAt: createdAt + 1,
+          }),
+        )
+        void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
+        return
+      }
+
       if (res.decision.reply) {
         setTimeline((prev) =>
           appendTimeline(prev, {
@@ -434,7 +563,7 @@ export function useVoiceDeskRuntime(
         setPendingCountdown(Math.ceil(UNDO_WINDOW_MS / 1000))
       }
     },
-    [commitPending, language, speakNow, t.ambientReasonBystander, t.ambientReasonWake],
+    [commitPending, language, queryClient, sessionId, speakNow, t.ambientReasonBystander, t.ambientReasonWake],
   )
 
   const submitUtterance = useCallback(
@@ -443,15 +572,21 @@ export function useVoiceDeskRuntime(
       setProcessing(true)
       setErrorBanner(null)
       try {
+        const effectivePresence = payload.forceSolo
+          ? "solo"
+          : settingsRef.current?.presence_mode ?? "solo"
+        const inHotWindow = Date.now() < hotWindowRef.current
+        if (payload.audio && (effectivePresence === "solo" || inHotWindow)) {
+          // 0ms local backchannel filler covers STT + LLM TTFT silence in solo/hot-window mode.
+          playerRef.current?.stop()
+          playCachedFiller("ack")
+        }
         const form = new FormData()
         if (payload.audio) form.append("audio", payload.audio, "recording.webm")
         if (payload.text) form.append("text", payload.text)
         if (focusRef.current) form.append("focus_thread_id", focusRef.current)
-        const effectivePresence = payload.forceSolo
-          ? "solo"
-          : settingsRef.current?.presence_mode ?? "solo"
         form.append("presence_mode", effectivePresence)
-        form.append("hot_window_active", Date.now() < hotWindowRef.current ? "true" : "false")
+        form.append("hot_window_active", inHotWindow ? "true" : "false")
         form.append("language", language)
         const result = await requestForm<UtteranceResponse>("/api/voice/utterance", form)
         handleUtteranceResult(result)
@@ -461,11 +596,110 @@ export function useVoiceDeskRuntime(
         setProcessing(false)
       }
     },
-    [handleUtteranceResult, language, requestForm],
+    [handleUtteranceResult, language, playCachedFiller, requestForm],
   )
 
   const handleServerEvent = useCallback(
     (event: VoiceServerEvent) => {
+      if (event.event_type === "master_sentence") {
+        const turnKey = event.turn_id ?? activeMasterTurnRef.current ?? event.id
+        if (activeMasterTurnRef.current && event.turn_id && activeMasterTurnRef.current !== event.turn_id) {
+          return
+        }
+        activeMasterTurnRef.current = turnKey
+        setMasterRunning(true)
+        setMasterToolStatus(null)
+        const sentence = (event.sentences[0] ?? event.summary).trim()
+        if (!sentence) return
+        setTimeline((prev) => {
+          const existingIdx = prev.findIndex((entry) => entry.turnId === turnKey && entry.role === "router")
+          if (existingIdx >= 0) {
+            const existing = prev[existingIdx]
+            const updated: SpokenTimelineEntry = {
+              ...existing,
+              text: existing.text ? `${existing.text} ${sentence}` : sentence,
+              sentences: [...existing.sentences, sentence],
+              streaming: true,
+            }
+            const next = [...prev]
+            next[existingIdx] = updated
+            return next
+          }
+          return appendTimeline(prev, {
+            id: `m-${turnKey}`,
+            role: "router",
+            priority: "P0",
+            threadId: event.thread_id,
+            threadTitle: event.thread_title,
+            turnId: turnKey,
+            streaming: true,
+            text: sentence,
+            sentences: [sentence],
+            createdAt: event.created_at * 1000,
+          })
+        })
+        enqueueStreamSentence(sentence)
+        return
+      }
+
+      if (event.event_type === "master_status") {
+        if (activeMasterTurnRef.current && event.turn_id && activeMasterTurnRef.current !== event.turn_id) {
+          return
+        }
+        setMasterRunning(true)
+        const toolName = event.summary.startsWith("tool:") ? event.summary.slice(5) : event.summary
+        setMasterToolStatus(toolName || null)
+        if (!speakingRef.current) {
+          playCachedFiller("working", { minGapMs: 4500 })
+        }
+        return
+      }
+
+      if (event.event_type === "master_done") {
+        const turnKey = event.turn_id ?? activeMasterTurnRef.current
+        setMasterRunning(false)
+        setMasterToolStatus(null)
+        const fallbackSentences = event.sentences.filter((s) => s.trim().length > 0)
+        setTimeline((prev) => {
+          if (turnKey) {
+            const idx = prev.findIndex((entry) => entry.turnId === turnKey && entry.role === "router")
+            if (idx >= 0) {
+              const existing = prev[idx]
+              const nextText =
+                existing.text || fallbackSentences.join(" ") || event.summary
+              const nextSentences =
+                existing.sentences.length > 0 ? existing.sentences : fallbackSentences
+              const next = [...prev]
+              next[idx] = {
+                ...existing,
+                text: nextText,
+                sentences: nextSentences,
+                streaming: false,
+              }
+              return next
+            }
+          }
+          if (fallbackSentences.length === 0 && !event.summary) return prev
+          return appendTimeline(prev, {
+            id: event.id,
+            role: "router",
+            priority: "P0",
+            threadId: event.thread_id,
+            threadTitle: event.thread_title,
+            turnId: turnKey ?? null,
+            streaming: false,
+            text: fallbackSentences.join(" ") || event.summary,
+            sentences: fallbackSentences,
+            createdAt: event.created_at * 1000,
+          })
+        })
+        for (const sentence of fallbackSentences) {
+          enqueueStreamSentence(sentence)
+        }
+        void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
+        return
+      }
+
       const priority = effectivePriority(event, focusRef.current)
       setTimeline((prev) =>
         appendTimeline(prev, {
@@ -495,7 +729,7 @@ export function useVoiceDeskRuntime(
       }
       void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
     },
-    [globalMode, queryClient, sessionId],
+    [enqueueStreamSentence, globalMode, playCachedFiller, queryClient, sessionId],
   )
 
   const streamShouldConnect = !disableLiveStream && isLiveInterested
@@ -538,8 +772,33 @@ export function useVoiceDeskRuntime(
     }
   }, [getBearer, handleServerEvent, streamShouldConnect])
 
+  const fillerTtsModel = settings?.tts_model ?? ""
+  const fillerTtsVoice = settings?.tts_voice ?? ""
+  const fillerReady = Boolean(settings?.ready && fillerTtsModel && fillerTtsVoice)
+
   useEffect(() => {
-    if (speaking || processing || pttHolding || briefingQueue.length === 0) return
+    const total = allFillerEntries(language).length
+    if (disableLiveStream || !isLiveInterested || !fillersEnabled || !fillerReady) {
+      setFillerProgress((prev) => ({
+        ready: fillersEnabled ? prev.ready : 0,
+        total,
+        warming: false,
+      }))
+      return
+    }
+    const controller = new AbortController()
+    void warmVoiceFillers(
+      { ttsModel: fillerTtsModel, ttsVoice: fillerTtsVoice, language },
+      (phrase, signal) =>
+        requestSpeechBlob({ text: phrase, model: fillerTtsModel, voice: fillerTtsVoice }, signal),
+      (progress) => setFillerProgress(progress),
+      controller.signal,
+    )
+    return () => controller.abort()
+  }, [disableLiveStream, fillerReady, fillerTtsModel, fillerTtsVoice, fillersEnabled, isLiveInterested, language, requestSpeechBlob])
+
+  useEffect(() => {
+    if (speaking || processing || masterRunning || pttHolding || briefingQueue.length === 0) return
     const { item, rest } = dequeueNextBriefing(briefingQueue, language)
     if (!item) return
     setBriefingQueue(rest)
@@ -547,8 +806,9 @@ export function useVoiceDeskRuntime(
       setFocusThreadId(item.threadId)
       setFocusUntil(Date.now() + FOCUS_GOLDEN_WINDOW_MS)
     }
-    void speakNow(item.sentences)
-  }, [briefingQueue, language, processing, pttHolding, speakNow, speaking])
+    const leadCategory: FillerCategory = item.priority === "P1" ? "alert" : "briefing"
+    void speakNow(item.sentences, leadCategory)
+  }, [briefingQueue, language, masterRunning, processing, pttHolding, speakNow, speaking])
 
   useEffect(() => {
     if (!pending || pending.confirmRequired) return
@@ -732,7 +992,7 @@ export function useVoiceDeskRuntime(
   const hotWindowSeconds = Math.max(0, Math.ceil((hotWindowUntil - nowTick) / 1000))
   const meterState: DeskMeterState = muted
     ? "muted"
-    : processing
+    : processing || (masterRunning && !speaking)
       ? "processing"
       : speaking
         ? "speaking"
@@ -757,6 +1017,13 @@ export function useVoiceDeskRuntime(
     unreadCount,
     stateQuery,
     settings,
+    masterThread,
+    masterRunning,
+    masterToolStatus,
+    resetMasterThreadMutation,
+    fillersEnabled,
+    setFillersEnabled,
+    fillerProgress,
     threads,
     presenceMode,
     inputMode,

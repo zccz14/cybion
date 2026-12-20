@@ -187,7 +187,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 73;
+const USER_SCHEMA_VERSION: i64 = 74;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -1542,6 +1542,7 @@ fn app(state: AppState) -> Router {
             post(voice::utterance).layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
         )
         .route("/api/voice/dispatch", post(voice::dispatch))
+        .route("/api/voice/master/reset", post(voice::reset_master_thread))
         .route(
             "/api/integrations/linkit",
             get(linkit_notifications::read)
@@ -2315,6 +2316,7 @@ CREATE TABLE IF NOT EXISTS voice_settings (
   presence_mode TEXT NOT NULL DEFAULT 'solo' CHECK(presence_mode IN ('solo','shared')),
   wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
   input_mode TEXT NOT NULL DEFAULT 'vad' CHECK(input_mode IN ('vad','ptt')),
+  master_thread_id TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 "#;
@@ -2814,6 +2816,22 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
         transaction
             .execute(
                 "ALTER TABLE voice_settings ADD COLUMN router_reasoning_effort TEXT NOT NULL DEFAULT 'none' CHECK(router_reasoning_effort IN ('none','low','medium','high','xhigh','max'))",
+                [],
+            )
+            .map_err(ApiError::internal)?;
+    }
+    // Schema 74 adds `master_thread_id` to `voice_settings` so Voice Desk runs
+    // on a real persistent Cybion Thread with multi-turn memory, prompt caching,
+    // native tools, and live streamed sentence-by-sentence speech synthesis.
+    let has_voice_master: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='master_thread_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_voice_master {
+        transaction
+            .execute(
+                "ALTER TABLE voice_settings ADD COLUMN master_thread_id TEXT NOT NULL DEFAULT ''",
                 [],
             )
             .map_err(ApiError::internal)?;
@@ -10803,6 +10821,16 @@ async fn consume_response_events(
         Some(spec) => Some(read_thread_for(state, &spec.user, spec.thread_id.clone()).await?),
         None => None,
     };
+    let mut voice_emitter = match (&thread, audit) {
+        (Some(thread), Some(spec)) => voice::StreamEmitter::maybe_new(
+            state,
+            &spec.user.id,
+            &thread.id,
+            &thread.title,
+            spec.input_record_id,
+        ),
+        _ => None,
+    };
     let mut response = ResponseState::default();
     let mut tool_calls = Vec::new();
     let mut flush = tokio::time::interval(Duration::from_millis(250));
@@ -10819,7 +10847,12 @@ async fn consume_response_events(
             }
         };
         let result = match event {
-            Some(Ok(event)) => response.apply(&event),
+            Some(Ok(event)) => {
+                if let Some(emitter) = voice_emitter.as_mut() {
+                    emitter.on_event(&event);
+                }
+                response.apply(&event)
+            }
             Some(Err(error)) => Err(error),
             None => Err(ResponsesStreamError::Closed),
         };
@@ -10868,6 +10901,9 @@ async fn consume_response_events(
             dirty = false;
         }
         if response.completed {
+            if let Some(emitter) = voice_emitter.as_mut() {
+                emitter.flush();
+            }
             return Ok(ResponsesResult {
                 value: response.value(),
                 output_items: response

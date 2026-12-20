@@ -215,6 +215,10 @@ export class SentenceSpeechPlayer {
   private currentUrl: string | null = null
   private abortController: AbortController | null = null
   private runToken = 0
+  private streamQueue: Promise<Blob>[] = []
+  private streamDraining = false
+  private streamOnPlayingChange: ((playing: boolean) => void) | null = null
+  private streamOnError: ((error: unknown) => void) | null = null
 
   async speakSentences(
     sentences: readonly string[],
@@ -251,8 +255,92 @@ export class SentenceSpeechPlayer {
     }
   }
 
+  /**
+   * Appends a pre-synthesized local Blob (such as a cached backchannel filler)
+   * onto the active streaming playback queue so subsequent streamed sentences
+   * start immediately after it without an extra stop/start gap.
+   */
+  enqueueBlob(
+    blob: Blob,
+    onPlayingChange: (playing: boolean) => void,
+    onError?: (error: unknown) => void,
+  ) {
+    this.ensureStreamSession(onPlayingChange, onError)
+    this.streamQueue.push(Promise.resolve(blob))
+    void this.drainStreamQueue()
+  }
+
+  /**
+   * Immediately kicks off TTS fetch for an incoming streamed sentence and
+   * plays it in arrival order while prefetching later sentences in parallel.
+   */
+  enqueueSentence(
+    sentence: string,
+    fetchAudio: (sentence: string, signal: AbortSignal) => Promise<Blob>,
+    onPlayingChange: (playing: boolean) => void,
+    onError?: (error: unknown) => void,
+  ) {
+    const clean = sentence.trim()
+    if (!clean) return
+    const controller = this.ensureStreamSession(onPlayingChange, onError)
+    const pendingBlob = fetchAudio(clean, controller.signal)
+    // Prevent unhandled rejection if barge-in stops playback before this item is dequeued.
+    pendingBlob.catch(() => {})
+    this.streamQueue.push(pendingBlob)
+    void this.drainStreamQueue()
+  }
+
+  private ensureStreamSession(
+    onPlayingChange: (playing: boolean) => void,
+    onError?: (error: unknown) => void,
+  ): AbortController {
+    this.streamOnPlayingChange = onPlayingChange
+    if (onError) this.streamOnError = onError
+    if (!this.abortController || this.abortController.signal.aborted) {
+      this.runToken += 1
+      this.abortController = new AbortController()
+    }
+    return this.abortController
+  }
+
+  private async drainStreamQueue() {
+    if (this.streamDraining) return
+    this.streamDraining = true
+    const token = this.runToken
+    const controller = this.abortController
+    const onPlayingChange = this.streamOnPlayingChange
+    onPlayingChange?.(true)
+
+    try {
+      while (this.streamQueue.length > 0) {
+        if (this.runToken !== token || controller?.signal.aborted) return
+        const nextPromise = this.streamQueue.shift()!
+        const blob = await nextPromise
+        if (this.runToken !== token || controller?.signal.aborted) return
+        await this.playBlob(blob, token)
+      }
+    } catch (error) {
+      if (this.runToken === token && !controller?.signal.aborted) {
+        this.streamOnError?.(error)
+      }
+    } finally {
+      this.streamDraining = false
+      if (this.runToken === token) {
+        if (this.streamQueue.length > 0) {
+          void this.drainStreamQueue()
+        } else {
+          this.cleanupAudio()
+          this.abortController = null
+          onPlayingChange?.(false)
+        }
+      }
+    }
+  }
+
   stop() {
     this.runToken += 1
+    this.streamQueue = []
+    this.streamDraining = false
     this.abortController?.abort()
     this.abortController = null
     this.cleanupAudio()
@@ -334,7 +422,7 @@ export async function consumeVoiceEventStream(
     if (dataLines.length === 0) return
     const raw = dataLines.join("\n")
     dataLines = []
-    if (eventName === "briefing" || eventName === "alert") {
+    if (eventName === "briefing" || eventName === "alert" || eventName === "master_sentence" || eventName === "master_status" || eventName === "master_done") {
       try {
         const parsed = JSON.parse(raw) as VoiceServerEvent
         handlers.onEvent(parsed)

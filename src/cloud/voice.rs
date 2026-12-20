@@ -25,6 +25,18 @@ const MAX_SPEAK_CHARS: usize = 2000;
 const MAX_WAKE_WORDS: usize = 16;
 const DEFAULT_WAKE_WORDS: &[&str] = &["Cybion", "赛比翁"];
 const DEFAULT_ROUTER_REASONING_EFFORT: &str = "none";
+const VOICE_MASTER_CONTEXT_ZH: &str = "你是 Cybion 全局语音总控主线程。用户正戴着耳机与你实时语音对话，你的文字回复会被实时切句并合成为语音播报给用户。\n\
+请严格遵守以下口语规范：\n\
+1. 只输出自然、简练的口语，不要使用 Markdown 标题、表格、代码块、长 URL 或生硬的项目符号；\n\
+2. 先用一句话直奔结论，再补关键数字或结果，常规回复控制在 1 到 3 句短句内，除非用户要求详细展开；\n\
+3. 你拥有完整的 Cybion 工具和持续多轮记忆：查状态、追问、简短计算直接回答；需要执行耗时任务、改代码或独立调研时，优先用 create_thread 派发后台子线程，并口头告诉用户已经派发；\n\
+4. 其他后台线程完成、受阻或终极机器告警后，系统会把播报过的简报以折叠上下文写入本线程，用户追问时请直接基于这些记录回答。";
+const VOICE_MASTER_CONTEXT_EN: &str = "You are Cybion's persistent Voice Desk master Thread. The user is wearing headphones and talking to you in real time; your text output is streamed sentence-by-sentence directly into text-to-speech.\n\
+Follow these spoken rules strictly:\n\
+1. Reply in natural, crisp spoken prose only: zero Markdown headings, tables, code blocks, URLs, or bullet lists.\n\
+2. Lead with the conclusion in one short sentence, keeping replies to 1-3 short sentences unless the user asks for details.\n\
+3. You have full Cybion tools and multi-turn memory: answer quick questions directly, and delegate heavy or long-running work with create_thread while briefly telling the user.\n\
+4. Spoken briefings from other Threads and Ultimate Machine alerts are appended here as folded context so you always remember what was just announced.";
 
 /// Per-user SSE subscriber hub for Voice Desk.
 type SubscriberMap = HashMap<String, Vec<(u64, mpsc::Sender<VoiceEvent>)>>;
@@ -32,6 +44,8 @@ type SubscriberMap = HashMap<String, Vec<(u64, mpsc::Sender<VoiceEvent>)>>;
 pub(super) struct DeskHub {
     next_id: AtomicU64,
     subscribers: std::sync::Mutex<SubscriberMap>,
+    master_threads: std::sync::Mutex<HashMap<String, String>>,
+    streamed_turns: std::sync::Mutex<HashMap<String, i64>>,
 }
 
 impl DeskHub {
@@ -39,7 +53,53 @@ impl DeskHub {
         Self {
             next_id: AtomicU64::new(1),
             subscribers: std::sync::Mutex::new(HashMap::new()),
+            master_threads: std::sync::Mutex::new(HashMap::new()),
+            streamed_turns: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn set_master_thread(&self, user_id: &str, thread_id: &str) {
+        let mut map = self
+            .master_threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if thread_id.trim().is_empty() {
+            map.remove(user_id);
+        } else {
+            map.insert(user_id.to_owned(), thread_id.to_owned());
+        }
+    }
+
+    pub(super) fn master_thread(&self, user_id: &str) -> Option<String> {
+        let map = self
+            .master_threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(user_id).cloned()
+    }
+
+    pub(super) fn is_master_thread(&self, user_id: &str, thread_id: &str) -> bool {
+        let map = self
+            .master_threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(user_id).is_some_and(|id| id == thread_id)
+    }
+
+    pub(super) fn mark_turn_streamed(&self, user_id: &str, thread_id: &str, turn_id: i64) {
+        let mut map = self
+            .streamed_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(format!("{user_id}:{thread_id}"), turn_id);
+    }
+
+    pub(super) fn take_turn_streamed(&self, user_id: &str, thread_id: &str) -> Option<i64> {
+        let mut map = self
+            .streamed_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&format!("{user_id}:{thread_id}"))
     }
 
     pub(super) fn subscribe(
@@ -122,6 +182,8 @@ pub(super) struct VoiceEvent {
     pub(super) priority: String,
     pub(super) thread_id: Option<String>,
     pub(super) thread_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) turn_id: Option<String>,
     pub(super) blocked: bool,
     pub(super) summary: String,
     pub(super) sentences: Vec<String>,
@@ -140,6 +202,7 @@ pub(super) struct VoiceSettingsView {
     pub(super) presence_mode: String,
     pub(super) wake_words: Vec<String>,
     pub(super) input_mode: String,
+    pub(super) master_thread_id: Option<String>,
     pub(super) norm_configured: bool,
     pub(super) ready: bool,
     pub(super) updated_at: i64,
@@ -176,6 +239,7 @@ struct StoredVoiceSettings {
     presence_mode: String,
     wake_words: Vec<String>,
     input_mode: String,
+    master_thread_id: String,
     updated_at: i64,
 }
 
@@ -190,6 +254,7 @@ impl Default for StoredVoiceSettings {
             presence_mode: "solo".to_owned(),
             wake_words: DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
             input_mode: "vad".to_owned(),
+            master_thread_id: String::new(),
             updated_at: 0,
         }
     }
@@ -198,7 +263,7 @@ impl Default for StoredVoiceSettings {
 fn load_stored_settings(connection: &Connection) -> Result<StoredVoiceSettings, ApiError> {
     let row = connection
         .query_row(
-            "SELECT stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,updated_at
+            "SELECT stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,updated_at
              FROM voice_settings WHERE id=1",
             [],
             |row| {
@@ -220,12 +285,64 @@ fn load_stored_settings(connection: &Connection) -> Result<StoredVoiceSettings, 
                     presence_mode: row.get(5)?,
                     wake_words,
                     input_mode: row.get(7)?,
-                    updated_at: row.get(8)?,
+                    master_thread_id: row.get(8)?,
+                    updated_at: row.get(9)?,
                 })
             },
         )
         .optional()?;
     Ok(row.unwrap_or_default())
+}
+
+fn live_master_thread_id(
+    connection: &Connection,
+    candidate: &str,
+) -> Result<Option<String>, ApiError> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND archived_at IS NULL)",
+        [trimmed],
+        |row| row.get(0),
+    )?;
+    Ok(exists.then(|| trimmed.to_owned()))
+}
+
+fn persist_stored_settings(
+    connection: &Connection,
+    current: &StoredVoiceSettings,
+) -> Result<(), ApiError> {
+    let wake_json = serde_json::to_string(&current.wake_words).map_err(ApiError::internal)?;
+    connection.execute(
+        "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,updated_at)
+         VALUES(1,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           stt_model=excluded.stt_model,
+           tts_model=excluded.tts_model,
+           tts_voice=excluded.tts_voice,
+           router_model=excluded.router_model,
+           router_reasoning_effort=excluded.router_reasoning_effort,
+           presence_mode=excluded.presence_mode,
+           wake_words=excluded.wake_words,
+           input_mode=excluded.input_mode,
+           master_thread_id=excluded.master_thread_id,
+           updated_at=excluded.updated_at",
+        params![
+            current.stt_model,
+            current.tts_model,
+            current.tts_voice,
+            current.router_model,
+            current.router_reasoning_effort,
+            current.presence_mode,
+            wake_json,
+            current.input_mode,
+            current.master_thread_id,
+            current.updated_at
+        ],
+    )?;
+    Ok(())
 }
 
 fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, ApiError> {
@@ -242,6 +359,7 @@ fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, Api
     } else {
         defaults.model
     };
+    let master_thread_id = live_master_thread_id(connection, &stored.master_thread_id)?;
     let ready = norm_configured
         && !effective_stt_model.is_empty()
         && !stored.tts_model.trim().is_empty()
@@ -257,6 +375,7 @@ fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, Api
         presence_mode: stored.presence_mode,
         wake_words: stored.wake_words,
         input_mode: stored.input_mode,
+        master_thread_id,
         norm_configured,
         ready,
         updated_at: stored.updated_at,
@@ -340,7 +459,7 @@ pub(super) async fn update_settings(
                 _ => {
                     return Err(ApiError::bad_request(
                         "presence_mode must be solo or shared",
-                    ))
+                    ));
                 }
             }
         }
@@ -355,34 +474,22 @@ pub(super) async fn update_settings(
             }
         }
         current.updated_at = now();
-        let wake_json =
-            serde_json::to_string(&current.wake_words).map_err(ApiError::internal)?;
-        connection.execute(
-            "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,updated_at)
-             VALUES(1,?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(id) DO UPDATE SET
-               stt_model=excluded.stt_model,
-               tts_model=excluded.tts_model,
-               tts_voice=excluded.tts_voice,
-               router_model=excluded.router_model,
-               router_reasoning_effort=excluded.router_reasoning_effort,
-               presence_mode=excluded.presence_mode,
-               wake_words=excluded.wake_words,
-               input_mode=excluded.input_mode,
-               updated_at=excluded.updated_at",
-            params![
-                current.stt_model,
-                current.tts_model,
-                current.tts_voice,
-                current.router_model,
-                current.router_reasoning_effort,
-                current.presence_mode,
-                wake_json,
-                current.input_mode,
-                current.updated_at
-            ],
-        )?;
-        build_settings_view(connection)
+        persist_stored_settings(connection, &current)?;
+        let view = build_settings_view(connection)?;
+        if let Some(master_id) = view.master_thread_id.as_deref()
+            && !view.effective_router_model.is_empty()
+        {
+            connection.execute(
+                "UPDATE threads SET model=?, reasoning_effort=?, updated_at=? WHERE id=?",
+                params![
+                    &view.effective_router_model,
+                    &view.router_reasoning_effort,
+                    now(),
+                    master_id
+                ],
+            )?;
+        }
+        Ok(view)
     })
     .await?;
     Ok(Json(view))
@@ -570,7 +677,51 @@ pub(super) struct VoiceThreadSummary {
 #[derive(Debug, Serialize)]
 pub(super) struct VoiceDeskStateView {
     pub(super) settings: VoiceSettingsView,
+    pub(super) master_thread: Option<VoiceThreadSummary>,
     pub(super) threads: Vec<VoiceThreadSummary>,
+}
+
+fn load_single_voice_thread(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<VoiceThreadSummary>, ApiError> {
+    let row = connection
+        .query_row(
+            "SELECT id, title, status, blocked, updated_at
+             FROM threads
+             WHERE id=? AND archived_at IS NULL",
+            [thread_id],
+            |row| {
+                let id: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let status: String = row.get(2)?;
+                let blocked: bool = row.get::<_, i64>(3)? != 0;
+                let updated_at: i64 = row.get(4)?;
+                Ok((id, title, status, blocked, updated_at))
+            },
+        )
+        .optional()?;
+    let Some((id, title, status, blocked, updated_at)) = row else {
+        return Ok(None);
+    };
+    let display_status = if status == "running" {
+        "running".to_owned()
+    } else if blocked {
+        "blocked".to_owned()
+    } else {
+        status.clone()
+    };
+    let latest_preview = latest_thread_preview(connection, &id)?;
+    Ok(Some(VoiceThreadSummary {
+        id,
+        title,
+        status,
+        display_status,
+        blocked,
+        running_summary: None,
+        latest_preview,
+        updated_at,
+    }))
 }
 
 fn load_voice_threads(
@@ -660,35 +811,63 @@ fn extract_text_from_record(value: &Value) -> String {
     String::new()
 }
 
+fn phase_label(phase: run_phase::Phase) -> &'static str {
+    match phase {
+        run_phase::Phase::Kernel => "kernel",
+        run_phase::Phase::Inference => "inference",
+        run_phase::Phase::Device => "device",
+    }
+}
+
 pub(super) async fn desk_state(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
 ) -> Result<Json<VoiceDeskStateView>, ApiError> {
-    let (settings, mut threads) = user_db(&state, &identity.user, true, |connection| {
-        Ok((
-            build_settings_view(connection)?,
-            load_voice_threads(connection, 20)?,
-        ))
-    })
-    .await?;
+    let (settings, mut master_thread, mut threads) =
+        user_db(&state, &identity.user, true, |connection| {
+            let settings = build_settings_view(connection)?;
+            let master = match settings.master_thread_id.as_deref() {
+                Some(id) => load_single_voice_thread(connection, id)?,
+                None => None,
+            };
+            let threads = load_voice_threads(connection, 20)?;
+            Ok((settings, master, threads))
+        })
+        .await?;
+    if let Some(master_id) = settings.master_thread_id.as_deref() {
+        state.voice.set_master_thread(&identity.user.id, master_id);
+    }
     let phases = state.live_phases().await;
+    if let Some(master) = master_thread.as_mut()
+        && let Some((phase, _since)) = phases.get(&(identity.user.id.clone(), master.id.clone()))
+    {
+        master.running_summary = Some(phase_label(*phase).to_owned());
+    }
     for thread in &mut threads {
         if let Some((phase, _since)) = phases.get(&(identity.user.id.clone(), thread.id.clone())) {
-            let label = match phase {
-                run_phase::Phase::Kernel => "kernel",
-                run_phase::Phase::Inference => "inference",
-                run_phase::Phase::Device => "device",
-            };
-            thread.running_summary = Some(label.to_owned());
+            thread.running_summary = Some(phase_label(*phase).to_owned());
         }
     }
-    Ok(Json(VoiceDeskStateView { settings, threads }))
+    Ok(Json(VoiceDeskStateView {
+        settings,
+        master_thread,
+        threads,
+    }))
 }
 
 pub(super) async fn events(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    if state.voice.master_thread(&identity.user.id).is_none()
+        && let Ok(Some(master_id)) = user_db(&state, &identity.user, false, |connection| {
+            let stored = load_stored_settings(connection)?;
+            live_master_thread_id(connection, &stored.master_thread_id)
+        })
+        .await
+    {
+        state.voice.set_master_thread(&identity.user.id, &master_id);
+    }
     let (mut rx, guard) = state.voice.subscribe(&identity.user.id);
     let hub = state.voice.clone();
     let stream = async_stream::stream! {
@@ -748,6 +927,154 @@ pub(super) struct UtteranceView {
     pub(super) dispatched: bool,
     pub(super) dispatched_thread_id: Option<String>,
     pub(super) target_thread_title: Option<String>,
+    pub(super) master_thread_id: Option<String>,
+    pub(super) turn_record_idx: Option<i64>,
+    pub(super) streaming: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResetMasterThreadInput {
+    #[serde(default)]
+    pub(super) language: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ResetMasterThreadView {
+    pub(super) master_thread: VoiceThreadSummary,
+    pub(super) settings: VoiceSettingsView,
+}
+
+async fn ensure_master_thread(
+    state: &AppState,
+    user: &User,
+    language: Option<&str>,
+    force_new: bool,
+) -> Result<(ThreadView, VoiceSettingsView), ApiError> {
+    let settings = user_db(state, user, true, |connection| {
+        build_settings_view(connection)
+    })
+    .await?;
+
+    if !force_new
+        && let Some(existing_id) = settings.master_thread_id.as_deref()
+        && let Ok(mut existing) = read_thread_for(state, user, existing_id.to_owned()).await
+        && existing.archived_at.is_none()
+    {
+        if !settings.effective_router_model.is_empty()
+            && (existing.model != settings.effective_router_model
+                || existing.reasoning_effort != settings.router_reasoning_effort)
+        {
+            let target_model = settings.effective_router_model.clone();
+            let target_effort = settings.router_reasoning_effort.clone();
+            let tid = existing.id.clone();
+            let _ = user_db(state, user, false, move |connection| {
+                connection.execute(
+                    "UPDATE threads SET model=?, reasoning_effort=?, updated_at=? WHERE id=?",
+                    params![&target_model, &target_effort, now(), &tid],
+                )?;
+                Ok(())
+            })
+            .await;
+            existing.model = settings.effective_router_model.clone();
+            existing.reasoning_effort = settings.router_reasoning_effort.clone();
+        }
+        state.voice.set_master_thread(&user.id, &existing.id);
+        return Ok((existing, settings));
+    }
+
+    let is_en = language.is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
+    let title = if is_en { "Voice Desk" } else { "语音总控" };
+    let mut create_body = json!({
+        "title": title,
+        "reasoning_effort": settings.router_reasoning_effort,
+    });
+    if !settings.effective_router_model.is_empty() {
+        create_body["model"] = json!(settings.effective_router_model);
+    }
+    let create_input: CreateThreadInput =
+        serde_json::from_value(create_body).map_err(ApiError::internal)?;
+    let thread = create_thread_for(state, user, create_input, ThreadOrigin::Web).await?;
+    let context_text = if is_en {
+        VOICE_MASTER_CONTEXT_EN
+    } else {
+        VOICE_MASTER_CONTEXT_ZH
+    };
+    let thread_id_for_db = thread.id.clone();
+    let updated_settings = user_db(state, user, true, move |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        manual_loads::append_opening_injections(&transaction, &thread_id_for_db)?;
+        let payload = json!({ "type": "context", "content": context_text });
+        persist_history_record(
+            &transaction,
+            HistoryRecordInsert {
+                thread_id: &thread_id_for_db,
+                kind: "activity",
+                payload: &payload,
+                created_at: now(),
+            },
+        )?;
+        let mut stored = load_stored_settings(&transaction)?;
+        stored.master_thread_id = thread_id_for_db.clone();
+        stored.updated_at = now();
+        persist_stored_settings(&transaction, &stored)?;
+        let view = build_settings_view(&transaction)?;
+        transaction.commit()?;
+        Ok(view)
+    })
+    .await?;
+    state.voice.set_master_thread(&user.id, &thread.id);
+    Ok((thread, updated_settings))
+}
+
+async fn append_master_context(state: &AppState, user: &User, content: &str) {
+    let text = content.trim();
+    if text.is_empty() {
+        return;
+    }
+    let content_owned = truncate_chars(text, 2000);
+    let _ = user_db(state, user, false, move |connection| {
+        let stored = load_stored_settings(connection)?;
+        let Some(master_id) = live_master_thread_id(connection, &stored.master_thread_id)? else {
+            return Ok(());
+        };
+        let payload = json!({ "type": "context", "content": content_owned });
+        persist_history_record(
+            connection,
+            HistoryRecordInsert {
+                thread_id: &master_id,
+                kind: "activity",
+                payload: &payload,
+                created_at: now(),
+            },
+        )?;
+        Ok(())
+    })
+    .await;
+}
+
+pub(super) async fn reset_master_thread(
+    State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<Caller>,
+    input: Option<Json<ResetMasterThreadInput>>,
+) -> Result<Json<ResetMasterThreadView>, ApiError> {
+    let lang = input.and_then(|Json(body)| body.language);
+    let (thread, settings) =
+        ensure_master_thread(&state, &identity.user, lang.as_deref(), true).await?;
+    let summary = VoiceThreadSummary {
+        id: thread.id,
+        title: thread.title,
+        status: thread.status,
+        display_status: thread.display_status,
+        blocked: false,
+        running_summary: None,
+        latest_preview: String::new(),
+        updated_at: thread.updated_at,
+    };
+    Ok(Json(ResetMasterThreadView {
+        master_thread: summary,
+        settings,
+    }))
 }
 
 pub(super) async fn utterance(
@@ -904,70 +1231,63 @@ pub(super) async fn utterance(
             dispatched: false,
             dispatched_thread_id: None,
             target_thread_title: None,
+            master_thread_id: settings.master_thread_id.clone(),
+            turn_record_idx: None,
+            streaming: false,
         }));
     }
 
-    let decision = call_voice_router(
-        &state,
-        &upstream,
-        &settings.effective_router_model,
-        &settings.router_reasoning_effort,
-        &transcript,
-        focus_thread_id.as_deref(),
-        &presence_mode,
-        &threads,
-        language.as_deref(),
+    // Silence unused-variable warning on legacy auto_dispatch multipart flag while
+    // keeping multipart compatibility with existing clients.
+    let _ = auto_dispatch;
+
+    let (master_thread, _updated_settings) =
+        ensure_master_thread(&state, &identity.user, language.as_deref(), false).await?;
+
+    if let Some(focus_id) = focus_thread_id.as_deref()
+        && focus_id != master_thread.id
+        && let Some(focused) = threads.iter().find(|t| t.id == focus_id)
+    {
+        let note = format!(
+            "[用户当前聚焦线程] 《{}》(id: {}, 状态: {})",
+            focused.title, focused.id, focused.display_status
+        );
+        append_master_context(&state, &identity.user, &note).await;
+    }
+
+    let payload =
+        build_voice_input_payload(&transcript, audio_ref.as_deref(), media_type.as_deref())?;
+    let req = enqueue_request(
+        state.clone(),
+        identity.user.clone(),
+        master_thread.id.clone(),
+        payload,
     )
     .await?;
 
-    let target_thread_title = decision
-        .thread_id
-        .as_deref()
-        .and_then(|id| threads.iter().find(|t| t.id == id))
-        .map(|t| t.title.clone())
-        .or_else(|| decision.title.clone());
-    let sentences = split_sentences(&decision.reply);
-
-    let mut dispatched = false;
-    let mut dispatched_thread_id = None;
-    if auto_dispatch
-        && !decision.confirm_required
-        && matches!(
-            decision.action.as_str(),
-            "start_thread" | "append_input" | "control"
-        )
-        && (decision.action != "control" || decision.control_op.as_deref() == Some("cancel"))
-    {
-        let result = execute_dispatch(
-            &state,
-            &identity.user,
-            DispatchInput {
-                action: if decision.action == "control" {
-                    "cancel".to_owned()
-                } else {
-                    decision.action.clone()
-                },
-                thread_id: decision.thread_id.clone(),
-                title: decision.title.clone(),
-                prompt: decision.prompt.clone().or_else(|| Some(transcript.clone())),
-                audio_ref: audio_ref.clone(),
-                media_type: media_type.clone(),
-            },
-        )
-        .await?;
-        dispatched = true;
-        dispatched_thread_id = Some(result.thread_id);
-    }
+    let decision = RouterDecision {
+        action: "master_thread".to_owned(),
+        thread_id: Some(master_thread.id.clone()),
+        control_op: None,
+        title: Some(master_thread.title.clone()),
+        prompt: Some(transcript.clone()),
+        reply: String::new(),
+        confirm_required: false,
+        ambient_reason: None,
+    };
 
     Ok(Json(UtteranceView {
         transcript,
         audio_ref,
         media_type,
         decision,
-        sentences,
-        dispatched,
-        dispatched_thread_id,
-        target_thread_title,
+        sentences: Vec::new(),
+        dispatched: true,
+        dispatched_thread_id: Some(master_thread.id.clone()),
+        target_thread_title: Some(master_thread.title),
+        master_thread_id: Some(master_thread.id),
+        turn_record_idx: Some(req.record_idx),
+        streaming: true,
     }))
 }
 
@@ -1164,7 +1484,7 @@ async fn lightweight_responses_text(
         .ok_or_else(|| ApiError::unavailable("voice router upstream returned empty text"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 async fn call_voice_router(
     state: &AppState,
     upstream: &Upstream,
@@ -1311,6 +1631,209 @@ fn extract_json_object(text: &str) -> Option<&str> {
     (end >= start).then_some(&text[start..=end])
 }
 
+/// Real-time sentence-splitting SSE emitter attached to the Voice Master Thread
+/// during `consume_response_events`. Pushes spoken sentences to connected Voice
+/// Desk clients as soon as each clause completes instead of waiting for the full
+/// turn to settle.
+pub(super) struct StreamEmitter {
+    hub: Arc<DeskHub>,
+    user_id: String,
+    thread_id: String,
+    thread_title: String,
+    turn_record_id: i64,
+    buffer: String,
+    in_code_fence: bool,
+}
+
+impl StreamEmitter {
+    pub(super) fn maybe_new(
+        state: &AppState,
+        user_id: &str,
+        thread_id: &str,
+        thread_title: &str,
+        input_record_id: Option<i64>,
+    ) -> Option<Self> {
+        if !state.voice.has_subscribers(user_id)
+            || !state.voice.is_master_thread(user_id, thread_id)
+        {
+            return None;
+        }
+        Some(Self {
+            hub: Arc::clone(&state.voice),
+            user_id: user_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            thread_title: thread_title.to_owned(),
+            turn_record_id: input_record_id.unwrap_or(0),
+            buffer: String::new(),
+            in_code_fence: false,
+        })
+    }
+
+    pub(super) fn on_event(&mut self, event: &crate::responses::ResponseEvent) {
+        match event {
+            crate::responses::ResponseEvent::OutputTextDelta { delta, .. } => {
+                self.push_delta(delta);
+            }
+            crate::responses::ResponseEvent::OutputItemAdded(item) => {
+                if let Some(tool_label) = tool_call_label(item) {
+                    self.flush();
+                    self.hub.publish(
+                        &self.user_id,
+                        VoiceEvent {
+                            id: Uuid::new_v4().to_string(),
+                            event_type: "master_status".to_owned(),
+                            priority: "P2".to_owned(),
+                            thread_id: Some(self.thread_id.clone()),
+                            thread_title: self.thread_title.clone(),
+                            turn_id: Some(self.turn_record_id.to_string()),
+                            blocked: false,
+                            summary: format!("tool:{tool_label}"),
+                            sentences: Vec::new(),
+                            created_at: now(),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn push_delta(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.buffer.push_str(delta);
+        self.drain_complete_sentences();
+    }
+
+    pub(super) fn flush(&mut self) {
+        if self.buffer.trim().is_empty() {
+            self.buffer.clear();
+            return;
+        }
+        let remainder = std::mem::take(&mut self.buffer);
+        if self.in_code_fence {
+            return;
+        }
+        let cleaned = strip_markdown_for_speech(&remainder);
+        if !cleaned.is_empty() {
+            self.emit_sentence(cleaned);
+        }
+    }
+
+    fn drain_complete_sentences(&mut self) {
+        loop {
+            if let Some(fence_pos) = self.buffer.find("```") {
+                let before = self.buffer[..fence_pos].to_owned();
+                let after = self.buffer[fence_pos + 3..].to_owned();
+                if !self.in_code_fence {
+                    let cleaned = strip_markdown_for_speech(&before);
+                    if !cleaned.is_empty() {
+                        self.emit_sentence(cleaned);
+                    }
+                }
+                self.in_code_fence = !self.in_code_fence;
+                self.buffer = after;
+                continue;
+            }
+            if self.in_code_fence {
+                // Discard buffered code body while inside a fenced block.
+                if self.buffer.len() > 8 {
+                    let keep_from = self.buffer.len().saturating_sub(2);
+                    let keep = self.buffer[keep_from..].to_owned();
+                    self.buffer = keep;
+                }
+                break;
+            }
+            let Some(cut_byte) = find_stream_sentence_cut(&self.buffer) else {
+                break;
+            };
+            let head = self.buffer[..cut_byte].to_owned();
+            let tail = self.buffer[cut_byte..].to_owned();
+            self.buffer = tail;
+            let cleaned = strip_markdown_for_speech(&head);
+            if !cleaned.is_empty() {
+                self.emit_sentence(cleaned);
+            }
+        }
+    }
+
+    fn emit_sentence(&self, sentence: String) {
+        self.hub
+            .mark_turn_streamed(&self.user_id, &self.thread_id, self.turn_record_id);
+        self.hub.publish(
+            &self.user_id,
+            VoiceEvent {
+                id: Uuid::new_v4().to_string(),
+                event_type: "master_sentence".to_owned(),
+                priority: "P1".to_owned(),
+                thread_id: Some(self.thread_id.clone()),
+                thread_title: self.thread_title.clone(),
+                turn_id: Some(self.turn_record_id.to_string()),
+                blocked: false,
+                summary: sentence.clone(),
+                sentences: vec![sentence],
+                created_at: now(),
+            },
+        );
+    }
+}
+
+fn tool_call_label(item: &crate::responses::ResponseItem) -> Option<String> {
+    match item {
+        crate::responses::ResponseItem::FunctionCall(call) => Some(call.name.clone()),
+        crate::responses::ResponseItem::CustomToolCall(call) => Some(call.name.clone()),
+        crate::responses::ResponseItem::LocalShellCall(_) => Some("bash".to_owned()),
+        crate::responses::ResponseItem::WebSearchCall(_) => Some("web_search".to_owned()),
+        crate::responses::ResponseItem::ImageGenerationCall(_) => {
+            Some("image_generation".to_owned())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn find_stream_sentence_cut(buffer: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = buffer.char_indices().collect();
+    for (idx, (byte_idx, ch)) in chars.iter().enumerate() {
+        let next_byte = byte_idx + ch.len_utf8();
+        if matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n') {
+            return Some(next_byte);
+        }
+        if *ch == '.' {
+            let prev_digit = idx > 0 && chars[idx - 1].1.is_ascii_digit();
+            let next_char = chars.get(idx + 1).map(|(_, c)| *c);
+            let next_digit = next_char.is_some_and(|c| c.is_ascii_digit());
+            if prev_digit && next_digit {
+                continue;
+            }
+            if next_char.is_some_and(|c| c.is_whitespace()) {
+                return Some(next_byte);
+            }
+        }
+        // Soft clause break for long streaming sentences so TTS starts early.
+        if idx >= 48 && matches!(ch, '，' | ',') {
+            return Some(next_byte);
+        }
+    }
+    None
+}
+
+async fn is_master_thread_for_user(state: &AppState, user: &User, thread_id: &str) -> bool {
+    if state.voice.is_master_thread(&user.id, thread_id) {
+        return true;
+    }
+    if let Ok(Some(master_id)) = user_db(state, user, false, |connection| {
+        let stored = load_stored_settings(connection)?;
+        live_master_thread_id(connection, &stored.master_thread_id)
+    })
+    .await
+    {
+        state.voice.set_master_thread(&user.id, &master_id);
+        return master_id == thread_id;
+    }
+    false
+}
+
 pub(super) async fn on_thread_settled(
     state: &AppState,
     user: &User,
@@ -1320,16 +1843,35 @@ pub(super) async fn on_thread_settled(
     if !state.voice.has_subscribers(&user.id) {
         return;
     }
+    if is_master_thread_for_user(state, user, &thread.id).await {
+        let streamed_turn = state.voice.take_turn_streamed(&user.id, &thread.id);
+        let cleaned = strip_markdown_for_speech(output);
+        let fallback_sentences = if streamed_turn.is_none() && !cleaned.is_empty() {
+            split_sentences(&cleaned)
+        } else {
+            Vec::new()
+        };
+        state.voice.publish(
+            &user.id,
+            VoiceEvent {
+                id: Uuid::new_v4().to_string(),
+                event_type: "master_done".to_owned(),
+                priority: "P1".to_owned(),
+                thread_id: Some(thread.id.clone()),
+                thread_title: thread.title.clone(),
+                turn_id: streamed_turn.map(|id| id.to_string()),
+                blocked: thread.display_status == "blocked",
+                summary: truncate_chars(&cleaned, 400),
+                sentences: fallback_sentences,
+                created_at: now(),
+            },
+        );
+        return;
+    }
     let blocked = thread.display_status == "blocked";
     let priority = if blocked { "P1" } else { "P2" };
-    let summary = build_briefing_script(
-        state,
-        user,
-        &thread.title,
-        if blocked { "blocked" } else { "settled" },
-        output,
-    )
-    .await;
+    let outcome = if blocked { "blocked" } else { "settled" };
+    let summary = build_briefing_script(state, user, &thread.title, outcome, output).await;
     let sentences = split_sentences(&summary);
     state.voice.publish(
         &user.id,
@@ -1339,12 +1881,18 @@ pub(super) async fn on_thread_settled(
             priority: priority.to_owned(),
             thread_id: Some(thread.id.clone()),
             thread_title: thread.title.clone(),
+            turn_id: None,
             blocked,
-            summary,
+            summary: summary.clone(),
             sentences,
             created_at: now(),
         },
     );
+    let context_note = format!(
+        "[语音简报已播报] 线程《{}》(id: {}, 状态: {})：{}",
+        thread.title, thread.id, outcome, summary
+    );
+    append_master_context(state, user, &context_note).await;
 }
 
 pub(super) async fn on_thread_failed(
@@ -1354,6 +1902,33 @@ pub(super) async fn on_thread_failed(
     error_message: &str,
 ) {
     if !state.voice.has_subscribers(&user.id) {
+        return;
+    }
+    if is_master_thread_for_user(state, user, &thread.id).await {
+        let streamed_turn = state.voice.take_turn_streamed(&user.id, &thread.id);
+        let fallback = format!(
+            "主线程执行遇到问题：{}",
+            truncate_chars(&strip_markdown_for_speech(error_message), 120)
+        );
+        state.voice.publish(
+            &user.id,
+            VoiceEvent {
+                id: Uuid::new_v4().to_string(),
+                event_type: "master_done".to_owned(),
+                priority: "P1".to_owned(),
+                thread_id: Some(thread.id.clone()),
+                thread_title: thread.title.clone(),
+                turn_id: streamed_turn.map(|id| id.to_string()),
+                blocked: false,
+                summary: fallback.clone(),
+                sentences: if streamed_turn.is_none() {
+                    split_sentences(&fallback)
+                } else {
+                    Vec::new()
+                },
+                created_at: now(),
+            },
+        );
         return;
     }
     let summary = build_briefing_script(state, user, &thread.title, "failed", error_message).await;
@@ -1366,12 +1941,18 @@ pub(super) async fn on_thread_failed(
             priority: "P2".to_owned(),
             thread_id: Some(thread.id.clone()),
             thread_title: thread.title.clone(),
+            turn_id: None,
             blocked: false,
-            summary,
+            summary: summary.clone(),
             sentences,
             created_at: now(),
         },
     );
+    let context_note = format!(
+        "[语音简报已播报] 线程《{}》(id: {}, 状态: failed)：{}",
+        thread.title, thread.id, summary
+    );
+    append_master_context(state, user, &context_note).await;
 }
 
 pub(super) async fn on_machine_alert(
@@ -1393,12 +1974,15 @@ pub(super) async fn on_machine_alert(
             priority: "P1".to_owned(),
             thread_id: thread_id.map(str::to_owned),
             thread_title: "终极机器告警".to_owned(),
+            turn_id: None,
             blocked: false,
-            summary,
+            summary: summary.clone(),
             sentences,
             created_at: now(),
         },
     );
+    let context_note = format!("[终极机器告警已播报] {summary}");
+    append_master_context(state, user, &context_note).await;
 }
 
 async fn build_briefing_script(

@@ -17,6 +17,7 @@ export type VoiceSettings = {
   presence_mode: PresenceMode
   wake_words: string[]
   input_mode: InputMode
+  master_thread_id?: string | null
   norm_configured: boolean
   ready: boolean
   updated_at: number
@@ -41,11 +42,12 @@ export type VoiceThreadSummary = {
 
 export type VoiceDeskState = {
   settings: VoiceSettings
+  master_thread?: VoiceThreadSummary | null
   threads: VoiceThreadSummary[]
 }
 
 export type RouterDecision = {
-  action: "append_input" | "start_thread" | "answer_directly" | "control" | "clarify" | "ignore_ambient"
+  action: "master_thread" | "append_input" | "start_thread" | "answer_directly" | "control" | "clarify" | "ignore_ambient"
   thread_id?: string | null
   control_op?: "cancel" | "focus" | "brief_status" | null
   title?: string | null
@@ -64,14 +66,18 @@ export type UtteranceResponse = {
   dispatched: boolean
   dispatched_thread_id: string | null
   target_thread_title: string | null
+  master_thread_id?: string | null
+  turn_record_idx?: number | null
+  streaming?: boolean
 }
 
 export type VoiceServerEvent = {
   id: string
-  event_type: "briefing" | "alert"
+  event_type: "briefing" | "alert" | "master_sentence" | "master_status" | "master_done"
   priority: VoicePriority
   thread_id: string | null
   thread_title: string
+  turn_id?: string | null
   blocked: boolean
   summary: string
   sentences: string[]
@@ -84,6 +90,8 @@ export type SpokenTimelineEntry = {
   priority: VoicePriority
   threadId: string | null
   threadTitle: string | null
+  turnId?: string | null
+  streaming?: boolean
   text: string
   sentences: string[]
   createdAt: number
@@ -273,7 +281,7 @@ export function stepSnrGate(
   }
 
   const silenceFrames = isVoice ? 0 : state.silenceFrames + 1
-  if (silenceFrames >= 14) {
+  if (silenceFrames >= 8) {
     return {
       next: { noiseFloor: state.noiseFloor, speechFrames: 0, silenceFrames: 0, speaking: false },
       event: "speech_end",
@@ -361,7 +369,19 @@ const copy = {
     sttModel: "Speech-to-text (STT)",
     ttsModel: "Text-to-speech (TTS)",
     ttsVoice: "Voice",
-    routerModel: "Fast router model (optional)",
+    routerModel: "Master thread model (optional)",
+    masterThreadLabel: "Voice master thread",
+    masterThreadEmpty: "Auto-created on first utterance",
+    masterThreadThinking: "Thinking…",
+    masterThreadTool: "Running {tool}…",
+    masterThreadOpen: "Open thread",
+    masterThreadReset: "New session",
+    masterThreadResetting: "Starting…",
+    fillersLabel: "Spoken backchannel fillers",
+    fillersHint: "Pre-synthesize short replies locally (e.g. \"Mm-hmm\", \"Let me think\", \"Results are in\") so Voice Desk responds with zero awkward silence.",
+    fillersCached: "Cached {ready}/{total}",
+    fillersWarming: "Caching {ready}/{total}…",
+    fillersDisabled: "Off",
     routerReasoningEffort: "Reasoning effort",
     routerReasoningEffortHint: "Used by Voice Router and spoken briefings. Default is none for lowest latency.",
     effortNone: "none (fastest · no thinking)",
@@ -464,7 +484,19 @@ const copy = {
     sttModel: "语音听写模型（STT）",
     ttsModel: "语音合成模型（TTS）",
     ttsVoice: "播报音色",
-    routerModel: "快路由模型（可选）",
+    routerModel: "语音主线程模型（可选）",
+    masterThreadLabel: "语音主线程",
+    masterThreadEmpty: "首次对话时自动创建",
+    masterThreadThinking: "思考中…",
+    masterThreadTool: "调用 {tool}…",
+    masterThreadOpen: "进入主线程",
+    masterThreadReset: "新开会话",
+    masterThreadResetting: "创建中…",
+    fillersLabel: "口头应答垫音（本地缓存）",
+    fillersHint: "按当前音色提前合成并缓存简短口头垫音（如「嗯嗯」「让我想想」「有结果了」），0ms 应答消除静默等待。",
+    fillersCached: "已缓存 {ready}/{total}",
+    fillersWarming: "预热缓存 {ready}/{total}…",
+    fillersDisabled: "已关闭",
     routerReasoningEffort: "推理强度（Reasoning effort）",
     routerReasoningEffortHint: "用于语音路由与主播简报语音稿生成，默认 none 以获得最低延迟。",
     effortNone: "none（默认 · 关闭思考，最快）",
