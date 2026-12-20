@@ -1258,7 +1258,7 @@ async fn write_manual_refuses_common_manuals_and_malformed_arguments() {
     let user = user_for_subject(&state, "write-manual-common").unwrap();
     let thread = create_test_thread(&state, &user).await;
     let input = input_record(&state, &user, &thread).await;
-    let common_id = common_manuals::root_summary(common_manuals::SOURCE_LANGUAGE)["manual_id"]
+    let common_id = common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE)[0]["manual_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1275,6 +1275,20 @@ async fn write_manual_refuses_common_manuals_and_malformed_arguments() {
     assert!(
         output["error"].as_str().unwrap().contains("read-only"),
         "unexpected output: {output}"
+    );
+    let voice_write = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "write-common-voice",
+        "write_manual",
+        json!({"manual_id": common_manuals::VOICE_MANUAL_ID, "name": "Rewrite Voice"}),
+    )
+    .await;
+    assert!(
+        voice_write["error"].as_str().unwrap().contains("read-only"),
+        "unexpected output: {voice_write}"
     );
     let unknown = tool_output(
         &state,
@@ -1344,13 +1358,9 @@ async fn registry_tools_list_top_level_manuals_and_registered_workers() {
         json!({}),
     )
     .await;
-    assert_eq!(
-        manuals,
-        json!({"manuals":[
-            common_manuals::root_summary(common_manuals::SOURCE_LANGUAGE),
-            {"manual_id":parent,"name":"Skills","description":"Reusable worker skills","source":"local"}
-        ]})
-    );
+    let mut expected_manuals = common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE);
+    expected_manuals.push(json!({"manual_id":parent,"name":"Skills","description":"Reusable worker skills","source":"local"}));
+    assert_eq!(manuals, json!({"manuals": expected_manuals}));
     let workers = tool_output(
         &state,
         &user,

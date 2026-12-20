@@ -121,7 +121,7 @@ import { HistoryTable } from "@/components/history-table"
 import { type ManualSummary } from "@zccz14/cybion-components"
 import { MarkdownEditor } from "@/components/markdown-editor"
 import { DndContext, DragOverlay, MouseSensor, TouchSensor, closestCenter, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core"
-import { collectSubtreeIds, commonAncestorIds, manualAncestorIds, manualCurrentPlacement, manualPlacementFor, manualTreeIndex, flattenTree, trashedRoots, visibleManuals, type ManualDropZone } from "@/lib/manuals-tree"
+import { collectSubtreeIds, commonForestAncestorIds, manualAncestorIds, manualCurrentPlacement, manualPlacementFor, manualTreeIndex, flattenForest, trashedRoots, visibleManuals, type ManualDropZone } from "@/lib/manuals-tree"
 import { manualDraft, draftsMatch, shouldAutosave, type ManualDraft } from "@/lib/manual-drafts"
 import { ThreadListPane } from "@/components/thread-list"
 import { ThreadManualLoads } from "@/components/thread-manual-loads"
@@ -435,8 +435,8 @@ const copy = {
     manualDeleted: "Manual deleted",
     manualCollapse: "Collapse manual",
     manualExpand: "Expand manual",
-    commonManualTitle: "Cybion User Help Manual",
-    commonManualHint: "Compiled into Cybion from its source tree and shared by every user, read-only. Threads read it progressively through the Manuals tools; it changes only with releases.",
+    commonManualTitle: "Built-in manuals",
+    commonManualHint: "Compiled into Cybion from its source tree and shared by every user, read-only. Threads read them progressively through the Manuals tools; they change only with releases.",
     navAudit: "Audit",
     usageStats: "Usage statistics",
     navAdministration: "Administration",
@@ -734,7 +734,7 @@ const copy = {
     manualDeleted: "手册已删除",
     manualCollapse: "收起手册",
     manualExpand: "展开手册",
-    commonManualTitle: "Cybion 用户帮助手册",
+    commonManualTitle: "内置手册",
     commonManualHint: "随 Cybion 源码编译发布、所有用户共享、只读；Thread 通过手册工具按需渐进阅读，内容只随版本变化。",
     navAudit: "审计",
     usageStats: "用量统计",
@@ -1513,12 +1513,11 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
     return payload?.type === "function_call" && payload.name === "write_manual"
   }), [manualLoads.data, records])
   const manuals = useQuery({ queryKey: ["manuals"], queryFn: () => api<Manual[]>(sdk, "/api/manuals"), enabled: loadsManuals })
-  const commonManuals = useQuery({ queryKey: ["common-manuals", language], queryFn: () => api<{ revision: number; root: CommonManualNode }>(sdk, `/api/common-manuals?lang=${language}`), enabled: loadsManuals })
+  const commonManuals = useQuery({ queryKey: ["common-manuals", language], queryFn: () => api<{ revision: number; roots: CommonManualNode[] }>(sdk, `/api/common-manuals?lang=${language}`), enabled: loadsManuals })
   const manualLookup = useMemo(() => {
     const lookup = new Map<string, ManualSummary>()
     for (const manual of manuals.data ?? []) lookup.set(manual.id, { name: manual.name, description: manual.description })
-    const root = commonManuals.data?.root
-    if (root) for (const node of flattenTree(root)) lookup.set(node.id, { name: node.name, description: node.description })
+    for (const node of flattenForest(commonManuals.data?.roots ?? [])) lookup.set(node.id, { name: node.name, description: node.description })
     return lookup
   }, [manuals.data, commonManuals.data])
   const [deleteOpen, setDeleteOpen] = useState(false)
@@ -1682,7 +1681,7 @@ type CommonManualNode = {
   children: CommonManualNode[]
 }
 
-// The built-in Cybion user help manual is compiled into the controller from
+// Built-in Cybion common manuals are compiled into the controller from
 // `common-manuals/`; this card shows users exactly what Threads can read.
 
 function CommonManualBranch({ node, selectedId, onSelect, collapseLabel, expandLabel }: { node: CommonManualNode; selectedId: string | null; onSelect: (node: CommonManualNode) => void; collapseLabel: string; expandLabel: string }) {
@@ -1707,22 +1706,22 @@ function CommonManualCard({ sdk }: { sdk: AuthMiniApi }) {
   const { t, language } = useUi()
   const query = useQuery({
     queryKey: ["common-manuals", language],
-    queryFn: () => api<{ revision: number; root: CommonManualNode }>(sdk, `/api/common-manuals?lang=${language}`),
+    queryFn: () => api<{ revision: number; roots: CommonManualNode[] }>(sdk, `/api/common-manuals?lang=${language}`),
   })
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const root = query.data?.root ?? null
+  const roots = query.data?.roots ?? []
   useEffect(() => {
-    if (root && selectedId === null) setSelectedId(root.id)
-  }, [root, selectedId])
-  const selected = root && selectedId ? findCommonManualNode(root, selectedId) : null
+    if (roots.length > 0 && selectedId === null) setSelectedId(roots[0].id)
+  }, [roots, selectedId])
+  const selected = selectedId ? findCommonManualInForest(roots, selectedId) : null
   return <Card>
     <CardHeader><CardTitle>{t("commonManualTitle")}</CardTitle><CardDescription>{t("commonManualHint")}</CardDescription></CardHeader>
     <CardContent>
       {query.error && <RequestError error={query.error as Error} onRetry={() => void query.refetch()} />}
-      {!root && !query.error && <div className="flex flex-col gap-2"><Skeleton className="h-8" /><Skeleton className="h-8" /></div>}
-      {root && <div className="grid gap-6 xl:grid-cols-[minmax(14rem,0.7fr)_minmax(0,1.6fr)]">
+      {roots.length === 0 && !query.error && <div className="flex flex-col gap-2"><Skeleton className="h-8" /><Skeleton className="h-8" /></div>}
+      {roots.length > 0 && <div className="grid gap-6 xl:grid-cols-[minmax(14rem,0.7fr)_minmax(0,1.6fr)]">
         <ul role="tree" aria-label={t("commonManualTitle")} className="space-y-1">
-          <CommonManualBranch node={root} selectedId={selectedId} onSelect={(node) => setSelectedId(node.id)} collapseLabel={t("manualCollapse")} expandLabel={t("manualExpand")} />
+          {roots.map((root) => <CommonManualBranch key={root.id} node={root} selectedId={selectedId} onSelect={(node) => setSelectedId(node.id)} collapseLabel={t("manualCollapse")} expandLabel={t("manualExpand")} />)}
         </ul>
         {selected && <div className="min-w-0">
           <p className="font-medium">{selected.name}</p>
@@ -1740,6 +1739,14 @@ function findCommonManualNode(node: CommonManualNode, id: string): CommonManualN
   if (node.id === id) return node
   for (const child of node.children) {
     const found = findCommonManualNode(child, id)
+    if (found) return found
+  }
+  return null
+}
+
+function findCommonManualInForest(roots: readonly CommonManualNode[], id: string): CommonManualNode | null {
+  for (const root of roots) {
+    const found = findCommonManualNode(root, id)
     if (found) return found
   }
   return null
@@ -1838,7 +1845,7 @@ function ManualsPage({ sdk }: { sdk: AuthMiniApi }) {
   const { t, language } = useUi()
   const client = useQueryClient()
   const manuals = useQuery({ queryKey: ["manuals"], queryFn: () => api<Manual[]>(sdk, "/api/manuals") })
-  const common = useQuery({ queryKey: ["common-manuals", language], queryFn: () => api<{ revision: number; root: CommonManualNode }>(sdk, `/api/common-manuals?lang=${language}`) })
+  const common = useQuery({ queryKey: ["common-manuals", language], queryFn: () => api<{ revision: number; roots: CommonManualNode[] }>(sdk, `/api/common-manuals?lang=${language}`) })
   const [searchParams, setSearchParams] = useSearchParams()
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get("manual"))
@@ -1857,8 +1864,8 @@ function ManualsPage({ sdk }: { sdk: AuthMiniApi }) {
   const createTargetRef = useRef(false)
   const sdkRef = useRef(sdk)
   useEffect(() => { sdkRef.current = sdk }, [sdk])
-  const commonRoot = common.data?.root ?? null
-  const commonNodes = useMemo(() => (commonRoot ? flattenTree(commonRoot) : []), [commonRoot])
+  const commonRoots = useMemo(() => common.data?.roots ?? [], [common.data])
+  const commonNodes = useMemo(() => flattenForest(commonRoots), [commonRoots])
   // Trash is a display split of the same list: the tree renders only visible
   // rows, and the trash section offers the marked roots back for restore.
   const visible = useMemo(() => visibleManuals(manuals.data ?? []), [manuals.data])
@@ -1891,21 +1898,21 @@ function ManualsPage({ sdk }: { sdk: AuthMiniApi }) {
   const localIds = useMemo(() => new Set(visible.map((manual) => manual.id)), [visible])
   const commonExpandedFor = useRef<string | null>(null)
   useEffect(() => {
-    if (!selectedId || !commonRoot || commonExpandedFor.current === selectedId) return
+    if (!selectedId || commonRoots.length === 0 || commonExpandedFor.current === selectedId) return
     if (localIds.has(selectedId) || !commonIds.has(selectedId)) return
     commonExpandedFor.current = selectedId
-    const ancestors = commonAncestorIds(commonRoot, selectedId)
+    const ancestors = commonForestAncestorIds(commonRoots, selectedId)
     if (ancestors.length === 0) return
     setExpanded((current) => {
       const next = new Set(current)
       for (const id of ancestors) next.add(id)
       return next
     })
-  }, [selectedId, commonRoot, commonIds, localIds])
+  }, [selectedId, commonRoots, commonIds, localIds])
 
   useEffect(() => {
     const ready = manuals.data !== undefined &&
-      (commonRoot !== null || common.error !== null)
+      (common.data !== undefined || common.error !== null)
     if (!ready || initialized) return
     setInitialized(true)
     // A manual id carried in the URL wins over the default first selection.
@@ -1923,10 +1930,10 @@ function ManualsPage({ sdk }: { sdk: AuthMiniApi }) {
       setSelectedId(firstLocal.id)
       rememberDraft(loadDraft(firstLocal))
       rememberSaved(manualDraft(firstLocal))
-    } else if (commonRoot) {
-      setSelectedId(commonRoot.id)
+    } else if (commonRoots.length > 0) {
+      setSelectedId(commonRoots[0].id)
     }
-  }, [visible, commonRoot, common.error, initialized])
+  }, [visible, common.data, commonRoots, common.error, initialized])
 
   useEffect(() => {
     if (draft?.id) draftsRef.current.set(draft.id, draft)
@@ -2109,10 +2116,10 @@ function ManualsPage({ sdk }: { sdk: AuthMiniApi }) {
         {manuals.error && <RequestError error={manuals.error} onRetry={() => void manuals.refetch()} />}
         {manuals.isLoading && <div className="flex flex-col gap-2"><Skeleton className="h-8" /><Skeleton className="h-8" /><Skeleton className="h-8" /></div>}
         {manuals.data && <>
-          {commonRoot && <section>
+          {commonRoots.length > 0 && <section>
             <p className="px-2 pb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">{t("commonManualTitle")}</p>
             <ul role="tree" aria-label={t("commonManualTitle")} className="space-y-1">
-              <CommonBranch node={commonRoot} selectedId={selectedId} onSelect={selectNode} expanded={expanded} onToggle={toggleExpanded} collapseLabel={t("manualCollapse")} expandLabel={t("manualExpand")} />
+              {commonRoots.map((root) => <CommonBranch key={root.id} node={root} selectedId={selectedId} onSelect={selectNode} expanded={expanded} onToggle={toggleExpanded} collapseLabel={t("manualCollapse")} expandLabel={t("manualExpand")} />)}
             </ul>
           </section>}
           <section>

@@ -975,10 +975,22 @@ async fn ensure_master_thread(
 
     let is_en = language.is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
     let title = if is_en { "Voice Desk" } else { "语音总控" };
+    let default_manuals = user_db(state, user, false, |connection| {
+        let base = settings_for_new_thread(connection, None)?;
+        let mut ids = base.initial_manual_ids;
+        if !ids.iter().any(|id| id == common_manuals::VOICE_MANUAL_ID)
+            && ids.len() < base.max_loaded_manuals as usize
+        {
+            ids.push(common_manuals::VOICE_MANUAL_ID.to_owned());
+        }
+        Ok(ids)
+    })
+    .await?;
     let mut create_body = json!({
         "title": title,
         "reasoning_effort": settings.router_reasoning_effort,
         "workspace_control": true,
+        "initial_manual_ids": default_manuals,
     });
     if !settings.effective_router_model.is_empty() {
         create_body["model"] = json!(settings.effective_router_model);

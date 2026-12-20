@@ -187,20 +187,38 @@ export async function stubWorkspace(page: Page, options: {
         return route.fulfill({ status: 204, headers })
       }
       if (path === "/api/common-manuals") return json({
-        revision: 1,
-        root: url.searchParams.get("lang") === "zh" ? {
-          id: "common-root",
-          name: "Cybion 用户帮助手册",
-          description: "随 Cybion 源码编译发布、所有用户共享、只读",
-          content: "# Cybion 用户帮助手册\n\n夹具内容。",
-          children: [],
-        } : {
-          id: "common-root",
-          name: "Cybion User Help Manual",
-          description: "Compiled into Cybion from its source tree, shared by every user, read-only",
-          content: "# Cybion User Help Manual\n\nFixture content.",
-          children: [],
-        },
+        revision: 16,
+        roots: url.searchParams.get("lang") === "zh" ? [
+          {
+            id: "common-root",
+            name: "Cybion 用户帮助手册",
+            description: "随 Cybion 源码编译发布、所有用户共享、只读",
+            content: "# Cybion 用户帮助手册\n\n夹具内容。",
+            children: [],
+          },
+          {
+            id: "common-voice",
+            name: "语音交互手册",
+            description: "在语音总控台（Voice Desk）或任何面向听觉播报的语音对话场景中必须查看。随源码发布、所有用户共享、只读。",
+            content: "# 语音交互手册\n\n对讲机模型口语化播报夹具内容。",
+            children: [],
+          },
+        ] : [
+          {
+            id: "common-root",
+            name: "Cybion User Help Manual",
+            description: "Compiled into Cybion from its source tree, shared by every user, read-only",
+            content: "# Cybion User Help Manual\n\nFixture content.",
+            children: [],
+          },
+          {
+            id: "common-voice",
+            name: "Voice Interaction Manual",
+            description: "Read in Voice Desk or any spoken interaction. Ships with the source, shared by every user, read-only.",
+            content: "# Voice Interaction Manual\n\nWalkie-talkie spoken fixture content.",
+            children: [],
+          },
+        ],
       })
     }
     if (url.hostname === "127.0.0.1" && !path.startsWith("/api/")) return route.continue()
