@@ -938,11 +938,16 @@ async fn the_initial_manual_picker_lists_the_common_root_and_the_users_manuals()
         .unwrap()
         .0;
     let manuals = view["manuals"].as_array().unwrap();
+    let common = common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE);
     assert_eq!(manuals[0]["source"], "common");
     assert_eq!(
-        manuals[0]["manual_id"],
-        common_manuals::root_summary(common_manuals::SOURCE_LANGUAGE)["manual_id"],
+        manuals[0]["manual_id"], common[0]["manual_id"],
         "the built-in help manual can be named like any other"
+    );
+    assert_eq!(manuals[1]["source"], "common");
+    assert_eq!(
+        manuals[1]["manual_id"], common[1]["manual_id"],
+        "the built-in voice manual sits alongside the help manual"
     );
     let local = manuals
         .iter()

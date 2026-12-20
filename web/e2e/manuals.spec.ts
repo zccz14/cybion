@@ -33,8 +33,10 @@ test("the Manuals page keeps an edge-to-edge tree beside a full-width reading pa
   // the page title lives in the shared app header; the page itself owns no title block
   await expect(page.locator(".ux-app-header__title")).toHaveText("手册")
 
-  // unified tree: both sources as top-level sections
+  // unified tree: both built-in common manuals sit alongside each other above local manuals
+  await expect(page.getByText("内置手册", { exact: true })).toBeVisible()
   await expect(page.getByText("Cybion 用户帮助手册", { exact: true }).first()).toBeVisible()
+  await expect(page.getByText("语音交互手册", { exact: true }).first()).toBeVisible()
   await expect(page.getByText("你的手册", { exact: true })).toBeVisible()
 
   // node labels stack the name over the purpose instead of squeezing both into one row
@@ -72,6 +74,11 @@ test("the Manuals page keeps an edge-to-edge tree beside a full-width reading pa
   await expect(page).toHaveURL(/manual=common-root/)
   await page.reload()
   await expect(page.getByText("只读", { exact: true }).first()).toBeVisible()
+
+  // switching to the sibling built-in voice manual opens its own read-only preview
+  await page.getByRole("button", { name: /语音交互手册/ }).first().click()
+  await expect(page).toHaveURL(/manual=common-voice/)
+  await expect(page.getByText("对讲机模型口语化播报夹具内容。", { exact: false }).first()).toBeVisible()
 
   // create a local manual and edit Markdown through the editor
   await page.getByRole("button", { name: "新建手册", exact: true }).click()
@@ -366,12 +373,16 @@ test("the common manual copy follows the UI language", async ({ page }) => {
   await page.goto("/#/manuals")
 
   // the tree, the node purpose and the reading pane all serve the English copy
+  await expect(page.getByText("Built-in manuals", { exact: true })).toBeVisible()
   await expect(page.getByText("Cybion User Help Manual", { exact: true }).first()).toBeVisible()
+  await expect(page.getByText("Voice Interaction Manual", { exact: true }).first()).toBeVisible()
   const commonNode = page.getByRole("button", { name: /Cybion User Help Manual/ }).first()
   await expect(commonNode.locator("span span").nth(1)).toContainText("Compiled into Cybion")
   await commonNode.click()
   await expect(page.getByText("Read-only", { exact: true }).first()).toBeVisible()
   await expect(page.getByText("Fixture content.", { exact: false }).first()).toBeVisible()
+  await page.getByRole("button", { name: /Voice Interaction Manual/ }).first().click()
+  await expect(page.getByText("Walkie-talkie spoken fixture content.", { exact: false }).first()).toBeVisible()
 
   expect(fixture.unexpected).toEqual([])
 })

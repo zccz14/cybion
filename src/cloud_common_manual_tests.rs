@@ -2,10 +2,14 @@ use super::tests::{create_test_thread, insert_record, test_state};
 use super::*;
 
 fn common_root_id() -> String {
-    common_manuals::root_summary(common_manuals::SOURCE_LANGUAGE)["manual_id"]
+    common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE)[0]["manual_id"]
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+fn voice_manual_id() -> String {
+    common_manuals::VOICE_MANUAL_ID.to_owned()
 }
 
 async fn insert_local_manual(state: &AppState, user: &User, id: &str, name: &str) {
@@ -97,20 +101,21 @@ async fn list_tool_lists_the_common_root_before_local_manuals() {
 
     let output = list_manuals_tool_output(&state, &user).await.unwrap();
     let manuals = output["manuals"].as_array().unwrap();
-    assert_eq!(manuals.len(), 2);
+    let common = common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE);
+    assert_eq!(common.len(), 2);
+    assert_eq!(manuals.len(), 3);
+    assert_eq!(manuals[0], common[0]);
+    assert_eq!(manuals[1], common[1]);
+    assert_eq!(manuals[1]["name"], "语音交互手册");
     assert_eq!(
-        manuals[0],
-        common_manuals::root_summary(common_manuals::SOURCE_LANGUAGE)
-    );
-    assert_eq!(
-        manuals[1]["manual_id"],
+        manuals[2]["manual_id"],
         "11111111-1111-4111-8111-111111111111"
     );
-    assert_eq!(manuals[1]["source"], "local");
+    assert_eq!(manuals[2]["source"], "local");
 }
 
 #[tokio::test]
-async fn load_tool_delivers_the_single_common_manual() {
+async fn load_tool_delivers_both_common_manuals() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "common-manual-reader").unwrap();
     let thread = create_test_thread(&state, &user).await;
@@ -146,6 +151,20 @@ async fn load_tool_delivers_the_single_common_manual() {
         copy["children"].as_array().unwrap().is_empty(),
         "the common manual has no child nodes"
     );
+
+    let voice_id = voice_manual_id();
+    let voice_answer = load(&state, &user, &thread.id, &voice_id).await;
+    assert_eq!(voice_answer["loaded"], json!(true));
+    let voice_copy = loaded_copy(&state, &user, &thread.id).await;
+    assert_eq!(voice_copy["name"], "语音交互手册");
+    assert_eq!(voice_copy["parent_id"], Value::Null);
+    let voice_compiled = common_manuals::read(&voice_id, common_manuals::SOURCE_LANGUAGE)
+        .expect("the compiled voice manual body");
+    assert_eq!(
+        voice_copy["content"].as_str().unwrap(),
+        voice_compiled.manual.content.as_str()
+    );
+    assert!(voice_copy["children"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -226,11 +245,10 @@ async fn browser_reads_serve_the_requested_language() {
         }),
     )
     .await;
-    assert_eq!(tree["root"]["name"], "Cybion 用户帮助手册");
-    assert!(
-        tree["root"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("基本术语")
-    );
+    let roots = tree["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(roots[0]["name"], "Cybion 用户帮助手册");
+    assert!(roots[0]["content"].as_str().unwrap().contains("基本术语"));
+    assert_eq!(roots[1]["name"], "语音交互手册");
+    assert!(roots[1]["content"].as_str().unwrap().contains("对讲机模型"));
 }

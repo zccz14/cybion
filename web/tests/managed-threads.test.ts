@@ -49,7 +49,7 @@ test("manuals are managed through a progressive disclosure tree", () => {
   // the tree expands the ancestor chain and scrolls the row into view
   assert.match(source, /searchParams\.get\("manual"\)/)
   assert.match(source, /manualAncestorIds\(manuals, selectedId\)/)
-  assert.match(source, /commonAncestorIds\(commonRoot, selectedId\)/)
+  assert.match(source, /commonForestAncestorIds\(commonRoots, selectedId\)/)
   assert.match(source, /scrollIntoView\(\{ block: "nearest" \}\)/)
   // the editor keeps parenting on the tree and moves deletion up next to the
   // heading; the old parent selector and the use-in-conversation block are gone

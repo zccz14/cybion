@@ -1,4 +1,4 @@
-// Pure tree helpers for the unified Manuals page: the built-in Cybion user help manual
+// Pure tree helpers for the unified Manuals page: the built-in common manuals
 // and the user's local Manuals render as top-level branches of one tree,
 // ordered common, then local. Local siblings keep the fractional sort keys the
 // drag interaction writes, the same ordering model the CTX document tree uses.
@@ -128,6 +128,16 @@ export function commonAncestorIds(root: CommonLikeNode, id: string): string[] {
   return visit(root, []) ?? []
 }
 
+/** Ancestor ids of a node across a forest of built-in common manuals. */
+export function commonForestAncestorIds(roots: readonly CommonLikeNode[], id: string): string[] {
+  for (const root of roots) {
+    if (root.id === id) return []
+    const ancestors = commonAncestorIds(root, id)
+    if (ancestors.length > 0) return ancestors
+  }
+  return []
+}
+
 /** Flatten a recursive tree into depth-first order. */
 export function flattenTree<T extends CommonLikeNode>(root: T): T[] {
   const flattened: T[] = []
@@ -137,6 +147,11 @@ export function flattenTree<T extends CommonLikeNode>(root: T): T[] {
   }
   visit(root)
   return flattened
+}
+
+/** Flatten a forest of recursive trees into depth-first order. */
+export function flattenForest<T extends CommonLikeNode>(roots: readonly T[]): T[] {
+  return roots.flatMap((root) => flattenTree(root))
 }
 
 /**

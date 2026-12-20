@@ -1166,3 +1166,62 @@ async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_an
     server.abort();
     upstream_server.abort();
 }
+
+#[tokio::test]
+async fn voice_master_thread_auto_loads_voice_interaction_manual_alongside_defaults() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "voice-master-manual-user").unwrap();
+    insert_upstream_with_key(&state, &user, "norm", "http://127.0.0.1:9/v1", "sk-test").await;
+    let user_manual_id = "22222222-2222-4222-8222-222222222222";
+    user_db(&state, &user, true, move |connection| {
+        connection.execute(
+            "INSERT INTO manuals(id,name,description,content,parent_id) VALUES(?,?,?,?,NULL)",
+            params![user_manual_id, "Local Prefs", "Always read", "local body"],
+        )?;
+        let mut defaults = load_default_preset(connection)?;
+        defaults.initial_manual_ids = vec![user_manual_id.to_owned()];
+        let encoded = serde_json::to_string(&defaults).unwrap();
+        let timestamp = now();
+        connection.execute(
+            "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)
+             ON CONFLICT(name) DO UPDATE SET settings=excluded.settings,use_when=excluded.use_when,updated_at=excluded.updated_at",
+            params![DEFAULT_PRESET_NAME, &encoded, DEFAULT_PRESET_USE_WHEN, timestamp],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let created = voice::reset_master_thread(
+        State(state.clone()),
+        identity(&user),
+        Some(Json(voice::ResetMasterThreadInput {
+            language: Some("zh".to_owned()),
+        })),
+    )
+    .await
+    .unwrap()
+    .0;
+    let tid = created.master_thread.id.clone();
+    let (initial_ids, loaded_ids): (Vec<String>, Vec<String>) =
+        user_db(&state, &user, false, move |connection| {
+            let thread = load_thread(connection, &tid)?;
+            let mut stmt = connection.prepare(
+                "SELECT manual_id FROM thread_manual_loads WHERE thread_id=? ORDER BY manual_id",
+            )?;
+            let rows = stmt.query_map([&tid], |row| row.get::<_, String>(0))?;
+            let loaded = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((thread.initial_manual_ids, loaded))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        initial_ids,
+        vec![
+            user_manual_id.to_owned(),
+            common_manuals::VOICE_MANUAL_ID.to_owned()
+        ]
+    );
+    assert!(loaded_ids.contains(&user_manual_id.to_owned()));
+    assert!(loaded_ids.contains(&common_manuals::VOICE_MANUAL_ID.to_owned()));
+}

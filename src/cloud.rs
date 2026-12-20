@@ -7381,9 +7381,7 @@ async fn list_manual_summaries(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut manuals = vec![common_manuals::root_summary(
-        common_manuals::SOURCE_LANGUAGE,
-    )];
+    let mut manuals = common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE);
     let local = user_db(&state, &identity.user, false, |connection| {
         let mut statement = connection.prepare(
             "SELECT id,name,description FROM manuals WHERE trashed_at IS NULL
@@ -11737,7 +11735,7 @@ async fn edit_manual_tool_output(
     let Some(summary) = summary else {
         if common_manuals::read(&requested_id, common_manuals::SOURCE_LANGUAGE).is_some() {
             return Err(ApiError::bad_request(
-                "the built-in Cybion user help manual is read-only",
+                "built-in common manuals are read-only",
             ));
         }
         return Err(ApiError::not_found("manual not found"));
@@ -11746,9 +11744,7 @@ async fn edit_manual_tool_output(
 }
 
 async fn list_manuals_tool_output(state: &AppState, user: &User) -> Result<Value, ApiError> {
-    let mut manuals = vec![common_manuals::root_summary(
-        common_manuals::SOURCE_LANGUAGE,
-    )];
+    let mut manuals = common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE);
     let local = user_db(state, user, false, |connection| {
         context_summaries(connection, None)
     })
