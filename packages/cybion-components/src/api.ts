@@ -18,7 +18,10 @@ export type Thread = {
   reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max"
   service_tier_fast: boolean
   context_budget_tokens: number
+  parent_thread_id?: string | null
   minimal_mode: boolean
+  /** When true, this Thread may inspect, create, and steer other Threads across the workspace. */
+  workspace_control?: boolean
   /** Empty string keeps image generation disabled. */
   image_generation_model: string
   /** `null` keeps speech-to-text audio input disabled. */
@@ -57,7 +60,7 @@ export type ThreadPatch = Partial<Pick<Thread,
   "title" | "model" | "reasoning_effort" | "service_tier_fast" |
   "context_budget_tokens" | "minimal_mode" | "image_generation_model" |
   "audio_transcription_model" | "search_model" | "max_loaded_manuals" |
-  "initial_manual_ids" | "budget_usd_nanos">> & { archived?: boolean }
+  "initial_manual_ids" | "budget_usd_nanos" | "workspace_control">> & { archived?: boolean }
 
 export type RequestAck = { thread_id: string; record_idx: number; status: "accepted" }
 

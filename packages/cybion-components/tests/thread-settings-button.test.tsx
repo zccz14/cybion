@@ -102,4 +102,30 @@ describe("the thread settings button writes through the API", () => {
     expect(fixture.writes[0].path).toBe("/api/threads/thread-a")
     expect(fixture.writes[0].body).toEqual({ budget_usd_nanos: 50_000_000 })
   })
+
+  it("toggles workspace_control for a root Thread and hides the switch on sub-threads", async () => {
+    const rootFixture = harness((path) => {
+      if (path.startsWith("/api/threads/thread-a")) return { ...thread, workspace_control: false }
+      if (path.startsWith("/api/integrations/upstreams/models")) return catalogs
+      if (path === "/api/manual-summaries") return { manuals: [] }
+      return {}
+    }, true)
+    rootFixture.render()
+    const toggle = await screen.findByRole("switch", { name: "工作区总控权限" })
+    fireEvent.click(toggle)
+    await waitFor(() => expect(rootFixture.writes).toHaveLength(1))
+    expect(rootFixture.writes[0].method).toBe("PATCH")
+    expect(rootFixture.writes[0].body).toEqual({ workspace_control: true })
+
+    cleanup()
+    const childFixture = harness((path) => {
+      if (path.startsWith("/api/threads/thread-a")) return { ...thread, parent_thread_id: "parent-1", workspace_control: false }
+      if (path.startsWith("/api/integrations/upstreams/models")) return catalogs
+      if (path === "/api/manual-summaries") return { manuals: [] }
+      return {}
+    }, true)
+    childFixture.render()
+    await screen.findByLabelText("花费上限（USD）")
+    expect(screen.queryByRole("switch", { name: "工作区总控权限" })).toBeNull()
+  })
 })

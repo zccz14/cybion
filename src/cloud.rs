@@ -187,7 +187,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 74;
+const USER_SCHEMA_VERSION: i64 = 75;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2130,6 +2130,7 @@ CREATE TABLE IF NOT EXISTS threads (
   service_tier_fast INTEGER NOT NULL DEFAULT 0 CHECK(service_tier_fast IN (0,1)),
   context_budget_tokens INTEGER,
   minimal_mode INTEGER,
+  workspace_control INTEGER NOT NULL DEFAULT 0 CHECK(workspace_control IN (0,1)),
   image_generation_model TEXT,
   max_loaded_manuals INTEGER,
   audio_transcription_model TEXT,
@@ -2832,6 +2833,23 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
         transaction
             .execute(
                 "ALTER TABLE voice_settings ADD COLUMN master_thread_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(ApiError::internal)?;
+    }
+    // Schema 75 adds a generic Thread-level `workspace_control` switch so an
+    // explicitly authorized Thread (such as the Voice Master Thread) can list,
+    // inspect, create top-level Threads, and steer non-self Threads across the
+    // account without weakening ordinary child-branch isolation.
+    let has_workspace_control: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='workspace_control')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_workspace_control {
+        transaction
+            .execute(
+                "ALTER TABLE threads ADD COLUMN workspace_control INTEGER NOT NULL DEFAULT 0 CHECK(workspace_control IN (0,1))",
                 [],
             )
             .map_err(ApiError::internal)?;
@@ -3762,6 +3780,9 @@ struct ThreadView {
     context_budget_tokens: i64,
     /// Whether this Thread collapses turns in minimal mode.
     minimal_mode: bool,
+    /// Whether this Thread may list, read, spawn top-level, and steer non-self
+    /// Threads across the whole workspace. Never inherited by child Threads.
+    workspace_control: bool,
     /// Image generation model; empty string disables image generation.
     image_generation_model: String,
     /// Cap on the Manuals this Thread keeps loaded at once.
@@ -4091,6 +4112,8 @@ struct CreateThreadInput {
     #[serde(default)]
     minimal_mode: Option<bool>,
     #[serde(default)]
+    workspace_control: Option<bool>,
+    #[serde(default)]
     image_generation_model: Option<String>,
     #[serde(default)]
     max_loaded_manuals: Option<i64>,
@@ -4122,6 +4145,8 @@ struct StartThreadInput {
     context_budget_tokens: Option<i64>,
     #[serde(default)]
     minimal_mode: Option<bool>,
+    #[serde(default)]
+    workspace_control: Option<bool>,
     #[serde(default)]
     image_generation_model: Option<String>,
     #[serde(default)]
@@ -4243,6 +4268,8 @@ struct UpdateThreadInput {
     context_budget_tokens: Option<i64>,
     #[serde(default)]
     minimal_mode: Option<bool>,
+    #[serde(default)]
+    workspace_control: Option<bool>,
     /// Empty string disables image generation; a model name enables it.
     #[serde(default)]
     image_generation_model: Option<String>,
@@ -4565,6 +4592,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
     let subtree_missing_cache_requests: i64 = row.get(35)?;
     let subtree_cost_usd_nanos: i64 = row.get(36)?;
     let subtree_cost_settled_requests: i64 = row.get(37)?;
+    let workspace_control: bool = row.get::<_, i64>(38)? != 0;
     let search_model = raw_search_model
         .as_deref()
         .map(normalize_search_model)
@@ -4587,6 +4615,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
         context_budget_tokens,
         context_tokens: row.get(14)?,
         minimal_mode,
+        workspace_control,
         image_generation_model,
         max_loaded_manuals,
         budget_usd_nanos,
@@ -5523,7 +5552,8 @@ SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.cr
        t.search_model,
        COALESCE(subtree_usage.input_tokens,0),COALESCE(subtree_usage.output_tokens,0),
        COALESCE(subtree_usage.cached_tokens,0),COALESCE(subtree_usage.missing_cache_requests,0),
-       COALESCE(subtree_usage.cost_usd_nanos,0),COALESCE(subtree_usage.cost_settled_requests,0)
+       COALESCE(subtree_usage.cost_usd_nanos,0),COALESCE(subtree_usage.cost_settled_requests,0),
+       t.workspace_control
 FROM threads t
 LEFT JOIN history_records boundary ON boundary.id=(
   SELECT MAX(id) FROM (
@@ -5703,6 +5733,12 @@ async fn create_thread_for(
         let service_tier_fast = service_tier_fast.unwrap_or(base.service_tier_fast);
         let context_budget_tokens = context_budget_tokens.unwrap_or(base.context_budget_tokens);
         let minimal_mode = input.minimal_mode.unwrap_or(base.minimal_mode);
+        // INVARIANT: child Threads never inherit or self-grant workspace control.
+        let workspace_control = if parent_thread_id.is_some() {
+            false
+        } else {
+            input.workspace_control.unwrap_or(false)
+        };
         let image_generation_model =
             image_generation_model.unwrap_or(base.image_generation_model);
         let max_loaded_manuals = max_loaded_manuals.unwrap_or(base.max_loaded_manuals);
@@ -5727,6 +5763,7 @@ async fn create_thread_for(
             service_tier_fast,
             context_budget_tokens,
             minimal_mode,
+            workspace_control,
             image_generation_model,
             max_loaded_manuals,
             budget_usd_nanos,
@@ -5747,7 +5784,7 @@ async fn create_thread_for(
             updated_at: now(),
         };
         transaction.execute(
-            "INSERT INTO threads(id,title,model,reasoning_effort,service_tier_fast,status,created_by,api_key_id,external_ref,initial_manual_ids,context_budget_tokens,minimal_mode,image_generation_model,max_loaded_manuals,audio_transcription_model,search_model,budget_usd_nanos,parent_thread_id,created_at,updated_at,preset_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO threads(id,title,model,reasoning_effort,service_tier_fast,status,created_by,api_key_id,external_ref,initial_manual_ids,context_budget_tokens,minimal_mode,workspace_control,image_generation_model,max_loaded_manuals,audio_transcription_model,search_model,budget_usd_nanos,parent_thread_id,created_at,updated_at,preset_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 thread.id,
                 thread.title,
@@ -5761,6 +5798,7 @@ async fn create_thread_for(
                 manual_loads::encode_initial_ids(&initial_manual_ids),
                 thread.context_budget_tokens,
                 thread.minimal_mode as i64,
+                thread.workspace_control as i64,
                 thread.image_generation_model,
                 thread.max_loaded_manuals,
                 thread.audio_transcription_model,
@@ -6371,6 +6409,7 @@ async fn start_thread(
             initial_manual_ids: input.initial_manual_ids,
             context_budget_tokens: input.context_budget_tokens,
             minimal_mode: input.minimal_mode,
+            workspace_control: input.workspace_control,
             image_generation_model: input.image_generation_model,
             max_loaded_manuals: input.max_loaded_manuals,
             audio_transcription_model: input.audio_transcription_model,
@@ -6458,6 +6497,7 @@ async fn update_thread(
         && input.service_tier_fast.is_none()
         && context_budget.is_none()
         && input.minimal_mode.is_none()
+        && input.workspace_control.is_none()
         && image_generation_model.is_none()
         && max_loaded_manuals.is_none()
         && audio_transcription_model.is_none()
@@ -6483,7 +6523,7 @@ async fn update_thread(
             None => None,
         };
         let changed = transaction.execute(
-            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=COALESCE(?,context_budget_tokens),minimal_mode=COALESCE(?,minimal_mode),image_generation_model=COALESCE(?,image_generation_model),max_loaded_manuals=COALESCE(?,max_loaded_manuals),initial_manual_ids=COALESCE(?,initial_manual_ids),audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_model=COALESCE(?,search_model),budget_usd_nanos=COALESCE(?,budget_usd_nanos),archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
+            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=COALESCE(?,context_budget_tokens),minimal_mode=COALESCE(?,minimal_mode),workspace_control=COALESCE(?,workspace_control),image_generation_model=COALESCE(?,image_generation_model),max_loaded_manuals=COALESCE(?,max_loaded_manuals),initial_manual_ids=COALESCE(?,initial_manual_ids),audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_model=COALESCE(?,search_model),budget_usd_nanos=COALESCE(?,budget_usd_nanos),archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
             params![
                 title,
                 model,
@@ -6491,6 +6531,7 @@ async fn update_thread(
                 input.service_tier_fast.map(|value| value as i64),
                 context_budget,
                 input.minimal_mode.map(|value| value as i64),
+                input.workspace_control.map(|value| value as i64),
                 image_generation_model,
                 max_loaded_manuals,
                 stored_initial,
@@ -7769,6 +7810,7 @@ async fn process_request(
                 service_tier_fast: false,
                 context_budget_tokens: DEFAULT_CONTEXT_BUDGET_TOKENS,
                 minimal_mode: false,
+                workspace_control: false,
                 image_generation_model: String::new(),
                 max_loaded_manuals: manual_loads::DEFAULT_MAX_LOADED_MANUALS,
                 budget_usd_nanos: 0,
@@ -10331,6 +10373,7 @@ async fn responses_request(
         false,
         false,
         false,
+        false,
         None,
     )
     .await
@@ -10372,6 +10415,16 @@ async fn responses_request_with_options(
             .set_phase(user, thread_id, record, Phase::Inference)
             .await;
     }
+    let include_workspace_tools = if include_manual_tools {
+        let tid = thread_id.to_owned();
+        user_db(state, user, false, move |connection| {
+            subthreads::has_workspace_control(connection, &tid)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
     let request = send_responses_request(
         state,
         Some(user),
@@ -10382,6 +10435,7 @@ async fn responses_request_with_options(
         input,
         include_worker_tools,
         include_manual_tools,
+        include_workspace_tools,
         web_search,
         image_generation,
         audio_transcription,
@@ -10433,18 +10487,20 @@ async fn send_responses_request(
     input: Value,
     include_worker_tools: bool,
     include_manual_tools: bool,
+    include_workspace_tools: bool,
     web_search: bool,
     image_generation: bool,
     audio_transcription: bool,
     audit: Option<(AuditSpec, Option<watch::Receiver<bool>>)>,
 ) -> Result<ResponsesResult, ApiError> {
-    let payload = responses_payload_with_options(
+    let payload = responses_payload_with_workspace(
         model,
         reasoning_effort,
         service_tier_fast,
         input,
         include_worker_tools,
         include_manual_tools,
+        include_workspace_tools,
         web_search,
         image_generation,
         audio_transcription,
@@ -11078,6 +11134,33 @@ fn responses_payload_with_options(
     image_generation: bool,
     audio_transcription: bool,
 ) -> Value {
+    responses_payload_with_workspace(
+        model,
+        reasoning_effort,
+        service_tier_fast,
+        input,
+        include_worker_tools,
+        include_manual_tools,
+        false,
+        web_search,
+        image_generation,
+        audio_transcription,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn responses_payload_with_workspace(
+    model: &str,
+    reasoning_effort: Option<&str>,
+    service_tier_fast: bool,
+    input: Value,
+    include_worker_tools: bool,
+    include_manual_tools: bool,
+    include_workspace_tools: bool,
+    web_search: bool,
+    image_generation: bool,
+    audio_transcription: bool,
+) -> Value {
     let mut payload = serde_json::Map::with_capacity(8);
     payload.insert("model".to_owned(), Value::String(model.to_owned()));
     payload.insert("input".to_owned(), input);
@@ -11093,9 +11176,10 @@ fn responses_payload_with_options(
     if service_tier_fast {
         payload["service_tier"] = json!("priority");
     }
-    let tools = responses_tools(
+    let tools = responses_tools_with_workspace(
         include_worker_tools,
         include_manual_tools,
+        include_workspace_tools,
         web_search,
         image_generation,
         audio_transcription,
@@ -11319,13 +11403,36 @@ fn thread_tools() -> Value {
     TOOL_CATALOG["thread"].clone()
 }
 
+fn workspace_tools() -> Value {
+    TOOL_CATALOG["workspace"].clone()
+}
+
 fn is_worker_tool(name: &str) -> bool {
     run_phase::tool_phase(name) == Some(Phase::Device)
 }
 
+#[cfg(test)]
 fn responses_tools(
     include_worker_tools: bool,
     include_manual_tools: bool,
+    web_search: bool,
+    image_generation: bool,
+    audio_transcription: bool,
+) -> Value {
+    responses_tools_with_workspace(
+        include_worker_tools,
+        include_manual_tools,
+        false,
+        web_search,
+        image_generation,
+        audio_transcription,
+    )
+}
+
+fn responses_tools_with_workspace(
+    include_worker_tools: bool,
+    include_manual_tools: bool,
+    include_workspace_tools: bool,
     web_search: bool,
     image_generation: bool,
     audio_transcription: bool,
@@ -11335,6 +11442,9 @@ fn responses_tools(
         tools.extend(context_tools().as_array().cloned().unwrap_or_default());
         tools.extend(note_tools().as_array().cloned().unwrap_or_default());
         tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
+        if include_workspace_tools {
+            tools.extend(workspace_tools().as_array().cloned().unwrap_or_default());
+        }
     }
     if include_worker_tools {
         tools.extend(worker_tools().as_array().cloned().unwrap_or_default());
@@ -12208,6 +12318,10 @@ async fn controller_tool_output(
         "list_thread_tree" => subthreads::list_tool_output(state, user, thread_id, input).await,
         "wait_for_thread" => subthreads::wait_tool_output(state, user, thread_id, input).await,
         "control_thread" => subthreads::control_tool_output(state, user, thread_id, input).await,
+        "list_workspace_threads" => {
+            subthreads::list_workspace_tool_output(state, user, thread_id, input).await
+        }
+        "read_thread" => subthreads::read_thread_tool_output(state, user, thread_id, input).await,
         "cybion_list_ultimate_machines" => machines::list_tool_output(state, user).await,
         "cybion_get_ultimate_machine" => machines::get_tool_output(state, user, input).await,
         "cybion_set_ultimate_machine" => machines::set_tool_output(state, user, input).await,
@@ -13386,6 +13500,7 @@ mod tests {
                 initial_manual_ids: None,
                 context_budget_tokens: None,
                 minimal_mode: None,
+                workspace_control: None,
                 image_generation_model: None,
                 max_loaded_manuals: None,
                 audio_transcription_model: None,
@@ -13913,6 +14028,7 @@ mod tests {
             service_tier_fast: None,
             context_budget_tokens: None,
             minimal_mode: None,
+            workspace_control: None,
             image_generation_model: None,
             max_loaded_manuals: None,
             audio_transcription_model: None,
@@ -14071,6 +14187,7 @@ mod tests {
             initial_manual_ids: None,
             context_budget_tokens: None,
             minimal_mode: None,
+            workspace_control: None,
             image_generation_model: None,
             max_loaded_manuals: None,
             audio_transcription_model: None,
@@ -17506,6 +17623,7 @@ mod audio_transcript_cache_tests {
             initial_manual_ids: None,
             context_budget_tokens: None,
             minimal_mode: None,
+            workspace_control: None,
             image_generation_model: None,
             max_loaded_manuals: None,
             audio_transcription_model: model.map(str::to_owned),
@@ -17760,6 +17878,7 @@ mod audio_transcript_cache_tests {
                 initial_manual_ids: None,
                 context_budget_tokens: None,
                 minimal_mode: None,
+                workspace_control: None,
                 image_generation_model: None,
                 max_loaded_manuals: None,
                 audio_transcription_model: None,
@@ -17787,6 +17906,7 @@ mod audio_transcript_cache_tests {
                     initial_manual_ids: None,
                     context_budget_tokens: None,
                     minimal_mode: None,
+                    workspace_control: None,
                     image_generation_model: None,
                     max_loaded_manuals: None,
                     audio_transcription_model: Some("whisper-1".to_owned()),

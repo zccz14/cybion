@@ -87,6 +87,7 @@ pub(super) fn tool_phase(name: &str) -> Option<Phase> {
     if group_has("kernel")
         || group_has("note")
         || group_has("thread")
+        || group_has("workspace")
         || TOOL_CATALOG["native"].get(name).is_some()
     {
         return Some(Phase::Kernel);

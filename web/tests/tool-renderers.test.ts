@@ -28,6 +28,8 @@ const samples: Record<string, unknown> = {
   list_thread_tree: { type: "function_call", name: "list_thread_tree", arguments: "{}" },
   wait_for_thread: { type: "function_call", name: "wait_for_thread", arguments: '{"thread_id":"0190a2e4-0000-7000-8000-000000000000"}' },
   control_thread: { type: "function_call", name: "control_thread", arguments: '{"thread_id":"0190a2e4-0000-7000-8000-000000000000","action":"stop"}' },
+  list_workspace_threads: { type: "function_call", name: "list_workspace_threads", arguments: "{}" },
+  read_thread: { type: "function_call", name: "read_thread", arguments: '{"thread_id":"0190a2e4-0000-7000-8000-000000000000"}' },
   normai_web_search: { type: "function_call", name: "normai_web_search", arguments: '{"query":"rust release"}' },
   normai_image_generation: { type: "function_call", name: "normai_image_generation", arguments: '{"prompt":"a dog"}' },
   normai_audio_transcription: { type: "function_call", name: "normai_audio_transcription", arguments: '{"audio_ref":"0000000000000000000000000000000000000000000000000000000000000000","prompt":"quarterly review","keywords":["CZON"]}' },
@@ -41,6 +43,7 @@ test("every built-in tool in the catalog has exactly one renderer matcher", () =
     ...catalog.kernel.map((tool: { name: string }) => tool.name),
     ...catalog.note.map((tool: { name: string }) => tool.name),
     ...catalog.thread.map((tool: { name: string }) => tool.name),
+    ...catalog.workspace.map((tool: { name: string }) => tool.name),
     ...catalog.worker.map((tool: { name: string }) => tool.name),
     ...Object.keys(catalog.native),
   ]

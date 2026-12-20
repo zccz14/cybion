@@ -98,5 +98,29 @@ describe("the settings form control", () => {
     expect(screen.getByRole("combobox", { name: "图像生成" }).textContent).toBe("关闭")
     expect(screen.getByRole("combobox", { name: "语音识别" }).textContent).toBe("关闭")
     expect(screen.queryByRole("button", { name: "跟随默认" })).toBeNull()
+    expect(screen.queryByRole("switch", { name: "工作区总控权限" })).toBeNull()
+  })
+
+  it("renders the workspace control switch when passed and reports toggles", async () => {
+    const toggled: boolean[] = []
+    const fetch: typeof globalThis.fetch = async (input) => {
+      const url = new URL(String(input))
+      const body = url.pathname === "/api/manual-summaries" ? { manuals: [] } : catalogs
+      return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } })
+    }
+    render(createElement(CybionThreadProvider, {
+      baseUrl: "https://cybion.test", identity: "user", sessionId: "session", getToken: () => "token",
+      queryClient: new QueryClient({ defaultOptions: { queries: { retry: false } } }), fetch, language: "zh",
+      children: createElement(ThreadSettingsFields, {
+        value: concrete,
+        onChange: () => {},
+        language: "zh",
+        workspaceControl: { checked: false, onChange: (next) => toggled.push(next) },
+      }),
+    }))
+    const toggle = await screen.findByRole("switch", { name: "工作区总控权限" })
+    expect(toggle.getAttribute("aria-checked")).toBe("false")
+    fireEvent.click(toggle)
+    expect(toggled).toEqual([true])
   })
 })

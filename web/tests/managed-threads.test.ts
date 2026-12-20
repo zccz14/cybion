@@ -173,7 +173,7 @@ test("the tools page groups the shared tool catalog by responsible party", () =>
   const catalog = JSON.parse(readFileSync(new URL("../../tools.json", import.meta.url), "utf8"))
   assert.match(source, /import toolCatalog from "\.\.\/\.\.\/tools\.json"/)
   // `manual`, `note` and `native` share one Controller group; `worker` is the device.
-  assert.match(source, /\[\.\.\.toolCatalog\.kernel\.map\(\(tool\) => tool\.name\), \.\.\.toolCatalog\.note\.map\(\(tool\) => tool\.name\), \.\.\.toolCatalog\.thread\.map\(\(tool\) => tool\.name\), \.\.\.Object\.keys\(toolCatalog\.native\)\]/)
+  assert.match(source, /\[\.\.\.toolCatalog\.kernel\.map\(\(tool\) => tool\.name\), \.\.\.toolCatalog\.note\.map\(\(tool\) => tool\.name\), \.\.\.toolCatalog\.thread\.map\(\(tool\) => tool\.name\), \.\.\.toolCatalog\.workspace\.map\(\(tool\) => tool\.name\), \.\.\.Object\.keys\(toolCatalog\.native\)\]/)
   assert.match(source, /toolCatalog\.worker\.map/)
   assert.match(source, /title: t\("phaseKernel"\)/)
   assert.match(source, /title: t\("phaseDevice"\)/)
@@ -184,6 +184,7 @@ test("the tools page groups the shared tool catalog by responsible party", () =>
     ...catalog.kernel.map((tool: { name: string }) => tool.name),
     ...catalog.note.map((tool: { name: string }) => tool.name),
     ...catalog.thread.map((tool: { name: string }) => tool.name),
+    ...catalog.workspace.map((tool: { name: string }) => tool.name),
     ...catalog.worker.map((tool: { name: string }) => tool.name),
     ...Object.keys(catalog.native),
   ]

@@ -880,3 +880,234 @@ async fn list_threads_and_read_thread_expose_subtree_usage_rollup() {
     assert_eq!(listed_root.usage.cost_usd_nanos, 200_000_000);
     assert_eq!(listed_root.subtree_usage.cost_usd_nanos, 2_000_000_000);
 }
+
+#[tokio::test]
+async fn workspace_control_switch_grants_cross_tree_read_steer_and_detached_spawn_without_inheriting()
+ {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "workspace-control-user").unwrap();
+    insert_upstream(&state, &user, "norm", "http://127.0.0.1:9/v1").await;
+
+    // Ordinary root thread starts with workspace_control = false
+    let ordinary = create_thread_for(
+        &state,
+        &user,
+        serde_json::from_value(json!({ "title": "普通顶层线程" })).unwrap(),
+        ThreadOrigin::Web,
+    )
+    .await
+    .unwrap();
+    assert!(!ordinary.workspace_control);
+
+    // Explicitly authorized root thread starts with workspace_control = true
+    let commander = create_thread_for(
+        &state,
+        &user,
+        serde_json::from_value(json!({
+            "title": "全局总控线程",
+            "workspace_control": true
+        }))
+        .unwrap(),
+        ThreadOrigin::Web,
+    )
+    .await
+    .unwrap();
+    assert!(commander.workspace_control);
+
+    // Seed a history message on `ordinary` so read_thread and continue have real records
+    user_db(&state, &user, true, {
+        let oid = ordinary.id.clone();
+        move |connection| {
+            persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &oid,
+                    kind: "input",
+                    payload: &json!({ "role": "user", "content": "请检查构建状态" }),
+                    created_at: now(),
+                },
+            )?;
+            persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &oid,
+                    kind: "response_output",
+                    payload: &json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "构建已经全部通过。" }]
+                    }),
+                    created_at: now(),
+                },
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Ordinary thread is forbidden from workspace tools, detached spawn, and steering non-child
+    assert!(
+        subthreads::list_workspace_tool_output(&state, &user, &ordinary.id, "{}")
+            .await
+            .is_err()
+    );
+    assert!(
+        subthreads::read_thread_tool_output(
+            &state,
+            &user,
+            &ordinary.id,
+            &json!({ "thread_id": commander.id }).to_string(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        subthreads::create_tool_output(
+            &state,
+            &user,
+            &ordinary.id,
+            &json!({ "task": "detached", "detached": true }).to_string(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        subthreads::control_tool_output(
+            &state,
+            &user,
+            &ordinary.id,
+            &json!({ "thread_id": commander.id, "action": "stop" }).to_string(),
+        )
+        .await
+        .is_err()
+    );
+
+    // 2. Workspace-control thread can list all workspace threads and read any non-child thread
+    let listed = subthreads::list_workspace_tool_output(&state, &user, &commander.id, "{}")
+        .await
+        .unwrap();
+    let threads = listed["threads"].as_array().unwrap();
+    assert!(threads.iter().any(|t| t["thread_id"] == ordinary.id));
+    assert!(
+        threads
+            .iter()
+            .any(|t| t["thread_id"] == commander.id && t["is_self"] == true)
+    );
+
+    let read = subthreads::read_thread_tool_output(
+        &state,
+        &user,
+        &commander.id,
+        &json!({ "thread_id": ordinary.id, "limit": 5 }).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["title"], "普通顶层线程");
+    assert_eq!(read["answer"], "构建已经全部通过。");
+    assert_eq!(read["recent_messages"].as_array().unwrap().len(), 2);
+
+    // 3. Self-steering remains forbidden even with workspace_control
+    assert!(
+        subthreads::control_tool_output(
+            &state,
+            &user,
+            &commander.id,
+            &json!({ "thread_id": commander.id, "action": "stop" }).to_string(),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. Workspace-control thread can top_up and stop an unrelated root thread
+    let topped = subthreads::control_tool_output(
+        &state,
+        &user,
+        &commander.id,
+        &json!({ "thread_id": ordinary.id, "action": "top_up", "budget_usd": 5.0 }).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(topped["budget_usd"], json!(5.0));
+
+    let stopped = subthreads::control_tool_output(
+        &state,
+        &user,
+        &commander.id,
+        &json!({ "thread_id": ordinary.id, "action": "stop" }).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["thread_id"], ordinary.id);
+
+    // 5. Detached creation spawns a root thread that NEVER inherits workspace_control
+    let detached = subthreads::create_tool_output(
+        &state,
+        &user,
+        &commander.id,
+        &json!({ "title": "独立任务", "task": "hello", "detached": true }).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detached["detached"], json!(true));
+    let detached_id = detached["thread_id"].as_str().unwrap().to_owned();
+    let detached_view = read_thread_for(&state, &user, detached_id).await.unwrap();
+    assert!(detached_view.parent_thread_id.is_none());
+    assert!(!detached_view.workspace_control);
+
+    // 6. Regular child created by commander also NEVER inherits workspace_control
+    let child = subthreads::create_tool_output(
+        &state,
+        &user,
+        &commander.id,
+        &json!({ "title": "子任务", "task": "hello child" }).to_string(),
+    )
+    .await
+    .unwrap();
+    let child_id = child["thread_id"].as_str().unwrap().to_owned();
+    let child_view = read_thread_for(&state, &user, child_id).await.unwrap();
+    assert_eq!(
+        child_view.parent_thread_id.as_deref(),
+        Some(commander.id.as_str())
+    );
+    assert!(!child_view.workspace_control);
+
+    // 7. Voice Master Thread enables workspace_control automatically
+    let master = voice::reset_master_thread(
+        State(state.clone()),
+        axum::Extension(Caller {
+            user: user.clone(),
+            credential: Credential::Session {
+                bearer: String::new(),
+            },
+        }),
+        None,
+    )
+    .await
+    .unwrap()
+    .0;
+    let master_view = read_thread_for(&state, &user, master.master_thread.id)
+        .await
+        .unwrap();
+    assert!(master_view.workspace_control);
+
+    // 8. Tool surface only exposes workspace tools when workspace_control is on
+    let normal_tools = responses_tools_with_workspace(false, true, false, false, false, false);
+    let wc_tools = responses_tools_with_workspace(false, true, true, false, false, false);
+    let normal_names: Vec<&str> = normal_tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let wc_names: Vec<&str> = wc_tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!normal_names.contains(&"list_workspace_threads"));
+    assert!(!normal_names.contains(&"read_thread"));
+    assert!(wc_names.contains(&"list_workspace_threads"));
+    assert!(wc_names.contains(&"read_thread"));
+}

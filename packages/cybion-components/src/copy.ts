@@ -95,6 +95,8 @@ const copy = {
   minimalModeHint: { en: "Only the final reply or status of each turn stays open.", zh: "每轮仅展开最后一条回复或状态。" },
   minimalModeOn: { en: "On", zh: "开启" },
   minimalModeOff: { en: "Off", zh: "关闭" },
+  workspaceControl: { en: "Workspace control", zh: "工作区总控权限" },
+  workspaceControlHint: { en: "Allow this Thread to inspect, create, and steer other Threads across your workspace. Sub-threads never inherit this permission.", zh: "允许此线程查看、读取、新建并操控你工作区内的其他线程。子线程永不继承此权限。" },
   imageGeneration: { en: "Image generation", zh: "图像生成" },
   imageGenerationHint: { en: "The image model served by this thread's upstream; Disabled turns image generation off.", zh: "由该线程的上游提供的图像模型；选择关闭即禁用图像生成。" },
   imageGenerationDisabled: { en: "Disabled", zh: "关闭" },

@@ -23,7 +23,7 @@ export { REASONING_EFFORTS } from "../lib/thread-settings"
  * are editing and take the next one back — where it is saved stays the caller's
  * business.
  */
-export function ThreadSettingsPopover({ value, onChange, language, disabled, presetPicker }: {
+export function ThreadSettingsPopover({ value, onChange, language, disabled, presetPicker, workspaceControl }: {
   value: ThreadSettings
   onChange: (value: ThreadSettings) => void
   language: "en" | "zh"
@@ -34,6 +34,12 @@ export function ThreadSettingsPopover({ value, onChange, language, disabled, pre
     /** "default", "custom", or a named preset. */
     value: string
     onSelect: (value: string) => void
+  }
+  /** Optional Thread-only workspace control toggle for new root Threads. */
+  workspaceControl?: {
+    checked: boolean
+    onChange: (checked: boolean) => void
+    disabled?: boolean
   }
 }) {
   const settings = copyFor(language, "threadSettings")
@@ -62,7 +68,7 @@ export function ThreadSettingsPopover({ value, onChange, language, disabled, pre
         </Select>
         <p className="text-xs text-muted-foreground">{presetHint}</p>
       </div>}
-      <ThreadSettingsFields idPrefix="thread-settings" value={value} onChange={onChange} language={language} disabled={disabled} />
+      <ThreadSettingsFields idPrefix="thread-settings" value={value} onChange={onChange} language={language} disabled={disabled} workspaceControl={workspaceControl} />
     </PopoverContent>
   </Popover>
 }

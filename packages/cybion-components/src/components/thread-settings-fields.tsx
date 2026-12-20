@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { XIcon, ZapIcon } from "lucide-react"
+import { ShieldIcon, XIcon, ZapIcon } from "lucide-react"
 
 import { imageModelOptions, modelGroups, modelSelection, parseModelSelection, splitRecentModels } from "../lib/model-catalog"
 import {
@@ -26,7 +26,7 @@ import { UsdBudgetInput } from "./usd-budget-input"
  * "follow default" indirection.
  */
 export function ThreadSettingsFields({
-  value, onChange, idPrefix = "thread-settings", language, disabled,
+  value, onChange, idPrefix = "thread-settings", language, disabled, workspaceControl,
 }: {
   value: ThreadSettings
   onChange: (value: ThreadSettings) => void
@@ -34,6 +34,12 @@ export function ThreadSettingsFields({
   idPrefix?: string
   language: "en" | "zh"
   disabled?: boolean
+  /** Thread-only workspace control toggle; omitted for presets and sub-threads. */
+  workspaceControl?: {
+    checked: boolean
+    onChange: (checked: boolean) => void
+    disabled?: boolean
+  }
 }) {
   const models = useUpstreamModels()
   const imageModels = useUpstreamModels("image")
@@ -163,6 +169,13 @@ export function ThreadSettingsFields({
       </Select>
       <p className="text-xs text-muted-foreground">{copyFor(language, "minimalModeHint")}</p>
     </div>
+    {workspaceControl && <div className="flex shrink-0 flex-col gap-1.5">
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <Label htmlFor={`${idPrefix}-workspace-control`} className="flex items-center gap-1.5"><ShieldIcon className="size-4" />{copyFor(language, "workspaceControl")}</Label>
+        <Switch id={`${idPrefix}-workspace-control`} aria-label={copyFor(language, "workspaceControl")} checked={workspaceControl.checked} disabled={disabled || workspaceControl.disabled} onCheckedChange={workspaceControl.onChange} />
+      </div>
+      <p className="text-xs text-muted-foreground">{copyFor(language, "workspaceControlHint")}</p>
+    </div>}
     <div className="flex shrink-0 flex-col gap-2">
       <Label>{copyFor(language, "searchModel")}</Label>
       {/* The options are the two search models the controller accepts: nothing

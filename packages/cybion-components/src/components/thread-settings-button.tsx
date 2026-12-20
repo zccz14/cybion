@@ -48,7 +48,7 @@ export function ThreadSettingsButton({ threadId, value, disabled, className, def
       <Button type="button" variant="outline" className={`min-w-0 shrink gap-0 ${className ?? ""}`} aria-label={`${copyFor(language, "threadSettings")}: ${current.model} (${current.reasoning_effort})`} title={copyFor(language, "threadSettings")} disabled={disabled}><span className="truncate">{current.model}</span><span className="whitespace-pre"> ({current.reasoning_effort})</span></Button>
     </PopoverTrigger>
     <PopoverContent side="top" align="start" className="max-h-[min(24rem,var(--radix-popover-content-available-height))] w-80 overflow-y-auto overscroll-contain">
-      <ThreadSettingsFields idPrefix="thread-settings" value={saved} onChange={save} language={language} disabled={disabled || settings.isPending} />
+      <ThreadSettingsFields idPrefix="thread-settings" value={saved} onChange={save} language={language} disabled={disabled || settings.isPending} workspaceControl={current.parent_thread_id ? undefined : { checked: Boolean(current.workspace_control), onChange: (workspace_control) => settings.mutate({ workspace_control }) }} />
     </PopoverContent>
   </Popover>
 }
