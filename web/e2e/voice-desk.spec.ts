@@ -380,6 +380,8 @@ test("Voice Settings 2-column grid truncates long TTS & voice names without over
   await modal.locator('[data-slot="voice-tab-settings"]').click()
   await expect(modal.locator('[data-slot="voice-settings-panel"]')).toBeVisible()
   await expect(modal.locator("#voice-voice-select")).toContainText("Xiaoyi - Chinese (Mainland)")
+  // Wait for the modal width transition (27rem -> 34rem, 200ms) to finish before measuring boxes.
+  await expect.poll(async () => (await modal.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(543)
 
   const modalBox = (await modal.boundingBox())!
   const ttsBox = (await modal.locator("#voice-tts-select").boundingBox())!
