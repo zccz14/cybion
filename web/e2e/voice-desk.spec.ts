@@ -138,6 +138,9 @@ async function stubVoiceApi(page: Page, ready = true) {
       json: { ok: true, action: "append_input", thread_id: "th-1", title: "发布 v0.9.17 检查" },
     })
   })
+  await page.route("**/api/voice/interrupt", (route) =>
+    route.fulfill({ json: { ok: true, cancelled: true, master_thread_id: settings.master_thread_id } }),
+  )
   await page.route("**/api/voice/speak", (route) =>
     route.fulfill({ status: 200, contentType: "audio/wav", body: SILENT_WAV }),
   )
@@ -323,22 +326,40 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists acros
   await expect(modal).toBeVisible()
 })
 
-test("global Voice Desk modal never overflows html on desktop or mobile", async ({ page }) => {
-  for (const vp of [
-    { width: 1280, height: 720 },
-    { width: 390, height: 844 },
-  ]) {
+test("global Voice Desk modal stays inside viewport with clickable close button on desktop and mobile", async ({ page }) => {
+  for (const [vp, ready] of [
+    [{ width: 1280, height: 720 }, false],
+    [{ width: 390, height: 844 }, true],
+    [{ width: 375, height: 667 }, true],
+  ] as const) {
     await page.setViewportSize(vp)
     await stubWorkspace(page, { language: "zh", theme: "dark" })
-    await stubVoiceApi(page, false)
+    await stubVoiceApi(page, ready)
     await page.route("**/api/voice/events", (route) =>
       route.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" }),
     )
 
     await page.goto("/#/threads")
     await page.locator('[data-slot="voice-header-trigger"]').click()
-    await expect(page.locator('[data-slot="voice-desk-modal"]')).toBeVisible()
-    await expect(page.locator('[data-slot="voice-setup-card"]')).toBeVisible()
+    const modal = page.locator('[data-slot="voice-desk-modal"]')
+    await expect(modal).toBeVisible()
+    if (!ready) {
+      await expect(page.locator('[data-slot="voice-setup-card"]')).toBeVisible()
+    }
+
+    const modalBox = await modal.boundingBox()
+    expect(modalBox).not.toBeNull()
+    expect(modalBox!.x).toBeGreaterThanOrEqual(0)
+    expect(modalBox!.y).toBeGreaterThanOrEqual(0)
+    expect(modalBox!.x + modalBox!.width).toBeLessThanOrEqual(vp.width + 1)
+    expect(modalBox!.y + modalBox!.height).toBeLessThanOrEqual(vp.height + 1)
+
+    const closeBtn = modal.locator('[data-slot="dialog-close"]')
+    await expect(closeBtn).toBeVisible()
+    const closeBox = await closeBtn.boundingBox()
+    expect(closeBox).not.toBeNull()
+    expect(closeBox!.y).toBeGreaterThanOrEqual(0)
+    expect(closeBox!.x + closeBox!.width).toBeLessThanOrEqual(vp.width + 1)
 
     const metrics = await page.evaluate(() => ({
       htmlScrollH: document.documentElement.scrollHeight,
@@ -347,8 +368,9 @@ test("global Voice Desk modal never overflows html on desktop or mobile", async 
     }))
     expect(metrics.htmlScrollH).toBe(metrics.htmlClientH)
     expect(metrics.windowScrollY).toBe(0)
-    await page.keyboard.press("Escape")
-    await expect(page.locator('[data-slot="voice-desk-modal"]')).toBeHidden()
+
+    await closeBtn.click()
+    await expect(modal).toBeHidden()
   }
 })
 

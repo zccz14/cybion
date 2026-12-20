@@ -210,10 +210,10 @@ function VoiceDeskModal() {
   return (
     <Dialog open={modalOpen} onOpenChange={setModalOpen}>
       <DialogContent
-        className="flex max-h-[88vh] w-[min(96vw,56rem)] max-w-4xl sm:max-w-4xl flex-col gap-0 overflow-hidden p-0"
+        className="fixed left-2 right-2 top-[max(0.5rem,env(safe-area-inset-top))] bottom-[max(0.5rem,env(safe-area-inset-bottom))] flex h-auto max-h-none w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:right-auto sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:h-auto sm:max-h-[88dvh] sm:w-[min(96vw,56rem)] sm:max-w-4xl sm:-translate-x-1/2 sm:-translate-y-1/2"
         data-slot="voice-desk-modal"
       >
-        <DialogHeader className="flex flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5 pr-12">
+        <DialogHeader className="flex shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 pr-12 sm:px-5 sm:py-3.5 sm:pr-14">
           <div className="flex flex-wrap items-center gap-2">
             <DialogTitle className="flex items-center gap-2 text-base">
               <MicIcon className="size-4" />
@@ -271,7 +271,7 @@ function VoiceDeskModal() {
           </div>
         </DialogHeader>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 sm:px-5 sm:py-4">
           {stateQuery.isPending ? (
             <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
               <Spinner />
@@ -982,7 +982,7 @@ function VoiceDeskControlBody({
 
       {/* Mobile thread board sheet */}
       <Dialog open={drawerOpen} onOpenChange={setDrawerOpen}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-h-[85dvh] max-w-md overflow-y-auto overscroll-contain">
           <DialogHeader>
             <DialogTitle>{t.globalBoard}</DialogTitle>
           </DialogHeader>

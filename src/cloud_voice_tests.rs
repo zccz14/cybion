@@ -530,3 +530,239 @@ async fn voice_master_thread_lifecycle_reset_and_briefing_context_memory() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn voice_barge_in_filters_backchannels_hallucinations_and_records_interruption_context() {
+    // 1. Unit checks for empty / ASR hallucinations vs backchannel vs real interruptions
+    assert!(voice::is_empty_or_asr_hallucination(""));
+    assert!(voice::is_empty_or_asr_hallucination("  ... 。！ "));
+    assert!(voice::is_empty_or_asr_hallucination("谢谢观看。"));
+    assert!(voice::is_empty_or_asr_hallucination(
+        "Thank you for watching!"
+    ));
+    assert!(!voice::is_empty_or_asr_hallucination("帮我看看构建日志"));
+
+    assert!(voice::is_backchannel_continuation("嗯嗯。"));
+    assert!(voice::is_backchannel_continuation("对，"));
+    assert!(voice::is_backchannel_continuation("继续说"));
+    assert!(voice::is_backchannel_continuation("mm-hmm"));
+    assert!(voice::is_backchannel_continuation("go on!"));
+    // Explicit stop/interrupt phrases must NEVER be treated as passive backchannels
+    assert!(!voice::is_backchannel_continuation("等等"));
+    assert!(!voice::is_backchannel_continuation("停一下"));
+    assert!(!voice::is_backchannel_continuation("不对"));
+    assert!(!voice::is_backchannel_continuation("wait"));
+    assert!(!voice::is_backchannel_continuation("stop"));
+    assert!(!voice::is_backchannel_continuation("帮我查一下"));
+
+    // 2. End-to-end HTTP check against /api/voice/interrupt and /api/voice/utterance
+    let (_root, state) = test_state();
+    let user = User {
+        id: "voice-barge-user".to_owned(),
+        path: state.data_dir.join("voice-barge-user.db"),
+    };
+    let app = Router::new()
+        .route("/api/voice/interrupt", post(voice::interrupt_master_thread))
+        .route("/api/voice/utterance", post(voice::utterance))
+        .layer(identity(&user))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    insert_upstream_with_key(&state, &user, "norm", "http://127.0.0.1:9/v1", "sk-barge").await;
+    let client = reqwest::Client::new();
+
+    // Calling /api/voice/interrupt when idle is idempotent and returns ok=true, cancelled=false
+    let idle_int: Value = client
+        .post(format!("http://{address}/api/voice/interrupt"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idle_int["ok"], true);
+    assert_eq!(idle_int["cancelled"], false);
+
+    // Backchannel during playback returns decision.action="resume_playback" without dispatching
+    let form = reqwest::multipart::Form::new()
+        .text("text", "嗯嗯")
+        .text("was_interrupting", "true")
+        .text("language", "zh");
+    let backchannel_resp: Value = client
+        .post(format!("http://{address}/api/voice/utterance"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(backchannel_resp["decision"]["action"], "resume_playback");
+    assert_eq!(backchannel_resp["dispatched"], false);
+    assert_eq!(backchannel_resp["streaming"], false);
+
+    // Real interruption with spoken/unspoken snapshot appends folded interruption context to master thread
+    let form2 = reqwest::multipart::Form::new()
+        .text("text", "等等，先别部署，先看测试报告")
+        .text("was_interrupting", "true")
+        .text("interrupted_spoken", "我已经跑完了编译检查。")
+        .text("interrupted_unspoken", "接下来准备直接触发生产发布。")
+        .text("language", "zh");
+    let real_int: Value = client
+        .post(format!("http://{address}/api/voice/utterance"))
+        .multipart(form2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(real_int["decision"]["action"], "master_thread");
+    assert_eq!(real_int["streaming"], true);
+    let master_id = real_int["master_thread_id"].as_str().unwrap().to_owned();
+
+    let history = history_for(&state, &user, master_id.clone(), 0)
+        .await
+        .unwrap();
+    assert!(
+        history.iter().any(|rec| {
+            rec.kind == "activity"
+                && rec.payload["type"] == "context"
+                && rec.payload["content"].as_str().is_some_and(|c| {
+                    c.contains("语音打断上下文")
+                        && c.contains("我已经跑完了编译检查")
+                        && c.contains("接下来准备直接触发生产发布")
+                })
+        }),
+        "master thread must record interrupted spoken/unspoken anchor context"
+    );
+
+    // Cleanly cancel the test master thread turn via /api/voice/interrupt
+    let _ = client
+        .post(format!("http://{address}/api/voice/interrupt"))
+        .send()
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[test]
+fn voice_no_speech_asr_error_detection_matches_empty_audio_rejections_only() {
+    assert!(voice::is_no_speech_asr_error(
+        "speech-to-text was rejected (HTTP 400): ASR_RESPONSE_HAVE_NO_WORDS (request 01a2916b-05c2-7dca-8075-d7bc38b1f853)"
+    ));
+    assert!(voice::is_no_speech_asr_error(
+        "HTTP 400: NO_SPEECH detected"
+    ));
+    assert!(voice::is_no_speech_asr_error("audio_too_short"));
+    assert!(!voice::is_no_speech_asr_error("HTTP 401: invalid api key"));
+    assert!(!voice::is_no_speech_asr_error(
+        "HTTP 429: rate limit exceeded"
+    ));
+}
+
+#[tokio::test]
+async fn voice_utterance_silently_handles_upstream_asr_no_words_rejection() {
+    let fake_upstream = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(|| async {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                "ASR_RESPONSE_HAVE_NO_WORDS",
+            )
+        }),
+    );
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_server = tokio::spawn(async move {
+        axum::serve(upstream_listener, fake_upstream).await.unwrap();
+    });
+
+    let (_root, state) = test_state();
+    let user = User {
+        id: "voice-asr-empty-user".to_owned(),
+        path: state.data_dir.join("voice-asr-empty-user.db"),
+    };
+    let app = Router::new()
+        .route("/api/voice/settings", put(voice::update_settings))
+        .route("/api/voice/utterance", post(voice::utterance))
+        .layer(identity(&user))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    insert_upstream_with_key(
+        &state,
+        &user,
+        "norm",
+        &format!("http://{upstream_addr}/v1"),
+        "sk-empty",
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let settings_resp = client
+        .put(format!("http://{address}/api/voice/settings"))
+        .json(&json!({
+            "stt_model": "qwen-asr",
+            "tts_model": "qwen-tts",
+            "tts_voice": "Cherry"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settings_resp.status(), reqwest::StatusCode::OK);
+
+    // Idle noise: HTTP 200 ignore_ambient (no error banner)
+    let wav_part = reqwest::multipart::Part::bytes(b"RIFF\x24\x00\x00\x00WAVE".to_vec())
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let form_idle = reqwest::multipart::Form::new()
+        .part("audio", wav_part)
+        .text("was_interrupting", "false")
+        .text("language", "zh");
+    let resp_idle = client
+        .post(format!("http://{address}/api/voice/utterance"))
+        .multipart(form_idle)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_idle.status(), reqwest::StatusCode::OK);
+    let body_idle: Value = resp_idle.json().await.unwrap();
+    assert_eq!(body_idle["decision"]["action"], "ignore_ambient");
+    assert_eq!(
+        body_idle["decision"]["ambient_reason"],
+        "no_speech_detected"
+    );
+
+    // Soft-interruption noise: HTTP 200 resume_playback
+    let wav_part2 = reqwest::multipart::Part::bytes(b"RIFF\x24\x00\x00\x00WAVE".to_vec())
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let form_int = reqwest::multipart::Form::new()
+        .part("audio", wav_part2)
+        .text("was_interrupting", "true")
+        .text("language", "zh");
+    let resp_int = client
+        .post(format!("http://{address}/api/voice/utterance"))
+        .multipart(form_int)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_int.status(), reqwest::StatusCode::OK);
+    let body_int: Value = resp_int.json().await.unwrap();
+    assert_eq!(body_int["decision"]["action"], "resume_playback");
+    assert_eq!(body_int["decision"]["ambient_reason"], "no_speech_detected");
+
+    server.abort();
+    upstream_server.abort();
+}

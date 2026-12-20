@@ -13,8 +13,11 @@ import { errorMessage } from "@zccz14/cybion-components/internal"
 import type { VoiceSettingsDraft } from "@/components/voice-desk-panels"
 import {
   consumeVoiceEventStream,
+  isAutoplayBlockedError,
   SentenceSpeechPlayer,
   VoiceCaptureEngine,
+  type InterruptedPlaybackContext,
+  type VoiceSegmentMeta,
 } from "@/lib/voice-audio"
 import {
   allFillerEntries,
@@ -184,9 +187,50 @@ export function useVoiceDeskRuntime(
   const settingsRef = useRef<VoiceSettings | null>(null)
   const modalOpenRef = useRef(false)
   const activeMasterTurnRef = useRef<string | null>(null)
+  const suppressedTurnIdsRef = useRef<Set<string>>(new Set())
+  const userSpeakingRef = useRef(false)
+  const pendingInterruptRef = useRef<InterruptedPlaybackContext | null>(null)
+  const utteranceQueueRef = useRef<
+    { audio?: Blob; text?: string; forceSolo?: boolean; meta?: VoiceSegmentMeta }[]
+  >([])
+  const ackFillerTimerRef = useRef<number | null>(null)
+  const briefingCooldownUntilRef = useRef<number>(0)
   const lastFillerByCategoryRef = useRef<Record<string, string | null>>({})
   const lastFillerAtRef = useRef<number>(0)
   const fillersEnabledRef = useRef<boolean>(fillersEnabled)
+
+  const ensurePlayer = useCallback(() => {
+    if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
+    return playerRef.current
+  }, [])
+
+  const clearAckFillerTimer = useCallback(() => {
+    if (ackFillerTimerRef.current !== null) {
+      window.clearTimeout(ackFillerTimerRef.current)
+      ackFillerTimerRef.current = null
+    }
+  }, [])
+
+  const suppressActiveMasterTurn = useCallback(() => {
+    if (activeMasterTurnRef.current) {
+      suppressedTurnIdsRef.current.add(activeMasterTurnRef.current)
+      if (suppressedTurnIdsRef.current.size > 32) {
+        const oldest = suppressedTurnIdsRef.current.values().next().value
+        if (oldest !== undefined) suppressedTurnIdsRef.current.delete(oldest)
+      }
+      activeMasterTurnRef.current = null
+    }
+    setMasterRunning(false)
+    setMasterToolStatus(null)
+  }, [])
+
+  const notifyServerInterrupt = useCallback(() => {
+    void request<{ ok: boolean; cancelled: boolean }>("/api/voice/interrupt", {
+      method: "POST",
+    }).catch(() => {
+      // Best-effort cancellation; next utterance also supersedes the turn server-side.
+    })
+  }, [request])
 
   const setFillersEnabled = useCallback((enabled: boolean) => {
     setFillersEnabledState(enabled)
@@ -200,10 +244,11 @@ export function useVoiceDeskRuntime(
   }, [])
 
   const openModal = useCallback((tab: VoiceDeskModalTab = "control") => {
+    ensurePlayer().unlock()
     setModalTab(tab)
     setModalOpenState(true)
     setUnreadCount(0)
-  }, [])
+  }, [ensurePlayer])
 
   const setAlwaysOn = useCallback(
     (enabled: boolean) => {
@@ -368,39 +413,42 @@ export function useVoiceDeskRuntime(
       if (!picked) return false
       lastFillerByCategoryRef.current[category] = picked.phrase
       lastFillerAtRef.current = nowMs
-      if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
-      playerRef.current.enqueueBlob(
+      ensurePlayer().enqueueBlob(
         picked.blob,
         (isPlaying) => setSpeaking(isPlaying),
-        (error) => setErrorBanner(errorMessage(error)),
+        (error) => {
+          if (!isAutoplayBlockedError(error)) setErrorBanner(errorMessage(error))
+        },
       )
       return true
     },
-    [language],
+    [ensurePlayer, language],
   )
 
   const enqueueStreamSentence = useCallback(
     (sentence: string) => {
       const currentSettings = settingsRef.current
       if (!currentSettings?.tts_model || !currentSettings?.tts_voice || !sentence.trim()) return
-      if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
-      playerRef.current.enqueueSentence(
+      ensurePlayer().enqueueSentence(
         sentence,
         (text, signal) => requestSpeechBlob({ text }, signal),
         (isPlaying) => setSpeaking(isPlaying),
-        (error) => setErrorBanner(errorMessage(error)),
+        (error) => {
+          if (!isAutoplayBlockedError(error)) setErrorBanner(errorMessage(error))
+        },
       )
     },
-    [requestSpeechBlob],
+    [ensurePlayer, requestSpeechBlob],
   )
 
   const speakNow = useCallback(
     async (sentences: readonly string[], leadFiller?: FillerCategory) => {
       const currentSettings = settingsRef.current
       if (!currentSettings?.tts_model || !currentSettings?.tts_voice || sentences.length === 0) return
-      if (!playerRef.current) playerRef.current = new SentenceSpeechPlayer()
+      const player = ensurePlayer()
+      player.unlock()
       if (leadFiller) {
-        playerRef.current.stop()
+        player.stop()
         playCachedFiller(leadFiller)
         for (const sentence of sentences) {
           enqueueStreamSentence(sentence)
@@ -408,16 +456,16 @@ export function useVoiceDeskRuntime(
         return
       }
       try {
-        await playerRef.current.speakSentences(
+        await player.speakSentences(
           sentences,
           (sentence, signal) => requestSpeechBlob({ text: sentence }, signal),
           (isPlaying) => setSpeaking(isPlaying),
         )
       } catch (error) {
-        setErrorBanner(errorMessage(error))
+        if (!isAutoplayBlockedError(error)) setErrorBanner(errorMessage(error))
       }
     },
-    [enqueueStreamSentence, playCachedFiller, requestSpeechBlob],
+    [enqueueStreamSentence, ensurePlayer, playCachedFiller, requestSpeechBlob],
   )
 
   const commitPending = useCallback(
@@ -464,7 +512,21 @@ export function useVoiceDeskRuntime(
         }
       }
 
+      if (res.decision.action === "resume_playback") {
+        clearAckFillerTimer()
+        pendingInterruptRef.current = null
+        if (!userSpeakingRef.current) {
+          ensurePlayer().resumeSuspended()
+        }
+        return
+      }
+
       if (res.decision.action === "ignore_ambient") {
+        clearAckFillerTimer()
+        if (pendingInterruptRef.current && !userSpeakingRef.current) {
+          pendingInterruptRef.current = null
+          ensurePlayer().resumeSuspended()
+        }
         setAmbient((prev) =>
           appendAmbient(prev, {
             id: `amb-${createdAt}`,
@@ -494,7 +556,10 @@ export function useVoiceDeskRuntime(
       )
 
       if (res.streaming && res.master_thread_id) {
+        pendingInterruptRef.current = null
+        ensurePlayer().discardSuspended()
         const turnKey = res.turn_record_idx ? String(res.turn_record_idx) : `turn-${createdAt}`
+        suppressedTurnIdsRef.current.delete(turnKey)
         activeMasterTurnRef.current = turnKey
         setMasterRunning(true)
         setMasterToolStatus(null)
@@ -563,49 +628,97 @@ export function useVoiceDeskRuntime(
         setPendingCountdown(Math.ceil(UNDO_WINDOW_MS / 1000))
       }
     },
-    [commitPending, language, queryClient, sessionId, speakNow, t.ambientReasonBystander, t.ambientReasonWake],
+    [clearAckFillerTimer, commitPending, ensurePlayer, language, queryClient, sessionId, speakNow, t.ambientReasonBystander, t.ambientReasonWake],
   )
 
   const submitUtterance = useCallback(
-    async (payload: { audio?: Blob; text?: string; forceSolo?: boolean }) => {
-      if (processingRef.current) return
+    async (payload: { audio?: Blob; text?: string; forceSolo?: boolean; meta?: VoiceSegmentMeta }) => {
+      // Queue follow-up utterances instead of dropping them when the previous segment is still in STT.
+      if (processingRef.current) {
+        if (utteranceQueueRef.current.length < 4) {
+          utteranceQueueRef.current.push(payload)
+        }
+        return
+      }
+      processingRef.current = true
       setProcessing(true)
       setErrorBanner(null)
+      let current: { audio?: Blob; text?: string; forceSolo?: boolean; meta?: VoiceSegmentMeta } | undefined = payload
       try {
-        const effectivePresence = payload.forceSolo
-          ? "solo"
-          : settingsRef.current?.presence_mode ?? "solo"
-        const inHotWindow = Date.now() < hotWindowRef.current
-        if (payload.audio && (effectivePresence === "solo" || inHotWindow)) {
-          // 0ms local backchannel filler covers STT + LLM TTFT silence in solo/hot-window mode.
-          playerRef.current?.stop()
-          playCachedFiller("ack")
+        while (current) {
+          const item = current
+          current = undefined
+          const effectivePresence = item.forceSolo
+            ? "solo"
+            : settingsRef.current?.presence_mode ?? "solo"
+          const inHotWindow = Date.now() < hotWindowRef.current
+          const interruptCtx = pendingInterruptRef.current
+          const wasInterrupting = Boolean(item.meta?.wasInterrupting || interruptCtx)
+
+          clearAckFillerTimer()
+          // Delay local ack filler by 350ms and skip during soft-interruption checks so it never
+          // talks over a user who is mid-pause or uttering a passive backchannel ("嗯嗯").
+          if (item.audio && !wasInterrupting && (effectivePresence === "solo" || inHotWindow)) {
+            ackFillerTimerRef.current = window.setTimeout(() => {
+              ackFillerTimerRef.current = null
+              if (!userSpeakingRef.current && !speakingRef.current) {
+                playCachedFiller("ack", { minGapMs: 3000 })
+              }
+            }, 350)
+          }
+
+          const form = new FormData()
+          if (item.audio) {
+            const ext = item.meta?.mediaType === "audio/wav" || item.audio.type === "audio/wav" ? "wav" : "webm"
+            form.append("audio", item.audio, `recording.${ext}`)
+          }
+          if (item.text) form.append("text", item.text)
+          if (focusRef.current) form.append("focus_thread_id", focusRef.current)
+          form.append("presence_mode", effectivePresence)
+          form.append("hot_window_active", inHotWindow ? "true" : "false")
+          form.append("language", language)
+          if (wasInterrupting) {
+            form.append("was_interrupting", "true")
+            if (interruptCtx?.spokenText) form.append("interrupted_spoken", interruptCtx.spokenText)
+            if (interruptCtx?.unspokenText) form.append("interrupted_unspoken", interruptCtx.unspokenText)
+          }
+          const result = await requestForm<UtteranceResponse>("/api/voice/utterance", form)
+          briefingCooldownUntilRef.current = Date.now() + 1_200
+          handleUtteranceResult(result)
+          if (utteranceQueueRef.current.length > 0) {
+            current = utteranceQueueRef.current.shift()
+          }
         }
-        const form = new FormData()
-        if (payload.audio) form.append("audio", payload.audio, "recording.webm")
-        if (payload.text) form.append("text", payload.text)
-        if (focusRef.current) form.append("focus_thread_id", focusRef.current)
-        form.append("presence_mode", effectivePresence)
-        form.append("hot_window_active", inHotWindow ? "true" : "false")
-        form.append("language", language)
-        const result = await requestForm<UtteranceResponse>("/api/voice/utterance", form)
-        handleUtteranceResult(result)
       } catch (error) {
-        setErrorBanner(errorMessage(error))
+        clearAckFillerTimer()
+        const msg = errorMessage(error)
+        if (/ASR_RESPONSE_HAVE_NO_WORDS|NO_SPEECH|AUDIO_TOO_SHORT|NO_WORDS/i.test(msg)) {
+          pendingInterruptRef.current = null
+          if (ensurePlayer().hasSuspendedPlayback()) {
+            ensurePlayer().resumeSuspended()
+          }
+        } else {
+          setErrorBanner(msg)
+        }
       } finally {
+        processingRef.current = false
         setProcessing(false)
       }
     },
-    [handleUtteranceResult, language, playCachedFiller, requestForm],
+    [clearAckFillerTimer, handleUtteranceResult, language, playCachedFiller, requestForm],
   )
 
   const handleServerEvent = useCallback(
     (event: VoiceServerEvent) => {
       if (event.event_type === "master_sentence") {
+        if (event.turn_id && suppressedTurnIdsRef.current.has(event.turn_id)) {
+          return
+        }
         const turnKey = event.turn_id ?? activeMasterTurnRef.current ?? event.id
         if (activeMasterTurnRef.current && event.turn_id && activeMasterTurnRef.current !== event.turn_id) {
           return
         }
+        clearAckFillerTimer()
         activeMasterTurnRef.current = turnKey
         setMasterRunning(true)
         setMasterToolStatus(null)
@@ -638,24 +751,33 @@ export function useVoiceDeskRuntime(
             createdAt: event.created_at * 1000,
           })
         })
-        enqueueStreamSentence(sentence)
+        if (!userSpeakingRef.current) {
+          enqueueStreamSentence(sentence)
+        }
         return
       }
 
       if (event.event_type === "master_status") {
+        if (event.turn_id && suppressedTurnIdsRef.current.has(event.turn_id)) {
+          return
+        }
         if (activeMasterTurnRef.current && event.turn_id && activeMasterTurnRef.current !== event.turn_id) {
           return
         }
         setMasterRunning(true)
         const toolName = event.summary.startsWith("tool:") ? event.summary.slice(5) : event.summary
         setMasterToolStatus(toolName || null)
-        if (!speakingRef.current) {
+        if (!speakingRef.current && !userSpeakingRef.current && !playerRef.current?.hasSuspendedPlayback()) {
           playCachedFiller("working", { minGapMs: 4500 })
         }
         return
       }
 
       if (event.event_type === "master_done") {
+        if (event.turn_id && suppressedTurnIdsRef.current.has(event.turn_id)) {
+          return
+        }
+        clearAckFillerTimer()
         const turnKey = event.turn_id ?? activeMasterTurnRef.current
         setMasterRunning(false)
         setMasterToolStatus(null)
@@ -693,8 +815,10 @@ export function useVoiceDeskRuntime(
             createdAt: event.created_at * 1000,
           })
         })
-        for (const sentence of fallbackSentences) {
-          enqueueStreamSentence(sentence)
+        if (!userSpeakingRef.current) {
+          for (const sentence of fallbackSentences) {
+            enqueueStreamSentence(sentence)
+          }
         }
         void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
         return
@@ -729,7 +853,7 @@ export function useVoiceDeskRuntime(
       }
       void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
     },
-    [enqueueStreamSentence, globalMode, playCachedFiller, queryClient, sessionId],
+    [clearAckFillerTimer, enqueueStreamSentence, globalMode, playCachedFiller, queryClient, sessionId],
   )
 
   const streamShouldConnect = !disableLiveStream && isLiveInterested
@@ -798,7 +922,22 @@ export function useVoiceDeskRuntime(
   }, [disableLiveStream, fillerReady, fillerTtsModel, fillerTtsVoice, fillersEnabled, isLiveInterested, language, requestSpeechBlob])
 
   useEffect(() => {
-    if (speaking || processing || masterRunning || pttHolding || briefingQueue.length === 0) return
+    if (
+      speaking ||
+      processing ||
+      masterRunning ||
+      pttHolding ||
+      userSpeakingRef.current ||
+      playerRef.current?.hasSuspendedPlayback() ||
+      briefingQueue.length === 0
+    ) {
+      return
+    }
+    const waitMs = briefingCooldownUntilRef.current - Date.now()
+    if (waitMs > 0) {
+      const timer = window.setTimeout(() => setNowTick(Date.now()), waitMs + 40)
+      return () => window.clearTimeout(timer)
+    }
     const { item, rest } = dequeueNextBriefing(briefingQueue, language)
     if (!item) return
     setBriefingQueue(rest)
@@ -808,7 +947,7 @@ export function useVoiceDeskRuntime(
     }
     const leadCategory: FillerCategory = item.priority === "P1" ? "alert" : "briefing"
     void speakNow(item.sentences, leadCategory)
-  }, [briefingQueue, language, masterRunning, processing, pttHolding, speakNow, speaking])
+  }, [briefingQueue, language, masterRunning, nowTick, processing, pttHolding, speakNow, speaking])
 
   useEffect(() => {
     if (!pending || pending.confirmRequired) return
@@ -839,12 +978,34 @@ export function useVoiceDeskRuntime(
     })
   }, [inputMode, muted, presenceMode, speaking])
 
+  // Auto-unlock Web Audio on the next user gesture anywhere on the page (desktop & iOS Safari)
+  // so background briefings, keyboard-triggered turns, and post-background resumes never go silent
+  // or raise NotAllowedError.
+  useEffect(() => {
+    if (!isLiveInterested) return
+    const handleGesture = () => {
+      const player = ensurePlayer()
+      if (player.needsUnlock()) {
+        player.unlock()
+      }
+    }
+    window.addEventListener("pointerdown", handleGesture, { capture: true, passive: true })
+    window.addEventListener("touchstart", handleGesture, { capture: true, passive: true })
+    window.addEventListener("keydown", handleGesture, { capture: true, passive: true })
+    return () => {
+      window.removeEventListener("pointerdown", handleGesture, true)
+      window.removeEventListener("touchstart", handleGesture, true)
+      window.removeEventListener("keydown", handleGesture, true)
+    }
+  }, [ensurePlayer, isLiveInterested])
+
   useEffect(() => {
     return () => {
+      clearAckFillerTimer()
       captureRef.current?.stop()
       playerRef.current?.stop()
     }
-  }, [])
+  }, [clearAckFillerTimer])
 
   const toggleMic = useCallback(async () => {
     if (micActive) {
@@ -854,17 +1015,36 @@ export function useVoiceDeskRuntime(
       setLevels([])
       return
     }
+    ensurePlayer().unlock()
     setErrorBanner(null)
     const engine = new VoiceCaptureEngine({
       onLevels: (bars) => setLevels(bars),
-      onSpeechStart: () => {
-        if (speakingRef.current) {
-          playerRef.current?.stop()
+      onSpeechStart: ({ duringPlayback }) => {
+        userSpeakingRef.current = true
+        clearAckFillerTimer()
+        if (duringPlayback || speakingRef.current) {
+          const snapshot = ensurePlayer().duckAndPause()
+          if (snapshot.spokenText || snapshot.unspokenText || snapshot.hasSuspendedAudio) {
+            pendingInterruptRef.current = snapshot
+          }
           setSpeaking(false)
         }
       },
-      onSegment: (blob) => {
-        void submitUtterance({ audio: blob })
+      onBargeInConfirm: () => {
+        suppressActiveMasterTurn()
+        notifyServerInterrupt()
+      },
+      onSpeechAbort: () => {
+        userSpeakingRef.current = false
+        clearAckFillerTimer()
+        if (pendingInterruptRef.current) {
+          pendingInterruptRef.current = null
+          ensurePlayer().resumeSuspended()
+        }
+      },
+      onSegment: (blob, meta) => {
+        userSpeakingRef.current = false
+        void submitUtterance({ audio: blob, meta })
       },
       onError: (msg) => setErrorBanner(msg),
     })
@@ -876,6 +1056,9 @@ export function useVoiceDeskRuntime(
     })
     try {
       await engine.start()
+      // On iOS Safari / Bluetooth headsets, acquiring getUserMedia can briefly interrupt the
+      // playback AudioContext; re-unlocking right after start keeps TTS output active.
+      ensurePlayer().unlock()
       captureRef.current = engine
       setMicActive(true)
     } catch (error) {
@@ -885,20 +1068,25 @@ export function useVoiceDeskRuntime(
           : t.micDenied
       setErrorBanner(msg)
     }
-  }, [inputMode, micActive, muted, presenceMode, speaking, submitUtterance, t.micDenied, t.micUnsupported])
+  }, [clearAckFillerTimer, ensurePlayer, inputMode, micActive, muted, notifyServerInterrupt, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
 
   const handleSkipSpeech = useCallback(() => {
+    clearAckFillerTimer()
+    pendingInterruptRef.current = null
+    suppressActiveMasterTurn()
+    notifyServerInterrupt()
     playerRef.current?.stop()
     setSpeaking(false)
-  }, [])
+  }, [clearAckFillerTimer, notifyServerInterrupt, suppressActiveMasterTurn])
 
   const handlePttDown = useCallback(async () => {
+    ensurePlayer().unlock()
     if (!micActive) {
       await toggleMic()
     }
     setPttHolding(true)
     captureRef.current?.startManualHold()
-  }, [micActive, toggleMic])
+  }, [ensurePlayer, micActive, toggleMic])
 
   const handlePttUp = useCallback(() => {
     if (!pttHolding) return
@@ -972,21 +1160,25 @@ export function useVoiceDeskRuntime(
 
   const handleTestVoice = useCallback(
     async (model: string, voice: string) => {
+      const player = ensurePlayer()
+      player.unlock()
       setTestingVoice(true)
       setErrorBanner(null)
       try {
         const blob = await requestSpeechBlob({ text: t.testVoicePhrase, model, voice })
-        const url = URL.createObjectURL(blob)
-        const audio = new Audio(url)
-        audio.onended = () => URL.revokeObjectURL(url)
-        await audio.play()
+        player.stop()
+        player.enqueueBlob(
+          blob,
+          () => {},
+          (err) => setErrorBanner(errorMessage(err)),
+        )
       } catch (error) {
         setErrorBanner(errorMessage(error))
       } finally {
         setTestingVoice(false)
       }
     },
-    [requestSpeechBlob, t.testVoicePhrase],
+    [ensurePlayer, requestSpeechBlob, t.testVoicePhrase],
   )
 
   const hotWindowSeconds = Math.max(0, Math.ceil((hotWindowUntil - nowTick) / 1000))
