@@ -24,13 +24,20 @@ const defaults = {
   initial_manual_ids: [manualChoices[0].manual_id],
 }
 
-// 内置 default 预设 + 三个具名预设。
+// 内置 default 与 voice 预设 + 三个具名预设。
 const presets = [
   {
     name: "default",
     use_when: "The default preset: every Thread that names no preset copies this snapshot.",
     settings: { ...defaults },
     thread_count: 5,
+    builtin: true,
+  },
+  {
+    name: "voice",
+    use_when: "The built-in Voice Desk preset: the Voice Desk master Thread and spoken ingress STT run from this snapshot.",
+    settings: { ...defaults, model: "gpt-5.4-mini", reasoning_effort: "none", audio_transcription_model: "qwen-audio-3.0-asr-flash" },
+    thread_count: 2,
     builtin: true,
   },
   {

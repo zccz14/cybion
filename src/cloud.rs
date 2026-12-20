@@ -187,7 +187,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 76;
+const USER_SCHEMA_VERSION: i64 = 77;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2317,14 +2317,10 @@ CREATE TABLE IF NOT EXISTS audio_transcripts (
 );
 CREATE TABLE IF NOT EXISTS voice_settings (
   id INTEGER PRIMARY KEY CHECK(id=1),
-  stt_model TEXT NOT NULL DEFAULT '',
   tts_model TEXT NOT NULL DEFAULT '',
   tts_voice TEXT NOT NULL DEFAULT '',
-  router_model TEXT NOT NULL DEFAULT '',
-  router_reasoning_effort TEXT NOT NULL DEFAULT 'none' CHECK(router_reasoning_effort IN ('none','low','medium','high','xhigh','max')),
   presence_mode TEXT NOT NULL DEFAULT 'solo' CHECK(presence_mode IN ('solo','shared')),
   wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
-  input_mode TEXT NOT NULL DEFAULT 'vad' CHECK(input_mode IN ('vad','ptt')),
   master_thread_id TEXT NOT NULL DEFAULT '',
   filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1',
   updated_at INTEGER NOT NULL DEFAULT 0
@@ -2814,22 +2810,6 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     // statement in it is `IF NOT EXISTS`/`OR IGNORE`, and running it again also
     // repairs a database an earlier runaway stamp skipped.
     transaction.execute_batch(USER_SCHEMA)?;
-    // Schema 73 adds `router_reasoning_effort` to `voice_settings` so the
-    // spoken router and briefing anchor default to low-latency `none` instead
-    // of inheriting an upstream model's default reasoning depth.
-    let has_voice_effort: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='router_reasoning_effort')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_voice_effort {
-        transaction
-            .execute(
-                "ALTER TABLE voice_settings ADD COLUMN router_reasoning_effort TEXT NOT NULL DEFAULT 'none' CHECK(router_reasoning_effort IN ('none','low','medium','high','xhigh','max'))",
-                [],
-            )
-            .map_err(ApiError::internal)?;
-    }
     // Schema 74 adds `master_thread_id` to `voice_settings` so Voice Desk runs
     // on a real persistent Cybion Thread with multi-turn memory, prompt caching,
     // native tools, and live streamed sentence-by-sentence speech synthesis.
@@ -2918,6 +2898,10 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     // materialize NULL setting columns on existing Threads as snapshots, and
     // drop `thread_defaults`. Probed on table existence so fresh databases skip it.
     retire_thread_defaults(&transaction)?;
+    // Schema 77 moves Voice Desk's Thread-level settings (`stt_model`,
+    // `router_model`, `router_reasoning_effort`) into the built-in `voice`
+    // Thread preset and drops those redundant columns from `voice_settings`.
+    migrate_voice_preset(&transaction)?;
 
     transaction.execute_batch(USER_COST_PENDING_INDEXES)?;
     // Schema 58 briefly carried a materialized per-Thread spend table. The spend
@@ -3049,6 +3033,104 @@ fn retire_thread_defaults(transaction: &rusqlite::Transaction<'_>) -> Result<(),
         ],
     )?;
     transaction.execute_batch("DROP TABLE thread_defaults;")?;
+    Ok(())
+}
+
+/// Schema 77 migrates legacy Thread-level columns (`stt_model`, `router_model`,
+/// `router_reasoning_effort`) out of `voice_settings` into the built-in `voice`
+/// Thread preset, then rebuilds `voice_settings` with pure audio-I/O columns.
+fn migrate_voice_preset(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
+    let has_legacy_col: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name IN ('stt_model','router_model','router_reasoning_effort','input_mode'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_legacy_col {
+        return Ok(());
+    }
+    let has_stt: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='stt_model')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_router: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='router_model')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_effort: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('voice_settings') WHERE name='router_reasoning_effort')",
+        [],
+        |row| row.get(0),
+    )?;
+    let stt_expr = if has_stt { "stt_model" } else { "''" };
+    let router_expr = if has_router { "router_model" } else { "''" };
+    let effort_expr = if has_effort {
+        "router_reasoning_effort"
+    } else {
+        "'none'"
+    };
+    let legacy: Option<(String, String, String)> = transaction
+        .query_row(
+            &format!(
+                "SELECT {stt_expr},{router_expr},{effort_expr} FROM voice_settings WHERE id=1"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let voice_preset_exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_presets WHERE name=?1)",
+        [VOICE_PRESET_NAME],
+        |row| row.get(0),
+    )?;
+    if let Some((legacy_stt, legacy_router, legacy_effort)) = legacy
+        && !voice_preset_exists
+    {
+        let stt = legacy_stt.trim();
+        let router = legacy_router.trim();
+        let effort = legacy_effort.trim();
+        let customized =
+            !stt.is_empty() || !router.is_empty() || (!effort.is_empty() && effort != "none");
+        if customized {
+            let mut settings = default_voice_preset_settings(transaction)?;
+            if !router.is_empty()
+                && let Ok(valid_model) = model_id(router.to_owned())
+            {
+                settings.model = valid_model;
+            }
+            if !effort.is_empty()
+                && let Ok(valid_effort) = reasoning_effort(effort.to_owned())
+            {
+                settings.reasoning_effort = valid_effort;
+            }
+            if !stt.is_empty() {
+                settings.audio_transcription_model = optional_model(Some(stt.to_owned()));
+            }
+            let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
+            let timestamp = now();
+            transaction.execute(
+                "INSERT OR IGNORE INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
+                params![VOICE_PRESET_NAME, encoded, VOICE_PRESET_USE_WHEN, timestamp],
+            )?;
+        }
+    }
+    transaction.execute_batch(
+        r#"CREATE TABLE voice_settings_v77 (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           tts_model TEXT NOT NULL DEFAULT '',
+           tts_voice TEXT NOT NULL DEFAULT '',
+           presence_mode TEXT NOT NULL DEFAULT 'solo' CHECK(presence_mode IN ('solo','shared')),
+           wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
+           master_thread_id TEXT NOT NULL DEFAULT '',
+           filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1',
+           updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO voice_settings_v77(id,tts_model,tts_voice,presence_mode,wake_words,master_thread_id,filler_decision_model,updated_at)
+         SELECT id,tts_model,tts_voice,presence_mode,wake_words,master_thread_id,filler_decision_model,updated_at FROM voice_settings;
+         DROP TABLE voice_settings;
+         ALTER TABLE voice_settings_v77 RENAME TO voice_settings;"#,
+    )?;
     Ok(())
 }
 
@@ -4951,6 +5033,42 @@ fn load_default_preset(connection: &Connection) -> Result<ThreadSettings, ApiErr
     }
 }
 
+/// Default settings for the built-in `voice` preset when an account has not
+/// customized it yet: inherits the `default` preset's model/STT/caps, forces
+/// low-latency `none` reasoning effort, and includes the built-in Voice
+/// Interaction Manual alongside the user's default initial manuals.
+fn default_voice_preset_settings(connection: &Connection) -> Result<ThreadSettings, ApiError> {
+    let mut settings = load_default_preset(connection)?;
+    settings.reasoning_effort = "none".to_owned();
+    if !settings
+        .initial_manual_ids
+        .iter()
+        .any(|id| id == common_manuals::VOICE_MANUAL_ID)
+        && settings.initial_manual_ids.len() < settings.max_loaded_manuals as usize
+    {
+        settings
+            .initial_manual_ids
+            .push(common_manuals::VOICE_MANUAL_ID.to_owned());
+    }
+    Ok(settings)
+}
+
+/// Loads the built-in `voice` preset from `thread_presets`, falling back to
+/// `default_voice_preset_settings` when the account has never customized it.
+fn load_voice_preset(connection: &Connection) -> Result<ThreadSettings, ApiError> {
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT settings FROM thread_presets WHERE name=?1",
+            [VOICE_PRESET_NAME],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match stored {
+        Some(raw) => decode_stored_settings(&raw),
+        None => default_voice_preset_settings(connection),
+    }
+}
+
 /// Every field of a settings snapshot, validated once. Every preset — built-in
 /// `default` or named — shares this exact schema and validator.
 fn validate_preset_settings(input: ThreadSettings) -> Result<ThreadSettings, ApiError> {
@@ -5025,6 +5143,9 @@ fn load_thread_preset(connection: &Connection, name: &str) -> Result<ThreadSetti
     if name == DEFAULT_PRESET_NAME {
         return load_default_preset(connection);
     }
+    if name == VOICE_PRESET_NAME {
+        return load_voice_preset(connection);
+    }
     let stored: Option<String> = connection
         .query_row(
             "SELECT settings FROM thread_presets WHERE name=?1",
@@ -5033,16 +5154,18 @@ fn load_thread_preset(connection: &Connection, name: &str) -> Result<ThreadSetti
         )
         .optional()?;
     let Some(stored) = stored else {
-        let mut statement =
-            connection.prepare("SELECT name FROM thread_presets WHERE name<>?1 ORDER BY name")?;
+        let mut statement = connection
+            .prepare("SELECT name FROM thread_presets WHERE name NOT IN (?1,?2) ORDER BY name")?;
         let names = statement
-            .query_map([DEFAULT_PRESET_NAME], |row| row.get::<_, String>(0))?
+            .query_map([DEFAULT_PRESET_NAME, VOICE_PRESET_NAME], |row| {
+                row.get::<_, String>(0)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         return Err(ApiError::not_found(if names.is_empty() {
-            "Thread preset not found; available: default".to_owned()
+            "Thread preset not found; available: default, voice".to_owned()
         } else {
             format!(
-                "Thread preset not found; available: default, {}",
+                "Thread preset not found; available: default, voice, {}",
                 names.join(", ")
             )
         }));
@@ -5079,6 +5202,11 @@ fn read_thread_presets_for_tool(connection: &Connection) -> Result<Value, ApiErr
     let presets = read_thread_presets(connection)?;
     let mut names = std::collections::HashMap::new();
     if !presets.is_empty() {
+        for item in common_manuals::root_summaries(common_manuals::SOURCE_LANGUAGE) {
+            if let (Some(id), Some(name)) = (item["manual_id"].as_str(), item["name"].as_str()) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
         let mut statement = connection.prepare("SELECT id,name FROM manuals")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -5131,6 +5259,10 @@ const DEFAULT_PRESET_NAME: &str = "default";
 /// 内置默认预设的 `use_when`：模型读预设列表时会看到它。
 const DEFAULT_PRESET_USE_WHEN: &str =
     "The default preset: every Thread that names no preset starts from this snapshot.";
+/// 内置语音预设的名字：Voice Desk 主线程与语音入队转写统一从 `voice` 这条预设读取快照。
+const VOICE_PRESET_NAME: &str = "voice";
+/// 内置语音预设的 `use_when`：模型读预设列表时会看到它。
+const VOICE_PRESET_USE_WHEN: &str = "The built-in Voice Desk preset: the Voice Desk master Thread and spoken ingress STT run from this snapshot.";
 
 /// One saved settings snapshot, with how many Threads were started from it.
 #[derive(Clone, Debug, Serialize)]
@@ -5140,7 +5272,7 @@ struct ThreadPresetView {
     use_when: String,
     settings: ThreadSettings,
     thread_count: i64,
-    /// true = 内置默认预设（`default`）：能改，不能删、不能改名。
+    /// true = 内置预设（`default` / `voice`）：能改，不能删、不能改名。
     builtin: bool,
 }
 
@@ -5158,12 +5290,29 @@ fn default_preset_view(connection: &Connection) -> Result<ThreadPresetView, ApiE
     })
 }
 
+fn voice_preset_view(connection: &Connection) -> Result<ThreadPresetView, ApiError> {
+    Ok(ThreadPresetView {
+        name: VOICE_PRESET_NAME.to_owned(),
+        use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+        settings: load_voice_preset(connection)?,
+        thread_count: connection.query_row(
+            "SELECT COUNT(*) FROM threads WHERE preset_name=?1",
+            [VOICE_PRESET_NAME],
+            |row| row.get(0),
+        )?,
+        builtin: true,
+    })
+}
+
 fn read_thread_preset_view(
     connection: &Connection,
     name: &str,
 ) -> Result<ThreadPresetView, ApiError> {
     if name == DEFAULT_PRESET_NAME {
         return default_preset_view(connection);
+    }
+    if name == VOICE_PRESET_NAME {
+        return voice_preset_view(connection);
     }
     let row: Option<(String, String, i64)> = connection
         .query_row(
@@ -5189,10 +5338,10 @@ fn read_thread_preset_view(
 fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>, ApiError> {
     let mut statement = connection.prepare(
         "SELECT p.name,p.use_when,p.settings,(SELECT COUNT(*) FROM threads t WHERE t.preset_name=p.name)
-           FROM thread_presets p WHERE p.name<>?1 ORDER BY p.name",
+           FROM thread_presets p WHERE p.name NOT IN (?1,?2) ORDER BY p.name",
     )?;
     let rows = statement
-        .query_map([DEFAULT_PRESET_NAME], |row| {
+        .query_map([DEFAULT_PRESET_NAME, VOICE_PRESET_NAME], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -5201,7 +5350,10 @@ fn read_thread_presets(connection: &Connection) -> Result<Vec<ThreadPresetView>,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut views = vec![default_preset_view(connection)?];
+    let mut views = vec![
+        default_preset_view(connection)?,
+        voice_preset_view(connection)?,
+    ];
     views.extend(
         rows.into_iter()
             .map(|(name, use_when, settings, thread_count)| {
@@ -5272,8 +5424,25 @@ async fn update_thread_preset(
             default_preset_view(connection).map(Json)
         })
         .await
+    } else if current == VOICE_PRESET_NAME {
+        if target != VOICE_PRESET_NAME {
+            return Err(ApiError::bad_request("the voice preset cannot be renamed"));
+        }
+        user_db(&state, &identity.user, true, move |connection| {
+            let encoded = serde_json::to_string(&settings).map_err(ApiError::internal)?;
+            let timestamp = now();
+            connection.execute(
+                "INSERT INTO thread_presets(name,settings,use_when,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)
+                 ON CONFLICT(name) DO UPDATE SET settings=excluded.settings,use_when=excluded.use_when,updated_at=excluded.updated_at",
+                params![VOICE_PRESET_NAME, &encoded, VOICE_PRESET_USE_WHEN, timestamp],
+            )?;
+            // Keep the live Voice Desk master Thread aligned immediately with the updated `voice` preset.
+            voice::sync_master_thread_with_preset(connection, &settings)?;
+            voice_preset_view(connection).map(Json)
+        })
+        .await
     } else {
-        if target == DEFAULT_PRESET_NAME {
+        if target == DEFAULT_PRESET_NAME || target == VOICE_PRESET_NAME {
             return Err(ApiError::bad_request(
                 "another preset already uses this name",
             ));
@@ -5341,6 +5510,11 @@ async fn delete_thread_preset(
     if name == DEFAULT_PRESET_NAME {
         return Err(ApiError::bad_request(
             "the default preset is built-in; edit it instead of deleting it",
+        ));
+    }
+    if name == VOICE_PRESET_NAME {
+        return Err(ApiError::bad_request(
+            "the voice preset is built-in; edit it instead of deleting it",
         ));
     }
     user_db(&state, &identity.user, true, move |connection| {

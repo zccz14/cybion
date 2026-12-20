@@ -66,23 +66,44 @@ async fn voice_settings_crud_and_readiness_work() {
         .0;
     assert!(!initial.ready);
     assert_eq!(initial.presence_mode, "solo");
-    assert_eq!(initial.input_mode, "vad");
     assert_eq!(initial.router_reasoning_effort, "none");
 
     insert_upstream_with_key(&state, &user, "norm", "http://127.0.0.1:9/v1", "sk-norm").await;
+
+    // Configure model, reasoning effort, and STT via the built-in `voice` Thread preset.
+    let mut voice_preset = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    voice_preset.model = "gpt-5-mini".to_owned();
+    voice_preset.reasoning_effort = "low".to_owned();
+    voice_preset.audio_transcription_model = Some("whisper-1".to_owned());
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: voice_preset,
+        }),
+    )
+    .await
+    .unwrap();
 
     let updated = voice::update_settings(
         State(state.clone()),
         identity(&user),
         Json(voice::UpdateVoiceSettingsInput {
-            stt_model: Some("whisper-1".to_owned()),
             tts_model: Some("qwen3-tts-flash".to_owned()),
             tts_voice: Some("Cherry".to_owned()),
-            router_model: Some("gpt-5-mini".to_owned()),
-            router_reasoning_effort: Some("low".to_owned()),
             presence_mode: Some("shared".to_owned()),
             wake_words: Some(vec!["Cybion".to_owned(), "总控".to_owned()]),
-            input_mode: Some("ptt".to_owned()),
             filler_decision_model: Some("jev-1.14".to_owned()),
         }),
     )
@@ -96,7 +117,6 @@ async fn voice_settings_crud_and_readiness_work() {
     assert_eq!(updated.effective_router_model, "gpt-5-mini");
     assert_eq!(updated.router_reasoning_effort, "low");
     assert_eq!(updated.presence_mode, "shared");
-    assert_eq!(updated.input_mode, "ptt");
     assert_eq!(updated.wake_words, vec!["Cybion", "总控"]);
     assert_eq!(updated.filler_decision_model, "jev-1.14");
 }
@@ -221,19 +241,24 @@ async fn voice_settings_reject_invalid_reasoning_effort_and_forward_effort_to_re
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "voice-effort-user").unwrap();
 
-    let invalid = voice::update_settings(
+    let mut invalid_preset = read_thread_preset(
         State(state.clone()),
         identity(&user),
-        Json(voice::UpdateVoiceSettingsInput {
-            stt_model: None,
-            tts_model: None,
-            tts_voice: None,
-            router_model: None,
-            router_reasoning_effort: Some("ultra".to_owned()),
-            presence_mode: None,
-            wake_words: None,
-            input_mode: None,
-            filler_decision_model: None,
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    invalid_preset.reasoning_effort = "ultra".to_owned();
+    let invalid = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: invalid_preset,
         }),
     )
     .await;
@@ -309,20 +334,25 @@ async fn voice_settings_reject_invalid_reasoning_effort_and_forward_effort_to_re
     let first = rx.recv().await.unwrap();
     assert_eq!(first.summary, "简报完成。");
 
-    // Update effort to "low"
-    let _ = voice::update_settings(
+    // Update effort to "low" via the built-in `voice` preset
+    let mut low_preset = read_thread_preset(
         State(state.clone()),
         identity(&user),
-        Json(voice::UpdateVoiceSettingsInput {
-            stt_model: None,
-            tts_model: None,
-            tts_voice: None,
-            router_model: None,
-            router_reasoning_effort: Some("low".to_owned()),
-            presence_mode: None,
-            wake_words: None,
-            input_mode: None,
-            filler_decision_model: None,
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    low_preset.reasoning_effort = "low".to_owned();
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: low_preset,
         }),
     )
     .await
@@ -437,20 +467,27 @@ async fn voice_master_thread_lifecycle_reset_and_briefing_context_memory() {
         Some(first.master_thread.id.as_str())
     );
 
-    // 2. Updating router_model & reasoning_effort syncs onto the master thread
-    let _ = voice::update_settings(
+    // 2. Updating the built-in `voice` preset immediately syncs onto the live master thread
+    let mut synced_preset = read_thread_preset(
         State(state.clone()),
         identity(&user),
-        Json(voice::UpdateVoiceSettingsInput {
-            stt_model: None,
-            tts_model: None,
-            tts_voice: None,
-            router_model: Some("deepseek-flash".to_owned()),
-            router_reasoning_effort: Some("low".to_owned()),
-            presence_mode: None,
-            wake_words: None,
-            input_mode: None,
-            filler_decision_model: None,
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    synced_preset.model = "deepseek-flash".to_owned();
+    synced_preset.reasoning_effort = "low".to_owned();
+    synced_preset.audio_transcription_model = Some("qwen-asr".to_owned());
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: synced_preset,
         }),
     )
     .await
@@ -458,8 +495,25 @@ async fn voice_master_thread_lifecycle_reset_and_briefing_context_memory() {
     let synced = read_thread_for(&state, &user, first.master_thread.id.clone())
         .await
         .unwrap();
+    let preset_col: Option<String> = user_db(&state, &user, false, {
+        let tid = first.master_thread.id.clone();
+        move |connection| {
+            Ok(connection.query_row(
+                "SELECT preset_name FROM threads WHERE id=?1",
+                [&tid],
+                |row| row.get(0),
+            )?)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(preset_col.as_deref(), Some(VOICE_PRESET_NAME));
     assert_eq!(synced.model, "deepseek-flash");
     assert_eq!(synced.reasoning_effort, "low");
+    assert_eq!(
+        synced.audio_transcription_model.as_deref(),
+        Some("qwen-asr")
+    );
 
     // 3. Master thread settlement emits master_done (with fallback sentences if unstreamed)
     let (mut rx, _guard) = state.voice.subscribe(&user.id);
@@ -698,11 +752,33 @@ async fn voice_utterance_silently_handles_upstream_asr_no_words_rejection() {
     )
     .await;
 
+    let mut vp = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    vp.audio_transcription_model = Some("qwen-asr".to_owned());
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: vp,
+        }),
+    )
+    .await
+    .unwrap();
+
     let client = reqwest::Client::new();
     let settings_resp = client
         .put(format!("http://{address}/api/voice/settings"))
         .json(&json!({
-            "stt_model": "qwen-asr",
             "tts_model": "qwen-tts",
             "tts_voice": "Cherry"
         }))
@@ -824,15 +900,37 @@ async fn voice_utterance_transcribes_once_and_sends_pure_audio_without_duplicate
     )
     .await;
 
+    let mut vp = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    vp.model = "gpt-5.4-mini".to_owned();
+    vp.reasoning_effort = "none".to_owned();
+    vp.audio_transcription_model = Some("qwen-asr".to_owned());
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: vp,
+        }),
+    )
+    .await
+    .unwrap();
+
     let client = reqwest::Client::new();
     let settings_resp = client
         .put(format!("http://{address}/api/voice/settings"))
         .json(&json!({
-            "stt_model": "qwen-asr",
             "tts_model": "qwen-tts",
-            "tts_voice": "Cherry",
-            "router_model": "gpt-5.4-mini",
-            "router_reasoning_effort": "none"
+            "tts_voice": "Cherry"
         }))
         .send()
         .await
@@ -1075,16 +1173,38 @@ async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_an
     )
     .await;
 
+    let mut vp = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    vp.model = "gpt-5.4-mini".to_owned();
+    vp.reasoning_effort = "none".to_owned();
+    vp.audio_transcription_model = Some("qwen-asr".to_owned());
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: None,
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: vp,
+        }),
+    )
+    .await
+    .unwrap();
+
     let client = reqwest::Client::new();
     // 1. Default filler_decision_model is gemini-decision-1 -> audio WAV sent directly as input_audio
     let settings_resp = client
         .put(format!("http://{address}/api/voice/settings"))
         .json(&json!({
-            "stt_model": "qwen-asr",
             "tts_model": "qwen-tts",
-            "tts_voice": "Cherry",
-            "router_model": "gpt-5.4-mini",
-            "router_reasoning_effort": "none"
+            "tts_voice": "Cherry"
         }))
         .send()
         .await
@@ -1224,4 +1344,129 @@ async fn voice_master_thread_auto_loads_voice_interaction_manual_alongside_defau
     );
     assert!(loaded_ids.contains(&user_manual_id.to_owned()));
     assert!(loaded_ids.contains(&common_manuals::VOICE_MANUAL_ID.to_owned()));
+}
+
+#[tokio::test]
+async fn voice_preset_is_builtin_protected_and_schema_77_migrates_legacy_voice_settings() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "voice-preset-migration-user").unwrap();
+
+    // 1. Built-in `voice` preset cannot be deleted or renamed
+    let del_err = delete_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(del_err.status, StatusCode::BAD_REQUEST);
+
+    let vp = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(vp.builtin);
+    assert_eq!(vp.name, VOICE_PRESET_NAME);
+    assert_eq!(vp.settings.reasoning_effort, "none");
+    assert!(
+        vp.settings
+            .initial_manual_ids
+            .iter()
+            .any(|id| id == common_manuals::VOICE_MANUAL_ID)
+    );
+
+    let rename_err = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: Some("voice-renamed".to_owned()),
+            use_when: VOICE_PRESET_USE_WHEN.to_owned(),
+            settings: vp.settings.clone(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rename_err.status, StatusCode::BAD_REQUEST);
+
+    // 2. Simulate a Schema 76 database with customized stt_model/router_model/router_reasoning_effort/input_mode
+    user_db(&state, &user, true, |connection| {
+        connection.execute_batch(
+            r#"DELETE FROM thread_presets WHERE name='voice';
+               DROP TABLE voice_settings;
+               CREATE TABLE voice_settings (
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 stt_model TEXT NOT NULL DEFAULT '',
+                 tts_model TEXT NOT NULL DEFAULT '',
+                 tts_voice TEXT NOT NULL DEFAULT '',
+                 router_model TEXT NOT NULL DEFAULT '',
+                 router_reasoning_effort TEXT NOT NULL DEFAULT 'none' CHECK(router_reasoning_effort IN ('none','low','medium','high','xhigh','max')),
+                 presence_mode TEXT NOT NULL DEFAULT 'solo' CHECK(presence_mode IN ('solo','shared')),
+                 wake_words TEXT NOT NULL DEFAULT '["Cybion","赛比翁"]',
+                 input_mode TEXT NOT NULL DEFAULT 'vad' CHECK(input_mode IN ('vad','ptt')),
+                 master_thread_id TEXT NOT NULL DEFAULT '',
+                 filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1',
+                 updated_at INTEGER NOT NULL DEFAULT 0
+               );
+               INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,filler_decision_model,updated_at)
+               VALUES(1,'whisper-legacy','qwen3-tts-flash','Cherry','gpt-5-voice','medium','shared','["Cybion"]','ptt','','gemini-decision-1',12345);
+               PRAGMA user_version = 76;"#,
+        )?;
+        ensure_user_schema(connection)?;
+        assert_eq!(
+            connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+            USER_SCHEMA_VERSION
+        );
+        // Legacy columns must be gone
+        let legacy_cols: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('voice_settings') WHERE name IN ('stt_model','router_model','router_reasoning_effort','input_mode')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy_cols, 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Backfilled into the built-in `voice` preset while acoustic settings stay intact
+    let migrated_preset = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(migrated_preset.settings.model, "gpt-5-voice");
+    assert_eq!(migrated_preset.settings.reasoning_effort, "medium");
+    assert_eq!(
+        migrated_preset
+            .settings
+            .audio_transcription_model
+            .as_deref(),
+        Some("whisper-legacy")
+    );
+    assert!(
+        migrated_preset
+            .settings
+            .initial_manual_ids
+            .iter()
+            .any(|id| id == common_manuals::VOICE_MANUAL_ID)
+    );
+
+    let migrated_voice = voice::read_settings(State(state.clone()), identity(&user))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(migrated_voice.effective_stt_model, "whisper-legacy");
+    assert_eq!(migrated_voice.effective_router_model, "gpt-5-voice");
+    assert_eq!(migrated_voice.router_reasoning_effort, "medium");
+    assert_eq!(migrated_voice.tts_model, "qwen3-tts-flash");
+    assert_eq!(migrated_voice.tts_voice, "Cherry");
+    assert_eq!(migrated_voice.presence_mode, "shared");
 }

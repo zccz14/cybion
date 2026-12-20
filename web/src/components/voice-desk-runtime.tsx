@@ -37,7 +37,6 @@ import {
   voiceCopy,
   type BriefingQueueItem,
   type DeskMeterState,
-  type InputMode,
   type PresenceMode,
   type UtteranceResponse,
   type VoiceDeskState,
@@ -49,6 +48,7 @@ import {
 } from "@/lib/voice-desk"
 
 const ALWAYS_ON_STORAGE_KEY = "cybion:voice-always-on"
+const OUTPUT_MUTED_STORAGE_KEY = "cybion:voice-output-muted"
 
 type UpstreamCatalog = {
   upstreams: { name: string; models: string[]; error: string | null }[]
@@ -80,6 +80,22 @@ function readAlwaysOn(): boolean {
 function writeAlwaysOn(enabled: boolean): void {
   try {
     window.localStorage.setItem(ALWAYS_ON_STORAGE_KEY, enabled ? "1" : "0")
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function readOutputMuted(): boolean {
+  try {
+    return window.localStorage.getItem(OUTPUT_MUTED_STORAGE_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
+function writeOutputMuted(muted: boolean): void {
+  try {
+    window.localStorage.setItem(OUTPUT_MUTED_STORAGE_KEY, muted ? "1" : "0")
   } catch {
     // ignore storage failures
   }
@@ -132,7 +148,7 @@ export function useVoiceDeskRuntime(
 
   const [micActive, setMicActive] = useState(false)
   const [muted, setMuted] = useState(false)
-  const [pttHolding, setPttHolding] = useState(false)
+  const [outputMuted, setOutputMutedState] = useState<boolean>(() => readOutputMuted())
   const [processing, setProcessing] = useState(false)
   const [speaking, setSpeaking] = useState(false)
   const [sseConnected, setSseConnected] = useState(false)
@@ -169,6 +185,7 @@ export function useVoiceDeskRuntime(
   const lastFillerByCategoryRef = useRef<Record<string, string | null>>({})
   const lastFillerAtRef = useRef<number>(0)
   const fillersEnabledRef = useRef<boolean>(fillersEnabled)
+  const outputMutedRef = useRef<boolean>(outputMuted)
 
   const ensurePlayer = useCallback(() => {
     if (!playerRef.current) {
@@ -201,6 +218,20 @@ export function useVoiceDeskRuntime(
     setFillersEnabledState(enabled)
     fillersEnabledRef.current = enabled
     writeFillersEnabled(enabled)
+  }, [])
+
+  const setOutputMuted = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setOutputMutedState((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next
+      outputMutedRef.current = resolved
+      writeOutputMuted(resolved)
+      if (resolved) {
+        pendingInterruptRef.current = null
+        playerRef.current?.stop()
+        setSpeaking(false)
+      }
+      return resolved
+    })
   }, [])
 
   const setModalOpen = useCallback((open: boolean) => {
@@ -236,30 +267,15 @@ export function useVoiceDeskRuntime(
   const settings = stateQuery.data?.settings ?? null
   const masterThread: VoiceThreadSummary | null = stateQuery.data?.master_thread ?? null
   const presenceMode: PresenceMode = settings?.presence_mode ?? "solo"
-  const inputMode: InputMode = settings?.input_mode ?? "vad"
 
   const activeTtsModel = selectedTtsModelForVoices || settings?.tts_model || ""
   const catalogNeeded = globalMode
     ? modalOpen && (modalTab === "settings" || (settings !== null && !settings.ready))
     : settingsOpen || (settings !== null && !settings.ready)
 
-  const sttCatalog = useQuery({
-    queryKey: ["voice-models", "sst", sessionId],
-    queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models?kind=sst", { signal }),
-    enabled: catalogNeeded,
-    staleTime: 5 * 60_000,
-    retry: false,
-  })
   const ttsCatalog = useQuery({
     queryKey: ["voice-models", "tts", sessionId],
     queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models?kind=tts", { signal }),
-    enabled: catalogNeeded,
-    staleTime: 5 * 60_000,
-    retry: false,
-  })
-  const chatCatalog = useQuery({
-    queryKey: ["voice-models", "chat", sessionId],
-    queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models?kind=chat", { signal }),
     enabled: catalogNeeded,
     staleTime: 5 * 60_000,
     retry: false,
@@ -283,13 +299,9 @@ export function useVoiceDeskRuntime(
     retry: false,
   })
 
-  const sttModels = useMemo(() => flattenCatalog(sttCatalog.data), [sttCatalog.data])
   const ttsModels = useMemo(() => flattenCatalog(ttsCatalog.data), [ttsCatalog.data])
-  const chatModels = useMemo(() => flattenCatalog(chatCatalog.data), [chatCatalog.data])
   const decisionModels = useMemo(() => flattenCatalog(decisionCatalog.data), [decisionCatalog.data])
-  const sttError = catalogErrorMessage(sttCatalog.data, sttCatalog.error)
   const ttsError = catalogErrorMessage(ttsCatalog.data, ttsCatalog.error)
-  const chatError = catalogErrorMessage(chatCatalog.data, chatCatalog.error)
   const decisionError = catalogErrorMessage(decisionCatalog.data, decisionCatalog.error)
   const voices = voicesCatalog.data?.voices ?? []
   const voicesModel = voicesCatalog.data?.model ?? ""
@@ -346,7 +358,7 @@ export function useVoiceDeskRuntime(
 
   const playCachedFiller = useCallback(
     (category: FillerCategory, options?: { minGapMs?: number }): boolean => {
-      if (!fillersEnabledRef.current) return false
+      if (!fillersEnabledRef.current || outputMutedRef.current) return false
       const currentSettings = settingsRef.current
       if (!currentSettings?.tts_model || !currentSettings?.tts_voice) return false
       const nowMs = Date.now()
@@ -379,6 +391,7 @@ export function useVoiceDeskRuntime(
 
   const enqueueStreamSentence = useCallback(
     (sentence: string) => {
+      if (outputMutedRef.current) return
       const currentSettings = settingsRef.current
       if (!currentSettings?.tts_model || !currentSettings?.tts_voice || !sentence.trim()) return
       ensurePlayer().enqueueSentence(
@@ -395,6 +408,7 @@ export function useVoiceDeskRuntime(
 
   const speakNow = useCallback(
     async (sentences: readonly string[], leadFiller?: FillerCategory) => {
+      if (outputMutedRef.current) return
       const currentSettings = settingsRef.current
       if (!currentSettings?.tts_model || !currentSettings?.tts_voice || sentences.length === 0) return
       const player = ensurePlayer()
@@ -654,7 +668,7 @@ export function useVoiceDeskRuntime(
 
   useEffect(() => {
     const total = allFillerEntries(language).length
-    if (disableLiveStream || !isLiveInterested || !fillersEnabled || !fillerReady) {
+    if (disableLiveStream || !isLiveInterested || !fillersEnabled || !fillerReady || outputMuted) {
       setFillerProgress((prev) => ({
         ready: fillersEnabled ? prev.ready : 0,
         total,
@@ -671,17 +685,20 @@ export function useVoiceDeskRuntime(
       controller.signal,
     )
     return () => controller.abort()
-  }, [disableLiveStream, fillerReady, fillerTtsModel, fillerTtsVoice, fillersEnabled, isLiveInterested, language, requestSpeechBlob])
+  }, [disableLiveStream, fillerReady, fillerTtsModel, fillerTtsVoice, fillersEnabled, isLiveInterested, language, outputMuted, requestSpeechBlob])
 
   useEffect(() => {
+    if (briefingQueue.length === 0) return
+    if (outputMuted) {
+      setBriefingQueue([])
+      return
+    }
     if (
       speaking ||
       processing ||
       masterRunning ||
-      pttHolding ||
       userSpeakingRef.current ||
-      playerRef.current?.hasSuspendedPlayback() ||
-      briefingQueue.length === 0
+      playerRef.current?.hasSuspendedPlayback()
     ) {
       return
     }
@@ -695,7 +712,7 @@ export function useVoiceDeskRuntime(
     setBriefingQueue(rest)
     const leadCategory: FillerCategory = item.priority === "P1" ? "alert" : "briefing"
     void speakNow(item.sentences, leadCategory)
-  }, [briefingQueue, language, masterRunning, nowTick, processing, pttHolding, speakNow, speaking])
+  }, [briefingQueue, language, masterRunning, nowTick, outputMuted, processing, speakNow, speaking])
 
   useEffect(() => {
     if (hotWindowUntil <= Date.now()) return
@@ -706,11 +723,11 @@ export function useVoiceDeskRuntime(
   useEffect(() => {
     captureRef.current?.setOptions({
       muted,
-      vadEnabled: inputMode === "vad",
+      vadEnabled: true,
       presenceMode,
       playbackActive: speaking,
     })
-  }, [inputMode, muted, presenceMode, speaking])
+  }, [muted, presenceMode, speaking])
 
   useEffect(() => {
     if (!isLiveInterested) return
@@ -778,7 +795,7 @@ export function useVoiceDeskRuntime(
     })
     engine.setOptions({
       muted,
-      vadEnabled: inputMode === "vad",
+      vadEnabled: true,
       presenceMode,
       playbackActive: speaking,
     })
@@ -794,7 +811,7 @@ export function useVoiceDeskRuntime(
           : t.micDenied
       setErrorBanner(msg)
     }
-  }, [ensurePlayer, inputMode, micActive, muted, notifyServerInterrupt, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
+  }, [ensurePlayer, micActive, muted, notifyServerInterrupt, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
 
   const handleSkipSpeech = useCallback(() => {
     pendingInterruptRef.current = null
@@ -803,30 +820,6 @@ export function useVoiceDeskRuntime(
     playerRef.current?.stop()
     setSpeaking(false)
   }, [notifyServerInterrupt, suppressActiveMasterTurn])
-
-  const startPttHold = useCallback(() => {
-    if (!micActive || muted) return
-    ensurePlayer().unlock()
-    userSpeakingRef.current = true
-    if (speakingRef.current) {
-      const snapshot = ensurePlayer().duckAndPause()
-      if (snapshot.spokenText || snapshot.unspokenText || snapshot.hasSuspendedAudio) {
-        pendingInterruptRef.current = snapshot
-      }
-      setSpeaking(false)
-    }
-    suppressActiveMasterTurn()
-    notifyServerInterrupt()
-    setPttHolding(true)
-    captureRef.current?.startManualHold()
-  }, [ensurePlayer, micActive, muted, notifyServerInterrupt, suppressActiveMasterTurn])
-
-  const stopPttHold = useCallback(() => {
-    if (!pttHolding) return
-    userSpeakingRef.current = false
-    setPttHolding(false)
-    captureRef.current?.stopManualHold()
-  }, [pttHolding])
 
   const shortcutsActive = !globalMode || modalOpen
 
@@ -847,12 +840,15 @@ export function useVoiceDeskRuntime(
           handleSkipSpeech()
           return
         }
-        if (inputMode === "ptt" && micActive) {
-          startPttHold()
+        if (settingsRef.current?.ready) {
+          void toggleMic()
         }
-      } else if (event.key.toLowerCase() === "m") {
+      } else if (event.key.toLowerCase() === "m" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault()
         setMuted((prev) => !prev)
+      } else if (event.key.toLowerCase() === "s" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault()
+        setOutputMuted((prev) => !prev)
       } else if (event.key === "Escape") {
         if (speakingRef.current) {
           event.preventDefault()
@@ -860,28 +856,17 @@ export function useVoiceDeskRuntime(
         }
       }
     }
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (event.code === "Space" && pttHolding) {
-        event.preventDefault()
-        stopPttHold()
-      }
-    }
     window.addEventListener("keydown", onKeyDown)
-    window.addEventListener("keyup", onKeyUp)
     return () => {
       window.removeEventListener("keydown", onKeyDown)
-      window.removeEventListener("keyup", onKeyUp)
     }
-  }, [globalMode, handleSkipSpeech, inputMode, micActive, modalTab, pttHolding, settingsOpen, shortcutsActive, startPttHold, stopPttHold])
+  }, [globalMode, handleSkipSpeech, modalTab, setOutputMuted, settingsOpen, shortcutsActive, toggleMic])
 
   const handleSaveSettings = useCallback(
     (draft: VoiceSettingsDraft) => {
       saveSettingsMutation.mutate({
-        stt_model: draft.stt_model,
         tts_model: draft.tts_model,
         tts_voice: draft.tts_voice,
-        router_model: draft.router_model,
-        router_reasoning_effort: draft.router_reasoning_effort,
         wake_words: draft.wake_words,
         filler_decision_model: draft.filler_decision_model,
       })
@@ -938,7 +923,6 @@ export function useVoiceDeskRuntime(
     settings,
     masterThread,
     presenceMode,
-    inputMode,
     modalOpen,
     setModalOpen,
     openModal,
@@ -950,7 +934,8 @@ export function useVoiceDeskRuntime(
     micActive,
     muted,
     setMuted,
-    pttHolding,
+    outputMuted,
+    setOutputMuted,
     processing,
     speaking,
     sseConnected,
@@ -965,17 +950,11 @@ export function useVoiceDeskRuntime(
     fillersEnabled,
     setFillersEnabled,
     fillerProgress,
-    sttModels,
     ttsModels,
-    chatModels,
     decisionModels,
-    sttLoading: sttCatalog.isLoading || sttCatalog.isFetching,
     ttsLoading: ttsCatalog.isLoading || ttsCatalog.isFetching,
-    chatLoading: chatCatalog.isLoading || chatCatalog.isFetching,
     decisionLoading: decisionCatalog.isLoading || decisionCatalog.isFetching,
-    sttError,
     ttsError,
-    chatError,
     decisionError,
     voices,
     voicesModel,
@@ -987,8 +966,6 @@ export function useVoiceDeskRuntime(
     resetMasterThreadMutation,
     toggleMic,
     handleSkipSpeech,
-    startPttHold,
-    stopPttHold,
     handleSaveSettings,
     handleTestVoice,
     setSelectedTtsModelForVoices,

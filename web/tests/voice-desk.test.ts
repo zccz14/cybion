@@ -18,7 +18,6 @@ import {
   VAD_POST_PLAYBACK_GUARD_FRAMES,
   VAD_SILENCE_END_FRAMES,
   VAD_UNCONFIRMED_ABORT_FRAMES,
-  VOICE_REASONING_EFFORTS,
   voiceCopy,
 } from "../src/lib/voice-desk.ts"
 import {
@@ -283,7 +282,10 @@ test("global Voice Desk enforces minimalist walkie-talkie architecture, idle eco
   // Idle economy invariant: global SSE only connects when alwaysOn, micActive, or modalOpen
   assert.match(runtime, /const isLiveInterested = !globalMode \|\| alwaysOn \|\| micActive \|\| modalOpen/)
   assert.match(runtime, /const shortcutsActive = !globalMode \|\| modalOpen/)
-  assert.match(runtime, /router_reasoning_effort: draft\.router_reasoning_effort/)
+  assert.doesNotMatch(runtime, /router_reasoning_effort: draft/)
+  assert.doesNotMatch(runtime, /input_mode/)
+  assert.match(runtime, /OUTPUT_MUTED_STORAGE_KEY/)
+  assert.match(runtime, /outputMutedRef\.current/)
   assert.match(runtime, /filler_decision_model: draft\.filler_decision_model/)
   assert.match(runtime, /kind=decision/)
   assert.match(runtime, /fillerCategoryForBucket/)
@@ -302,8 +304,11 @@ test("global Voice Desk enforces minimalist walkie-talkie architecture, idle eco
   assert.match(desk, /safe-area-inset-top/)
   assert.match(desk, /safe-area-inset-bottom/)
 
-  assert.deepEqual([...VOICE_REASONING_EFFORTS], ["none", "low", "medium", "high", "xhigh", "max"])
-  assert.match(panels, /VOICE_REASONING_EFFORTS/)
+  assert.match(panels, /voice-preset-summary/)
+  assert.match(panels, /\/presets\?edit=voice/)
+  assert.match(desk, /voice-output-mute-toggle/)
+  assert.match(desk, /voice-mute-toggle/)
+  assert.match(desk, /voice-mic-toggle/)
   assert.match(panels, /export function VoiceSettingsPanel/)
 })
 
