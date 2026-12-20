@@ -62,6 +62,21 @@ export type ThreadPatch = Partial<Pick<Thread,
   "audio_transcription_model" | "search_model" | "max_loaded_manuals" |
   "initial_manual_ids" | "budget_usd_nanos" | "workspace_control">> & { archived?: boolean }
 
+export type ThreadVoiceUtteranceResult = {
+  accepted: boolean
+  resumed_playback: boolean
+  ignored: boolean
+  transcript: string
+  thread_id: string
+  turn_id?: string | null
+}
+
+export type ThreadVoiceInterruptResult = {
+  ok: boolean
+  cancelled: boolean
+  thread_id: string
+}
+
 export type RequestAck = { thread_id: string; record_idx: number; status: "accepted" }
 
 export type HistoryWindow = ThreadHistoryWindow
@@ -211,5 +226,59 @@ export class CybionThreadClient {
       : first
     if (!response.ok) throw new CybionApiError(response.statusText, response.status)
     return response.blob()
+  }
+
+  createThread(input: { title?: string; preset?: string } = {}) {
+    return this.request<Thread>("/api/threads", {
+      method: "POST",
+      body: JSON.stringify(input),
+    })
+  }
+
+  async threadVoiceUtterance(threadId: string, form: FormData): Promise<ThreadVoiceUtteranceResult> {
+    const path = `/api/threads/${encodeURIComponent(threadId)}/voice/utterance`
+    const sendForm = async (token: string) =>
+      this.fetchImpl(this.url(path), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      })
+    const first = await sendForm(await this.getToken())
+    const response = first.status === 401 ? await sendForm(await this.getToken()) : first
+    if (!response.ok) {
+      const body = (await response.json().catch(() => ({ error: response.statusText }))) as { error?: string }
+      throw new CybionApiError(body.error ?? response.statusText, response.status)
+    }
+    return (await response.json()) as ThreadVoiceUtteranceResult
+  }
+
+  threadVoiceInterrupt(threadId: string) {
+    return this.request<ThreadVoiceInterruptResult>(
+      `/api/threads/${encodeURIComponent(threadId)}/voice/interrupt`,
+      { method: "POST" },
+    )
+  }
+
+  async openThreadVoiceStream(
+    threadId: string,
+    language: Language,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const path = `/api/threads/${encodeURIComponent(threadId)}/voice/events?language=${encodeURIComponent(language)}`
+    const open = async (token: string) =>
+      this.fetchImpl(this.url(path), {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "text/event-stream",
+        },
+        signal,
+      })
+    const first = await open(await this.getToken())
+    const response = first.status === 401 ? await open(await this.getToken()) : first
+    if (!response.ok || !response.body) {
+      const body = (await response.json().catch(() => ({ error: response.statusText }))) as { error?: string }
+      throw new CybionApiError(body.error ?? response.statusText, response.status)
+    }
+    return response
   }
 }

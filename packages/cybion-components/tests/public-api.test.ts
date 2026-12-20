@@ -26,7 +26,7 @@ describe("the published surface", () => {
     expect(values).toEqual([
       "ComposerAttach", "ComposerAttachments", "ComposerAudio", "ComposerAudioNotice",
       "ComposerDraftNotice", "ComposerFileNotice", "ComposerLengthNotice", "CybionThreadProvider",
-      "CybionThreadView", "HistoryMessage", "REASONING_EFFORTS", "ThreadHistory",
+      "CybionThreadView", "CybionVoiceAssistant", "HistoryMessage", "REASONING_EFFORTS", "ThreadHistory",
       "ThreadSettingsButton", "ThreadSettingsFields", "ThreadSettingsPopover", "ThreadStatusBadge",
       "ThreadUsageDetails", "ThreadUsagePanel", "ThreadUsageSummary", "attachComposerAudio",
       "attachComposerImages", "audioDraftScope", "cn", "composeComposerInput", "composerAction",
@@ -34,7 +34,7 @@ describe("the published surface", () => {
       "formatStatsDuration", "formattedTime", "handleChatInputKeyDown", "historyPayloadObject",
       "historyPayloadText", "manualLoadNotice", "maxInputChars", "newestRecordId", "oldestRecordId",
       "pendingResponseRecords", "threadStatusLabel", "threadStatusText", "useComposerAttach",
-      "useComposerDraft", "useComposerFiles", "useComposerImages", "useNewThreadSettings",
+      "useComposerDraft", "useComposerFiles", "useComposerImages", "useCybionVoice", "useNewThreadSettings",
       "useNowSeconds", "useThreadSettingsPanel",
     ])
   })
@@ -42,12 +42,12 @@ describe("the published surface", () => {
   it("carries only the types those components and hooks take or return", () => {
     expect(types).toEqual([
       "AudioTranscriptionFunctionCall", "ComposerFile", "CybionLink", "CybionLinkProps",
-      "CybionThreadProviderProps", "CybionThreadSource", "CybionThreadSummary", "CybionThreadViewProps",
+      "CybionThreadProviderProps", "CybionThreadSource", "CybionThreadSummary", "CybionThreadViewProps", "CybionVoiceAssistantProps", "CybionVoiceSession",
       "HistoryRecord", "Language",
       "ManualSummary", "NewThreadSettings", "ReasoningEffort", "SkippedFile", "SkippedFileReason",
       "Thread", "ThreadDisplayStatus", "ThreadHistoryWindow",
       "ThreadManualLoadsView", "ThreadPreset", "ThreadResponseView", "ThreadSettings", "ThreadSettingsPanel",
-      "ThreadUsage", "Worker",
+      "ThreadUsage", "UseCybionVoiceOptions", "VoiceAssistantState", "VoiceAssistantTranscript", "Worker",
     ])
   })
 
@@ -57,7 +57,7 @@ describe("the published surface", () => {
       "sameThreadSettings", "budgetTooLarge", "THREAD_SETTINGS_FIELDS",
       "AssistantMessage", "BashCommand", "CybionToolCall", "UserInputMessage", "CybionThreadClient",
       "CybionApiError", "copyFor", "fillCopy", "CopyKey", "useCybion", "groupThreadHistory",
-      "pollThreadHistory", "MessageScroller", "UsdBudgetInput",
+      "pollThreadHistory", "MessageScroller", "UsdBudgetInput", "EmbeddedVoiceCapture", "EmbeddedVoicePlayer", "consumeThreadVoiceResponse", "decodeAudioBase64",
     ]) {
       expect(values, `${internal} must not be published`).not.toContain(internal)
     }

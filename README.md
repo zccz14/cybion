@@ -149,6 +149,18 @@ When a Thread calls back into your service, it mints a 60-second EdDSA JWT via `
 
 See the full endpoint table, presets, attachments, and JWKS verification example in [Integration API](docs/guides/api.md) and [Thread identity](docs/reference/thread-identity.md).
 
+### Black-box Voice Assistant API
+
+Third-party apps can embed full-duplex Cybion voice dialogue in two steps without touching STT, TTS, decision models, or backchannel fillers (all encapsulated server-side):
+
+1. Create a Thread via `POST /api/threads` (e.g. `{"preset": "voice"}`) with a browser JWT or API key.
+2. Talk continuously on that Thread:
+   - `GET /api/threads/{id}/voice/events?language=zh` — SSE stream delivering ordered `speech` frames (`text` + `audio_base64` + `media_type`, seamlessly including any opening/working fillers and streamed answer sentences), `state` (`thinking` / `working` / `speaking` / `idle`), and `done`.
+   - `POST /api/threads/{id}/voice/utterance` — multipart `audio` (or `text`) upload; runs STT + parallel filler decision + inference dispatch inside Cybion.
+   - `POST /api/threads/{id}/voice/interrupt` — immediately cancels in-flight inference and pending speech synthesis.
+
+For React apps, `@zccz14/cybion-components` exports `<CybionVoiceAssistant />` and `useCybionVoice()` for drop-in integration in 3 lines of JSX.
+
 ## Documentation
 
 Full index: [docs/README.md](docs/README.md)

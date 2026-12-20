@@ -374,13 +374,12 @@ async fn voice_stream_emitter_splits_live_sentences_skips_code_blocks_and_report
     let (mut rx, _guard) = state.voice.subscribe(&user.id);
 
     let mut emitter =
-        voice::StreamEmitter::maybe_new(&state, &user.id, "master-1", "语音总控", Some(42))
+        voice::StreamEmitter::maybe_new(&state, &user, "master-1", "语音总控", Some(42))
             .expect("subscribed master thread must create stream emitter");
 
     // Non-master thread gets no emitter
     assert!(
-        voice::StreamEmitter::maybe_new(&state, &user.id, "other-thread", "Other", Some(43))
-            .is_none()
+        voice::StreamEmitter::maybe_new(&state, &user, "other-thread", "Other", Some(43)).is_none()
     );
 
     emitter.on_event(&crate::responses::ResponseEvent::OutputTextDelta {
@@ -1469,4 +1468,325 @@ async fn voice_preset_is_builtin_protected_and_schema_77_migrates_legacy_voice_s
     assert_eq!(migrated_voice.tts_model, "qwen3-tts-flash");
     assert_eq!(migrated_voice.tts_voice, "Cherry");
     assert_eq!(migrated_voice.presence_mode, "shared");
+}
+
+#[tokio::test]
+async fn thread_voice_session_blackbox_encapsulates_decision_fillers_tts_and_api_key_auth() {
+    use axum::{Router, body::Body, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tts_hits = Arc::new(AtomicUsize::new(0));
+    let decision_hits = Arc::new(AtomicUsize::new(0));
+    let tts_hits_srv = Arc::clone(&tts_hits);
+    let decision_hits_srv = Arc::clone(&decision_hits);
+
+    let mock_upstream = Router::new()
+        .route(
+            "/audio/transcriptions",
+            post(|| async { Json(json!({ "text": "帮我查一下部署状态" })) }),
+        )
+        .route(
+            "/decisions",
+            post(move || {
+                let decision_hits = Arc::clone(&decision_hits_srv);
+                async move {
+                    decision_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "answers": {
+                            "filler": {
+                                "choice": "check_lookup",
+                                "confidence": 0.96
+                            }
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/audio/speech",
+            post(move |Json(body): Json<Value>| {
+                let tts_hits = Arc::clone(&tts_hits_srv);
+                async move {
+                    tts_hits.fetch_add(1, Ordering::SeqCst);
+                    let input = body.get("input").and_then(Value::as_str).unwrap_or("ok");
+                    let bytes = format!("WAV:{input}").into_bytes();
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "audio/wav")
+                        .body(Body::from(bytes))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/responses",
+            post(|| async {
+                let body = "event: response.completed\ndata: {\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"部署状态正常。\"}]}]}}\n\n";
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_server = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, mock_upstream).await;
+    });
+
+    let (_dir, state) = test_state();
+    let user = User {
+        id: "voice-api-user".to_owned(),
+        path: state.data_dir.join("voice-api-user.db"),
+    };
+    let key_caller = axum::Extension(Caller {
+        user: user.clone(),
+        credential: Credential::Key {
+            id: "key-third-party".to_owned(),
+        },
+    });
+
+    insert_upstream_with_key(
+        &state,
+        &user,
+        "norm",
+        &format!("http://{upstream_addr}"),
+        "norm-test-key",
+    )
+    .await;
+
+    let mut preset = read_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+    )
+    .await
+    .unwrap()
+    .0
+    .settings;
+    preset.audio_transcription_model = Some("whisper-test".to_owned());
+    let _ = update_thread_preset(
+        State(state.clone()),
+        identity(&user),
+        AxumPath(VOICE_PRESET_NAME.to_owned()),
+        Json(ThreadPresetInput {
+            name: Some(VOICE_PRESET_NAME.to_owned()),
+            use_when: "Voice dialogue preset".to_owned(),
+            settings: preset,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let _ = voice::update_settings(
+        State(state.clone()),
+        identity(&user),
+        Json(voice::UpdateVoiceSettingsInput {
+            tts_model: Some("tts-test".to_owned()),
+            tts_voice: Some("Cherry".to_owned()),
+            presence_mode: None,
+            wake_words: None,
+            filler_decision_model: Some("gemini-decision-1".to_owned()),
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Step 1 (external contract): create two ordinary threads using an API key
+    let thread_a = create_thread(
+        State(state.clone()),
+        key_caller.clone(),
+        Json(
+            serde_json::from_value(json!({ "preset": "voice", "title": "Partner Voice A" }))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .0;
+    let thread_b = create_thread(
+        State(state.clone()),
+        key_caller.clone(),
+        Json(
+            serde_json::from_value(json!({ "preset": "voice", "title": "Partner Voice B" }))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(!thread_a.workspace_control);
+
+    // Zero idle cost: without subscribers, StreamEmitter stays None
+    assert!(
+        voice::StreamEmitter::maybe_new(&state, &user, &thread_a.id, &thread_a.title, Some(1))
+            .is_none()
+    );
+
+    // Step 2: subscribe to thread A and thread B separately
+    let (mut rx_a, guard_a) = state.voice.sessions.subscribe(&user.id, &thread_a.id, "zh");
+    let (mut rx_b, guard_b) = state.voice.sessions.subscribe(&user.id, &thread_b.id, "zh");
+
+    let app = Router::new()
+        .route(
+            "/api/threads/{id}/voice/utterance",
+            post(voice_session::thread_utterance),
+        )
+        .route(
+            "/api/threads/{id}/voice/interrupt",
+            post(voice_session::thread_interrupt),
+        )
+        .layer(key_caller.clone())
+        .with_state(state.clone());
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app_server = tokio::spawn(async move {
+        axum::serve(app_listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let part = reqwest::multipart::Part::bytes(b"RIFF0000WAVEfmt ".to_vec())
+        .file_name("clip.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let form = reqwest::multipart::Form::new()
+        .part("audio", part)
+        .text("language", "zh");
+    let res = client
+        .post(format!(
+            "http://{app_addr}/api/threads/{}/voice/utterance",
+            thread_a.id
+        ))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let payload: Value = res.json().await.unwrap();
+
+    // Contract: zero leakage of decision model / filler internals
+    assert_eq!(payload["accepted"], json!(true));
+    assert_eq!(payload["resumed_playback"], json!(false));
+    assert_eq!(payload["ignored"], json!(false));
+    assert_eq!(payload["transcript"], json!("帮我查一下部署状态"));
+    assert_eq!(payload["thread_id"], json!(thread_a.id));
+    let turn_id = payload["turn_id"].as_str().unwrap().to_owned();
+    assert!(payload.get("filler_bucket").is_none());
+    assert!(payload.get("decision").is_none());
+    assert!(decision_hits.load(Ordering::SeqCst) >= 1);
+
+    // Emit live sentences and finish turn on thread A
+    let mut emitter = voice::StreamEmitter::maybe_new(
+        &state,
+        &user,
+        &thread_a.id,
+        &thread_a.title,
+        Some(turn_id.parse::<i64>().unwrap()),
+    )
+    .expect("thread subscriber activates StreamEmitter");
+    emitter.push_delta("第一句已经查好。第二句部署完全正常。");
+    emitter.flush();
+    voice::on_thread_settled(
+        &state,
+        &user,
+        &thread_a,
+        "第一句已经查好。第二句部署完全正常。",
+    )
+    .await;
+
+    // Collect ordered events on thread A until `done`
+    let mut speeches = Vec::new();
+    let mut saw_done = false;
+    for _ in 0..20 {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx_a.recv())
+            .await
+            .expect("expected voice event")
+            .expect("channel open");
+        assert_eq!(ev.thread_id, thread_a.id);
+        match ev.event_type.as_str() {
+            "speech" => speeches.push(ev),
+            "done" => {
+                saw_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_done, "done must arrive after all speech frames");
+    // Expected 3 speech frames in strict order: opening filler + 2 streamed sentences
+    assert_eq!(speeches.len(), 3);
+    assert_eq!(speeches[0].seq, Some(1));
+    assert_eq!(speeches[1].seq, Some(2));
+    assert_eq!(speeches[2].seq, Some(3));
+    assert_eq!(speeches[0].text.as_deref(), Some("好的，我查一下。"));
+    assert_eq!(speeches[1].text.as_deref(), Some("第一句已经查好。"));
+    assert_eq!(speeches[2].text.as_deref(), Some("第二句部署完全正常。"));
+    for speech in &speeches {
+        assert_eq!(speech.media_type.as_deref(), Some("audio/wav"));
+        assert!(
+            speech
+                .audio_base64
+                .as_deref()
+                .is_some_and(|b| !b.is_empty())
+        );
+    }
+
+    // Thread B remained 100% isolated (zero leaked events)
+    assert!(rx_b.try_recv().is_err());
+
+    // Backchannel during barge-in returns resumed_playback=true without dispatching
+    let bc_form = reqwest::multipart::Form::new()
+        .text("text", "嗯嗯")
+        .text("was_interrupting", "true");
+    let bc_json: Value = client
+        .post(format!(
+            "http://{app_addr}/api/threads/{}/voice/utterance",
+            thread_a.id
+        ))
+        .multipart(bc_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bc_json["accepted"], json!(false));
+    assert_eq!(bc_json["resumed_playback"], json!(true));
+
+    // Interrupt endpoint works with API key and returns 404 on unknown thread
+    let int_res = client
+        .post(format!(
+            "http://{app_addr}/api/threads/{}/voice/interrupt",
+            thread_a.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(int_res.status(), StatusCode::OK);
+
+    let missing_res = client
+        .post(format!(
+            "http://{app_addr}/api/threads/nonexistent-thread/voice/interrupt"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+
+    assert!(tts_hits.load(Ordering::SeqCst) >= 3);
+
+    state
+        .voice
+        .sessions
+        .unsubscribe(&user.id, &thread_a.id, guard_a.subscriber_id_for_test());
+    state
+        .voice
+        .sessions
+        .unsubscribe(&user.id, &thread_b.id, guard_b.subscriber_id_for_test());
+    assert!(!state.voice.sessions.has_subscribers(&user.id, &thread_a.id));
+
+    app_server.abort();
+    upstream_server.abort();
 }
