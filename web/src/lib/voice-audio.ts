@@ -23,6 +23,17 @@ export type VoiceCaptureCallbacks = {
   onError: (message: string) => void
 }
 
+export function isAutoplayBlockedError(error: unknown): boolean {
+  if (!error) return false
+  if (typeof error === "object" && "name" in error && (error as { name?: unknown }).name === "NotAllowedError") {
+    return true
+  }
+  const msg = error instanceof Error ? error.message : String(error)
+  return /not allowed by the user agent|didn't interact with the document|autoplay|play\(\) can only be initiated by a user gesture/i.test(
+    msg,
+  )
+}
+
 export type InterruptedPlaybackContext = {
   spokenText: string
   unspokenText: string
@@ -493,12 +504,24 @@ export class SentenceSpeechPlayer {
   private spokenSentences: string[] = []
   private suspended: SuspendedPlayback | null = null
   private fadeTimer: number | null = null
+  private playbackSafetyTimer: number | null = null
+  private pendingBlockedQueue: {
+    blobs: Blob[]
+    onPlayingChange: ((playing: boolean) => void) | null
+    onError: ((error: unknown) => void) | null
+  } | null = null
 
   /**
    * Call synchronously inside any user gesture (opening Voice Desk, toggling mic,
    * pressing PTT, sending text, clicking replay) to unlock Web Audio on iOS Safari
    * so all subsequent async SSE sentences and fillers play without NotAllowedError.
    */
+  needsUnlock(): boolean {
+    if (this.pendingBlockedQueue && this.pendingBlockedQueue.blobs.length > 0) return true
+    if (!this.audioCtx) return true
+    return (this.audioCtx.state as string) !== "running"
+  }
+
   unlock() {
     if (typeof window === "undefined") return
     const Ctor =
@@ -509,7 +532,8 @@ export class SentenceSpeechPlayer {
         if (!this.audioCtx || this.audioCtx.state === "closed") {
           this.audioCtx = new Ctor()
         }
-        if (this.audioCtx.state === "suspended") {
+        // Handle both standard "suspended" and iOS Safari-specific "interrupted" audio session states.
+        if ((this.audioCtx.state as string) !== "running") {
           void this.audioCtx.resume().catch(() => {})
         }
         // Play a 1-sample silent buffer inside the gesture to fully arm iOS WebKit audio output.
@@ -529,6 +553,15 @@ export class SentenceSpeechPlayer {
         this.sharedAudioElement = el
       } catch {
         // ignore
+      }
+    }
+    // If earlier background playback was blocked by browser autoplay policy, flush it immediately now.
+    if (this.pendingBlockedQueue && this.pendingBlockedQueue.blobs.length > 0) {
+      const blocked = this.pendingBlockedQueue
+      this.pendingBlockedQueue = null
+      const onPlaying = blocked.onPlayingChange ?? (() => {})
+      for (const blob of blocked.blobs) {
+        this.enqueueBlob(blob, onPlaying, blocked.onError ?? undefined)
       }
     }
   }
@@ -972,6 +1005,8 @@ export class SentenceSpeechPlayer {
 
   stop() {
     this.clearFadeTimer()
+    this.clearPlaybackSafetyTimer()
+    this.pendingBlockedQueue = null
     this.discardSuspended()
     this.runToken += 1
     this.streamQueue = []
@@ -1023,6 +1058,13 @@ export class SentenceSpeechPlayer {
     }
   }
 
+  private clearPlaybackSafetyTimer() {
+    if (this.playbackSafetyTimer !== null) {
+      window.clearTimeout(this.playbackSafetyTimer)
+      this.playbackSafetyTimer = null
+    }
+  }
+
   private ensureAudioContext(): AudioContext | null {
     if (typeof window === "undefined") return null
     const Ctor =
@@ -1039,26 +1081,69 @@ export class SentenceSpeechPlayer {
     }
   }
 
+  /**
+   * Attempts to move AudioContext into "running" (covering both "suspended" and
+   * iOS Safari's "interrupted" session state) with a bounded timeout so an
+   * unactivated autoplay context can NEVER deadlock the speech queue silently.
+   */
+  private async resumeContextBounded(ctx: AudioContext, timeoutMs = 250): Promise<boolean> {
+    if ((ctx.state as string) === "running") return true
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs)),
+      ])
+    } catch {
+      return false
+    }
+    return (ctx.state as string) === "running"
+  }
+
+  private deferAutoplayBlockedBlob(blob: Blob) {
+    if (!this.pendingBlockedQueue) {
+      this.pendingBlockedQueue = {
+        blobs: [blob],
+        onPlayingChange: this.streamOnPlayingChange,
+        onError: this.streamOnError,
+      }
+      return
+    }
+    // Keep only the latest 3 deferred clips so stale briefings do not pile up.
+    if (this.pendingBlockedQueue.blobs.length >= 3) {
+      this.pendingBlockedQueue.blobs.shift()
+    }
+    this.pendingBlockedQueue.blobs.push(blob)
+  }
+
   private async playBlob(blob: Blob, token: number): Promise<void> {
     if (this.runToken !== token) return
     const ctx = this.ensureAudioContext()
     if (ctx && typeof ctx.decodeAudioData === "function") {
-      try {
-        if (ctx.state === "suspended") {
-          await ctx.resume()
+      const running = await this.resumeContextBounded(ctx)
+      if (this.runToken !== token) return
+      if (running) {
+        try {
+          const raw = await blob.arrayBuffer()
+          if (this.runToken !== token) return
+          const decoded = await ctx.decodeAudioData(raw.slice(0))
+          if (this.runToken !== token) return
+          await this.playAudioBuffer(decoded, token, 0, 0)
+          return
+        } catch {
+          // Fall through to HTMLAudioElement if decodeAudioData rejects an exotic container or test stub.
         }
-        if (this.runToken !== token) return
-        const raw = await blob.arrayBuffer()
-        if (this.runToken !== token) return
-        const decoded = await ctx.decodeAudioData(raw.slice(0))
-        if (this.runToken !== token) return
-        await this.playAudioBuffer(decoded, token, 0, 0)
-        return
-      } catch {
-        // Fall through to HTMLAudioElement if decodeAudioData rejects an exotic container or test stub.
       }
     }
-    await this.playBlobViaElement(blob, token)
+    try {
+      await this.playBlobViaElement(blob, token)
+    } catch (error) {
+      if (isAutoplayBlockedError(error)) {
+        // Defer silently until the next user pointer/key gesture unlocks audio; never surface raw NotAllowedError banners.
+        this.deferAutoplayBlockedBlob(blob)
+        return
+      }
+      throw error
+    }
   }
 
   private playAudioBuffer(
@@ -1100,8 +1185,11 @@ export class SentenceSpeechPlayer {
         this.currentBufferStartedAt = nowTime
         this.currentPlayResolve = resolve
 
-        source.onended = () => {
-          this.currentPlayResolve = null
+        const finish = () => {
+          this.clearPlaybackSafetyTimer()
+          if (this.currentPlayResolve === resolve) {
+            this.currentPlayResolve = null
+          }
           if (this.currentSource === source) {
             this.currentSource = null
             this.currentGain = null
@@ -1109,6 +1197,14 @@ export class SentenceSpeechPlayer {
           }
           resolve()
         }
+        source.onended = finish
+        const remainingMs = Math.max(400, (buffer.duration - Math.max(0, offsetSec)) * 1000 + 1_500)
+        this.clearPlaybackSafetyTimer()
+        this.playbackSafetyTimer = window.setTimeout(() => {
+          if (this.runToken === token && this.currentSource === source) {
+            finish()
+          }
+        }, remainingMs)
         source.start(0, Math.max(0, offsetSec))
       } catch (error) {
         this.cleanupAudio()
@@ -1151,6 +1247,7 @@ export class SentenceSpeechPlayer {
   }
 
   private cleanupAudio() {
+    this.clearPlaybackSafetyTimer()
     if (this.currentSource) {
       this.currentSource.onended = null
       try {

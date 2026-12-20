@@ -13,6 +13,7 @@ import { errorMessage } from "@zccz14/cybion-components/internal"
 import type { VoiceSettingsDraft } from "@/components/voice-desk-panels"
 import {
   consumeVoiceEventStream,
+  isAutoplayBlockedError,
   SentenceSpeechPlayer,
   VoiceCaptureEngine,
   type InterruptedPlaybackContext,
@@ -415,7 +416,9 @@ export function useVoiceDeskRuntime(
       ensurePlayer().enqueueBlob(
         picked.blob,
         (isPlaying) => setSpeaking(isPlaying),
-        (error) => setErrorBanner(errorMessage(error)),
+        (error) => {
+          if (!isAutoplayBlockedError(error)) setErrorBanner(errorMessage(error))
+        },
       )
       return true
     },
@@ -430,7 +433,9 @@ export function useVoiceDeskRuntime(
         sentence,
         (text, signal) => requestSpeechBlob({ text }, signal),
         (isPlaying) => setSpeaking(isPlaying),
-        (error) => setErrorBanner(errorMessage(error)),
+        (error) => {
+          if (!isAutoplayBlockedError(error)) setErrorBanner(errorMessage(error))
+        },
       )
     },
     [ensurePlayer, requestSpeechBlob],
@@ -457,7 +462,7 @@ export function useVoiceDeskRuntime(
           (isPlaying) => setSpeaking(isPlaying),
         )
       } catch (error) {
-        setErrorBanner(errorMessage(error))
+        if (!isAutoplayBlockedError(error)) setErrorBanner(errorMessage(error))
       }
     },
     [enqueueStreamSentence, ensurePlayer, playCachedFiller, requestSpeechBlob],
@@ -973,6 +978,27 @@ export function useVoiceDeskRuntime(
     })
   }, [inputMode, muted, presenceMode, speaking])
 
+  // Auto-unlock Web Audio on the next user gesture anywhere on the page (desktop & iOS Safari)
+  // so background briefings, keyboard-triggered turns, and post-background resumes never go silent
+  // or raise NotAllowedError.
+  useEffect(() => {
+    if (!isLiveInterested) return
+    const handleGesture = () => {
+      const player = ensurePlayer()
+      if (player.needsUnlock()) {
+        player.unlock()
+      }
+    }
+    window.addEventListener("pointerdown", handleGesture, { capture: true, passive: true })
+    window.addEventListener("touchstart", handleGesture, { capture: true, passive: true })
+    window.addEventListener("keydown", handleGesture, { capture: true, passive: true })
+    return () => {
+      window.removeEventListener("pointerdown", handleGesture, true)
+      window.removeEventListener("touchstart", handleGesture, true)
+      window.removeEventListener("keydown", handleGesture, true)
+    }
+  }, [ensurePlayer, isLiveInterested])
+
   useEffect(() => {
     return () => {
       clearAckFillerTimer()
@@ -1030,6 +1056,9 @@ export function useVoiceDeskRuntime(
     })
     try {
       await engine.start()
+      // On iOS Safari / Bluetooth headsets, acquiring getUserMedia can briefly interrupt the
+      // playback AudioContext; re-unlocking right after start keeps TTS output active.
+      ensurePlayer().unlock()
       captureRef.current = engine
       setMicActive(true)
     } catch (error) {

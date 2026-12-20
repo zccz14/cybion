@@ -4,6 +4,7 @@ import test from "node:test"
 import {
   downsampleFloat32,
   encodeMonoPcmWav,
+  isAutoplayBlockedError,
 } from "../src/lib/voice-audio.ts"
 import {
   appendAmbient,
@@ -400,4 +401,26 @@ test("backchannel filler engine caches by voice profile, avoids repeats, and war
   )
   assert.equal(fetched.length, 0)
   clearMemoryFillerCacheForTests()
+})
+
+
+test("isAutoplayBlockedError matches browser/iOS autoplay policy rejections only", () => {
+  const domErr = Object.assign(new Error("The request is not allowed by the user agent or the platform in the current context."), {
+    name: "NotAllowedError",
+  })
+  assert.equal(isAutoplayBlockedError(domErr), true)
+  assert.equal(
+    isAutoplayBlockedError(new Error("play() failed because the user didn't interact with the document first")),
+    true,
+  )
+  assert.equal(isAutoplayBlockedError(new Error("HTTP 500 upstream error")), false)
+  assert.equal(isAutoplayBlockedError(null), false)
+
+  const audio = readFileSync(new URL("../src/lib/voice-audio.ts", import.meta.url), "utf8")
+  const runtime = readFileSync(new URL("../src/components/voice-desk-runtime.tsx", import.meta.url), "utf8")
+  assert.match(audio, /resumeContextBounded/)
+  assert.match(audio, /playbackSafetyTimer/)
+  assert.match(audio, /deferAutoplayBlockedBlob/)
+  assert.match(runtime, /window\.addEventListener\("pointerdown"/)
+  assert.match(runtime, /window\.addEventListener\("touchstart"/)
 })
