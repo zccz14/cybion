@@ -190,6 +190,7 @@ export function useVoiceDeskRuntime(
   const stateQuery = useQuery({
     queryKey: ["voice-desk-state", sessionId],
     queryFn: ({ signal }) => request<VoiceDeskState>("/api/voice/state", { signal }),
+    enabled: isLiveInterested,
     refetchInterval: isLiveInterested ? 8_000 : false,
   })
 
