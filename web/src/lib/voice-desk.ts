@@ -43,13 +43,12 @@ export type VoiceThreadSummary = {
 export type VoiceDeskState = {
   settings: VoiceSettings
   master_thread?: VoiceThreadSummary | null
-  threads: VoiceThreadSummary[]
 }
 
 export type RouterDecision = {
-  action: "master_thread" | "append_input" | "start_thread" | "answer_directly" | "control" | "clarify" | "ignore_ambient" | "resume_playback"
+  action: "master_thread" | "ignore_ambient" | "resume_playback" | string
   thread_id?: string | null
-  control_op?: "cancel" | "focus" | "brief_status" | null
+  control_op?: string | null
   title?: string | null
   prompt?: string | null
   reply: string
@@ -84,39 +83,6 @@ export type VoiceServerEvent = {
   created_at: number
 }
 
-export type SpokenTimelineEntry = {
-  id: string
-  role: "user" | "router" | "briefing" | "alert"
-  priority: VoicePriority
-  threadId: string | null
-  threadTitle: string | null
-  turnId?: string | null
-  streaming?: boolean
-  text: string
-  sentences: string[]
-  createdAt: number
-}
-
-export type AmbientIgnoredEntry = {
-  id: string
-  transcript: string
-  reason: string
-  createdAt: number
-}
-
-export type PendingDispatch = {
-  id: string
-  action: "start_thread" | "append_input" | "cancel"
-  threadId: string | null
-  title: string | null
-  prompt: string
-  audioRef: string | null
-  mediaType: string | null
-  confirmRequired: boolean
-  targetLabel: string
-  deadlineAt: number
-}
-
 export type BriefingQueueItem = {
   id: string
   priority: VoicePriority
@@ -127,48 +93,24 @@ export type BriefingQueueItem = {
   createdAt: number
 }
 
-export const MAX_TIMELINE_ITEMS = 30
-export const MAX_AMBIENT_ITEMS = 20
-export const UNDO_WINDOW_MS = 3_000
 export const HOT_WINDOW_MS = 45_000
-export const FOCUS_GOLDEN_WINDOW_MS = 30_000
 
 const PRIORITY_WEIGHT: Record<VoicePriority, number> = { P0: 0, P1: 1, P2: 2 }
 
-export function appendTimeline(
-  items: readonly SpokenTimelineEntry[],
-  entry: SpokenTimelineEntry,
-): SpokenTimelineEntry[] {
-  const next = [...items, entry]
-  return next.length > MAX_TIMELINE_ITEMS ? next.slice(next.length - MAX_TIMELINE_ITEMS) : next
-}
-
-export function appendAmbient(
-  items: readonly AmbientIgnoredEntry[],
-  entry: AmbientIgnoredEntry,
-): AmbientIgnoredEntry[] {
-  const next = [entry, ...items]
-  return next.length > MAX_AMBIENT_ITEMS ? next.slice(0, MAX_AMBIENT_ITEMS) : next
-}
-
 /**
- * Resolves effective broadcast priority: a P2 thread completion becomes P1 if it
- * belongs to the currently focused thread.
+ * Resolves effective broadcast priority for spoken background briefings and alerts.
  */
 export function effectivePriority(
-  event: Pick<VoiceServerEvent, "priority" | "thread_id" | "blocked" | "event_type">,
-  focusThreadId: string | null,
+  event: Pick<VoiceServerEvent, "priority" | "blocked" | "event_type">,
 ): VoicePriority {
   if (event.event_type === "alert" || event.blocked || event.priority === "P0" || event.priority === "P1") {
     return event.priority === "P0" ? "P0" : "P1"
   }
-  if (focusThreadId && event.thread_id === focusThreadId) return "P1"
   return "P2"
 }
 
 /**
- * Enqueues a spoken item into the 4-tier auditory arbitration queue (P0 > P1 > P2).
- * P0 preempts immediately; P1 waits for current sentence; P2 waits for idle.
+ * Enqueues a spoken item into the auditory arbitration queue (P0 > P1 > P2).
  */
 export function enqueueBriefing(
   queue: readonly BriefingQueueItem[],
@@ -183,9 +125,8 @@ export function enqueueBriefing(
 }
 
 /**
- * Dequeues the next spoken item. When two or more P2 items are queued and no
- * P0/P1 item is ahead of them, coalesces them into one concise digest so the
- * user is never spammed with back-to-back low-priority briefings.
+ * Dequeues the next spoken briefing. When two or more P2 items are queued and no
+ * P0/P1 item is ahead of them, coalesces them into one concise digest.
  */
 export function dequeueNextBriefing(
   queue: readonly BriefingQueueItem[],
@@ -217,28 +158,6 @@ export function dequeueNextBriefing(
   return { item: merged, rest: remaining }
 }
 
-/**
- * Sorts threads for the control-room board: blocked first, then running,
- * then most recently updated.
- */
-export function sortVoiceThreads(threads: readonly VoiceThreadSummary[]): VoiceThreadSummary[] {
-  const rank = (thread: VoiceThreadSummary) => {
-    if (thread.display_status === "blocked" || thread.blocked) return 0
-    if (thread.display_status === "running" || thread.status === "running") return 1
-    if (thread.display_status === "failed" || thread.status === "failed") return 2
-    return 3
-  }
-  return [...threads].sort((a, b) => {
-    const diff = rank(a) - rank(b)
-    return diff !== 0 ? diff : b.updated_at - a.updated_at
-  })
-}
-
-/**
- * Dynamic SNR / near-field energy gate state for local VAD.
- * Tracks an exponential moving average of ambient noise floor and compares
- * current RMS against SNR thresholds (raised during playback for barge-in).
- */
 export type SnrGateEvent = "speech_start" | "barge_in_confirm" | "speech_end" | "speech_abort" | "none"
 
 export const VAD_FRAME_MS = 50
@@ -422,16 +341,6 @@ export function stepSnrGate(
   }
 }
 
-export function isUndoCommand(transcript: string): boolean {
-  const normalized = transcript.trim().toLowerCase()
-  return /^(算了|取消|撤销|别发了|不用了|等等|cancel|undo|never\s*mind|stop\s*that)[。！!.\s]*$/i.test(normalized)
-}
-
-export function isConfirmCommand(transcript: string): boolean {
-  const normalized = transcript.trim().toLowerCase()
-  return /^(确认|好|好的|发送|执行|继续|confirm|yes|send\s*it|go\s*ahead)[。！!.\s]*$/i.test(normalized)
-}
-
 export function voiceCopy(language: VoiceLanguage) {
   return copy[language]
 }
@@ -439,10 +348,10 @@ export function voiceCopy(language: VoiceLanguage) {
 const copy = {
   en: {
     title: "Voice Desk",
-    description: "Always-on spoken command center for every active Thread and Ultimate Machine.",
+    description: "Always-on spoken walkie-talkie backed by your Voice Master Thread.",
     stateIdle: "Standby",
     stateListening: "Listening",
-    stateProcessing: "Routing",
+    stateProcessing: "Thinking",
     stateSpeaking: "Speaking",
     stateMuted: "Muted",
     stateHotWindow: "Hot window",
@@ -460,37 +369,6 @@ const copy = {
     unmute: "Unmute",
     skipSpeech: "Skip",
     settings: "Audio settings",
-    monitorDrawer: "Threads",
-    focusLabel: "Focus",
-    noFocus: "Global desk (auto-route)",
-    globalBoard: "Active Threads",
-    globalBoardEmpty: "No active threads yet. Speak a task to spin one up.",
-    queuedBriefings: "{count} queued",
-    statusBlocked: "Blocked",
-    statusRunning: "Running",
-    statusFailed: "Failed",
-    statusIdle: "Idle",
-    openThread: "Open",
-    stopThread: "Stop",
-    timelineTitle: "Spoken feed",
-    timelineEmpty: "Connect your mic or type a quick command below. Completed threads and alerts will brief here.",
-    roleUser: "You",
-    roleRouter: "Desk",
-    roleBriefing: "Briefing",
-    roleAlert: "Alert",
-    replay: "Replay",
-    pendingDispatchTitle: "Dispatching to {target} in {seconds}s",
-    pendingConfirmTitle: "Confirmation required for {target}",
-    undo: "Undo",
-    sendNow: "Send now",
-    confirmRun: "Confirm",
-    cancelRun: "Cancel",
-    ambientToggle: "{count} ambient utterances ignored",
-    ambientRescue: "Send anyway",
-    ambientReasonWake: "No wake word",
-    ambientReasonBystander: "Ambient speech",
-    quickInputPlaceholder: "Silent mode? Type a spoken command and press Enter…",
-    quickSend: "Send",
     setupTitle: "Voice Desk setup",
     setupDescription: "Pick speech-to-text and text-to-speech models once. Everything routes through your Norm account.",
     setupNormMissing: "Norm consumer key is missing. Paste your Norm key in Personal settings first.",
@@ -512,7 +390,7 @@ const copy = {
     fillersWarming: "Caching {ready}/{total}…",
     fillersDisabled: "Off",
     routerReasoningEffort: "Reasoning effort",
-    routerReasoningEffortHint: "Used by Voice Router and spoken briefings. Default is none for lowest latency.",
+    routerReasoningEffortHint: "Used by Voice Master Thread and spoken briefings. Default is none for lowest latency.",
     effortNone: "none (fastest · no thinking)",
     effortLow: "low",
     effortMedium: "medium",
@@ -546,21 +424,21 @@ const copy = {
     saveSettings: "Save & enable",
     saving: "Saving…",
     close: "Close",
-    shortcutsHint: "Space: talk / interrupt · M: mute · Esc: undo / skip · 1–9: focus",
+    shortcutsHint: "Space: talk / interrupt · M: mute · Esc: skip",
     hotWindowSeconds: "Hot window {seconds}s",
-    micDenied: "Microphone permission was denied. Check browser permissions or use silent input below.",
-    micUnsupported: "This browser does not support WebM/Opus voice capture.",
+    micDenied: "Microphone permission was denied. Check browser permissions or open the master thread to type.",
+    micUnsupported: "This browser does not support voice capture.",
     sseReconnecting: "Voice event stream disconnected. Reconnecting…",
   },
   zh: {
     title: "语音总控台",
-    description: "纯语音全局指挥中心：常驻收音、即时路由，所有活跃线程与终极机器结果主动口头播报。",
+    description: "顶栏常驻对讲机，背后绑定你的语音总控主线程。",
     stateIdle: "待机",
     stateListening: "聆听中",
-    stateProcessing: "路由中",
+    stateProcessing: "思考中",
     stateSpeaking: "播报中",
     stateMuted: "已静音",
-    stateHotWindow: "热对话窗",
+    stateHotWindow: "热窗免唤醒",
     connected: "在线",
     disconnected: "离线",
     modeSolo: "独处",
@@ -568,67 +446,36 @@ const copy = {
     inputVad: "VAD 常驻",
     inputPtt: "按住对讲",
     startVad: "开始语音挂机",
-    stopVad: "断开麦克风",
+    stopVad: "结束挂机",
     holdToTalk: "按住说话",
     releaseToSend: "松开发送",
     mute: "静音",
     unmute: "取消静音",
     skipSpeech: "跳过播报",
     settings: "语音配置",
-    monitorDrawer: "线程板",
-    focusLabel: "当前焦点",
-    noFocus: "全局总控（自动路由）",
-    globalBoard: "活跃线程板",
-    globalBoardEmpty: "暂无活跃线程。直接开口下达任务，会自动创建线程执行。",
-    queuedBriefings: "待播 {count}",
-    statusBlocked: "待决定",
-    statusRunning: "运行中",
-    statusFailed: "失败",
-    statusIdle: "空闲",
-    openThread: "查看",
-    stopThread: "停止",
-    timelineTitle: "语音记录",
-    timelineEmpty: "点击开始语音挂机，或使用下方静音输入。线程完成与终极机器告警将在此播报。",
-    roleUser: "你",
-    roleRouter: "总控回执",
-    roleBriefing: "主播简报",
-    roleAlert: "紧急告警",
-    replay: "重听",
-    pendingDispatchTitle: "将在 {seconds} 秒后发给《{target}》",
-    pendingConfirmTitle: "高危操作需要确认：《{target}》",
-    undo: "撤销",
-    sendNow: "立即发送",
-    confirmRun: "确认执行",
-    cancelRun: "取消",
-    ambientToggle: "已静默忽略 {count} 条环境语音",
-    ambientRescue: "其实是对我说的",
-    ambientReasonWake: "未命中称呼",
-    ambientReasonBystander: "旁白/环境音",
-    quickInputPlaceholder: "不方便开口？直接输入一句话并回车…",
-    quickSend: "发送",
-    setupTitle: "语音总控台快速配置",
-    setupDescription: "只需选择听写（STT）、合成（TTS）与音色，即刻开启纯语音总控。",
-    setupNormMissing: "尚未配置 Norm 消费密钥，请先前往个人设置粘贴密钥。",
-    setupOpenConfig: "前往个人设置",
-    sttModel: "语音听写模型（STT）",
+    setupTitle: "首次配置语音总控台",
+    setupDescription: "选择你的语音识别（STT）和语音合成（TTS）模型，全部走已配置的 Norm 账户通道。",
+    setupNormMissing: "尚未配置 Norm 密钥，请先前往「个人配置」粘贴你的 Norm Consumer Key。",
+    setupOpenConfig: "前往个人配置",
+    sttModel: "语音识别模型（STT）",
     ttsModel: "语音合成模型（TTS）",
     ttsVoice: "播报音色",
     routerModel: "语音主线程模型（可选）",
     masterThreadLabel: "语音主线程",
-    masterThreadEmpty: "首次对话时自动创建",
+    masterThreadEmpty: "首次开口时自动创建",
     masterThreadThinking: "思考中…",
-    masterThreadTool: "调用 {tool}…",
+    masterThreadTool: "正在调用 {tool}…",
     masterThreadOpen: "进入主线程",
     masterThreadReset: "新开会话",
-    masterThreadResetting: "创建中…",
-    fillersLabel: "口头应答垫音（本地缓存）",
-    fillersHint: "按当前音色提前合成并缓存简短口头垫音（如「嗯嗯」「让我想想」「有结果了」），0ms 应答消除静默等待。",
+    masterThreadResetting: "新建中…",
+    fillersLabel: "本地垫音缓存",
+    fillersHint: "按当前音色在本地缓存短回应（如「嗯嗯」「让我想想」「有结果了」），开口后减少等待静默。",
     fillersCached: "已缓存 {ready}/{total}",
-    fillersWarming: "预热缓存 {ready}/{total}…",
+    fillersWarming: "缓存中 {ready}/{total}…",
     fillersDisabled: "已关闭",
-    routerReasoningEffort: "推理强度（Reasoning effort）",
-    routerReasoningEffortHint: "用于语音路由与主播简报语音稿生成，默认 none 以获得最低延迟。",
-    effortNone: "none（默认 · 关闭思考，最快）",
+    routerReasoningEffort: "思考强度",
+    routerReasoningEffortHint: "用于语音主线程与口头简报，默认 none 以获得最低首字延迟。",
+    effortNone: "none（极速 · 不思考）",
     effortLow: "low（低）",
     effortMedium: "medium（中）",
     effortHigh: "high（高）",
@@ -638,33 +485,33 @@ const copy = {
     headerOnline: "语音在线",
     headerSetup: "配置语音",
     alwaysOnLabel: "后台常驻",
-    alwaysOnHint: "切换线程页面时保持播报与挂机不断线",
+    alwaysOnHint: "切换页面后继续保持收音与简报播报",
     tabControl: "总控台",
     tabSettings: "语音配置",
-    wakeWords: "唤醒称呼（有人模式）",
-    wakeWordsHint: "用逗号分隔。有人模式下命中称呼即可开启 45 秒连续对话热窗。",
+    wakeWords: "唤醒词（有人模式）",
+    wakeWordsHint: "逗号分隔；有人模式下只有含唤醒词的语音才会开启 45 秒连续对话窗口。",
     pickModel: "选择模型",
     pickVoice: "选择音色",
     searchModelPlaceholder: "搜索或输入模型…",
     searchVoicePlaceholder: "搜索或输入音色…",
     searchEmpty: "没有匹配的选项",
     useCustomValue: "使用自定义：{value}",
-    loadingModels: "加载模型中…",
-    loadingVoices: "加载音色中…",
-    noModelsAvailable: "上游未返回匹配模型，可搜索后输入自定义模型 ID。",
-    noVoicesAvailable: "该模型暂无预设音色，可输入自定义音色 ID。",
+    loadingModels: "正在加载模型列表…",
+    loadingVoices: "正在加载音色列表…",
+    noModelsAvailable: "上游未返回模型，可直接输入模型 ID。",
+    noVoicesAvailable: "上游未返回预设音色，可直接输入音色 ID。",
     voicesLoadFailed: "加载音色失败",
-    catalogLoadFailed: "加载模型列表失败",
-    useDefaultModel: "跟随账户默认模型",
+    catalogLoadFailed: "加载模型失败",
+    useDefaultModel: "跟随账户默认",
     testVoice: "试听音色",
-    testVoicePhrase: "语音总控台已就绪，随时听候指令。",
+    testVoicePhrase: "语音总控台已就绪，随时听候你的指令。",
     saveSettings: "保存并启用",
     saving: "保存中…",
     close: "关闭",
-    shortcutsHint: "Space 对讲/打断 · M 静音 · Esc 撤销/跳过 · 1–9 切焦点",
+    shortcutsHint: "Space 对讲/打断 · M 静音 · Esc 跳过",
     hotWindowSeconds: "热窗 {seconds}s",
-    micDenied: "未获得麦克风权限，请检查浏览器授权，或使用下方文字输入。",
-    micUnsupported: "当前浏览器不支持 WebM/Opus 语音录制。",
+    micDenied: "无法访问麦克风，请检查浏览器权限，或进入语音主线程打字交互。",
+    micUnsupported: "当前浏览器不支持语音采集。",
     sseReconnecting: "语音事件流已断开，正在重连…",
   },
 } as const

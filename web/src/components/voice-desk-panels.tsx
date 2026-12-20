@@ -4,10 +4,8 @@ import {
   AlertCircleIcon,
   CheckIcon,
   ChevronDownIcon,
-  ExternalLinkIcon,
   RadioIcon,
   SearchIcon,
-  SquareIcon,
   Volume2Icon,
 } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -31,7 +29,6 @@ import { cn } from "@zccz14/cybion-components/internal"
 import type { FillerProgress } from "@/lib/voice-fillers"
 import {
   filterVoiceOptions,
-  sortVoiceThreads,
   voiceCopy,
   type DeskMeterState,
   type SelectableVoiceOption,
@@ -40,7 +37,6 @@ import {
   type VoiceOption,
   type VoiceReasoningEffort,
   type VoiceSettings,
-  type VoiceThreadSummary,
 } from "@/lib/voice-desk"
 
 export type VoiceSettingsDraft = {
@@ -135,155 +131,6 @@ export function VoiceLevelMeter({
         <RadioIcon className={cn("size-3.5", state === "listening" || state === "speaking" ? "text-foreground" : "text-muted-foreground")} />
         <span className="tabular-nums text-foreground">{stateLabel}</span>
       </div>
-    </div>
-  )
-}
-
-export function VoiceThreadBoard({
-  threads,
-  focusThreadId,
-  queuedCount,
-  language,
-  hideHeader = false,
-  onSelectFocus,
-  onStopThread,
-  onOpenThread,
-}: {
-  threads: readonly VoiceThreadSummary[]
-  focusThreadId: string | null
-  queuedCount: number
-  language: VoiceLanguage
-  hideHeader?: boolean
-  onSelectFocus: (threadId: string | null) => void
-  onStopThread: (threadId: string) => void
-  onOpenThread?: (threadId: string) => void
-}) {
-  const t = voiceCopy(language)
-  const ordered = sortVoiceThreads(threads)
-
-  const statusText = (thread: VoiceThreadSummary) => {
-    if (thread.display_status === "blocked" || thread.blocked) return t.statusBlocked
-    if (thread.display_status === "running" || thread.status === "running") return t.statusRunning
-    if (thread.display_status === "failed" || thread.status === "failed") return t.statusFailed
-    return t.statusIdle
-  }
-
-  return (
-    <div className="flex flex-col gap-3" data-slot="voice-thread-board">
-      {!hideHeader && (
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-            {t.globalBoard}
-          </span>
-          <div className="flex items-center gap-1.5">
-            {queuedCount > 0 && (
-              <Badge variant="outline" className="font-mono text-[11px] tabular-nums">
-                {t.queuedBriefings.replace("{count}", String(queuedCount))}
-              </Badge>
-            )}
-            <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
-              {ordered.length}
-            </Badge>
-          </div>
-        </div>
-      )}
-
-      <button
-        type="button"
-        onClick={() => onSelectFocus(null)}
-        className={cn(
-          "flex items-center justify-between rounded-md border px-3 py-2 text-left text-xs transition-colors",
-          focusThreadId === null
-            ? "border-foreground bg-accent text-foreground"
-            : "border-border bg-card text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-        )}
-      >
-        <span className="truncate font-medium">{t.noFocus}</span>
-        {focusThreadId === null && (
-          <Badge variant="outline" className="shrink-0 text-[10px]">{t.focusLabel}</Badge>
-        )}
-      </button>
-
-      {ordered.length === 0 ? (
-        <p className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
-          {t.globalBoardEmpty}
-        </p>
-      ) : (
-        <div className="flex max-h-[28rem] flex-col gap-1.5 overflow-y-auto pr-0.5">
-          {ordered.map((thread, idx) => {
-            const focused = thread.id === focusThreadId
-            const blocked = thread.display_status === "blocked" || thread.blocked
-            const running = thread.display_status === "running" || thread.status === "running"
-            return (
-              <div
-                key={thread.id}
-                className={cn(
-                  "group relative flex flex-col gap-1.5 rounded-md border p-2.5 transition-colors",
-                  focused
-                    ? "border-foreground bg-accent/80"
-                    : "border-border bg-card hover:bg-accent/40",
-                )}
-              >
-                <button
-                  type="button"
-                  onClick={() => onSelectFocus(thread.id)}
-                  className="flex flex-col gap-1 text-left focus-visible:outline-none"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-sm font-medium text-foreground">
-                      <span className="mr-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {idx < 9 ? `${idx + 1}` : "·"}
-                      </span>
-                      {thread.title}
-                    </span>
-                    <Badge
-                      variant={blocked ? "destructive" : running ? "default" : "outline"}
-                      className="shrink-0 text-[10px]"
-                    >
-                      {statusText(thread)}
-                    </Badge>
-                  </div>
-                  {thread.latest_preview && (
-                    <p className="line-clamp-2 text-xs text-muted-foreground">
-                      {thread.latest_preview}
-                    </p>
-                  )}
-                </button>
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <span className="text-[11px] text-muted-foreground">
-                    {focused ? t.focusLabel : thread.running_summary ?? ""}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {running && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="h-6 px-2 text-[11px]"
-                        onClick={() => onStopThread(thread.id)}
-                      >
-                        <SquareIcon className="mr-1 size-3" />
-                        {t.stopThread}
-                      </Button>
-                    )}
-                    <Button
-                      asChild
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 px-2 text-[11px]"
-                    >
-                      <Link to={`/threads/${thread.id}`} onClick={() => onOpenThread?.(thread.id)}>
-                        {t.openThread}
-                        <ExternalLinkIcon className="ml-1 size-3" />
-                      </Link>
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
     </div>
   )
 }

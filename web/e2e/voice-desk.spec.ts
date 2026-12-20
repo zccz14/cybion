@@ -20,7 +20,6 @@ async function stubVoiceApi(page: Page, ready = true) {
     ready,
     updated_at: 1,
   }
-  const dispatched: unknown[] = []
   const modelQueries: string[] = []
   const savedPayloads: unknown[] = []
 
@@ -59,38 +58,6 @@ async function stubVoiceApi(page: Page, ready = true) {
       json: {
         settings,
         master_thread: masterThread,
-        threads: [
-          {
-            id: "th-2",
-            title: "终极机器 · 磁盘检查",
-            status: "idle",
-            display_status: "blocked",
-            blocked: true,
-            running_summary: null,
-            latest_preview: "需要确认是否清理 /var/cache 释放 12GB 空间",
-            updated_at: 200,
-          },
-          {
-            id: "th-1",
-            title: "发布 v0.9.17 检查",
-            status: "running",
-            display_status: "running",
-            blocked: false,
-            running_summary: "inference",
-            latest_preview: "正在运行端到端验证与编译检查",
-            updated_at: 300,
-          },
-          {
-            id: "th-3",
-            title: "语音总控台设计评审",
-            status: "idle",
-            display_status: "idle",
-            blocked: false,
-            running_summary: null,
-            latest_preview: "已完成全局常驻控制室设计定稿",
-            updated_at: 100,
-          },
-        ],
       },
     }),
   )
@@ -109,34 +76,6 @@ async function stubVoiceApi(page: Page, ready = true) {
       ),
     }
     return route.fulfill({ json: settings })
-  })
-  await page.route("**/api/voice/utterance", (route) =>
-    route.fulfill({
-      json: {
-        transcript: "继续推进发布",
-        audio_ref: null,
-        media_type: null,
-        decision: {
-          action: "append_input",
-          thread_id: "th-1",
-          title: null,
-          prompt: "继续推进发布",
-          reply: "收到，将在三秒后发给发布检查线程。",
-          confirm_required: false,
-          ambient_reason: null,
-        },
-        sentences: ["收到，将在三秒后发给发布检查线程。"],
-        dispatched: false,
-        dispatched_thread_id: null,
-        target_thread_title: "发布 v0.9.17 检查",
-      },
-    }),
-  )
-  await page.route("**/api/voice/dispatch", (route) => {
-    dispatched.push(route.request().postDataJSON())
-    return route.fulfill({
-      json: { ok: true, action: "append_input", thread_id: "th-1", title: "发布 v0.9.17 检查" },
-    })
   })
   await page.route("**/api/voice/interrupt", (route) =>
     route.fulfill({ json: { ok: true, cancelled: true, master_thread_id: settings.master_thread_id } }),
@@ -175,27 +114,24 @@ async function stubVoiceApi(page: Page, ready = true) {
       json: { model, voices },
     })
   })
-  return { dispatched, modelQueries, savedPayloads, getMasterResetCount: () => masterResetCount }
+  return { modelQueries, savedPayloads, getMasterResetCount: () => masterResetCount }
 }
 
-test("desktop control room renders two-column layout, undo window, and ambient collapse", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 })
-  const { dispatched } = await stubVoiceApi(page, true)
+test("minimalist walkie-talkie renders single-column controls without chat log, text input, or focus thread board", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await stubVoiceApi(page, true)
   await page.goto("/e2e/voice-desk.html")
 
   await expect(page.locator('[data-slot="voice-level-meter"]')).toBeVisible()
-  await expect(page.locator('[data-slot="voice-thread-board"]')).toBeVisible()
-  await expect(page.locator('[data-slot="voice-ambient-bar"]')).toContainText("已静默忽略 1 条环境语音")
+  await expect(page.locator('[data-slot="voice-mic-toggle"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-master-thread-bar"]')).toBeVisible()
+  await expect(page.locator('[data-slot="voice-master-open"]')).toBeVisible()
 
-  await page.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("继续推进发布")
-  await page.getByRole("button", { name: "发送" }).click()
-  const pendingBar = page.locator('[data-slot="voice-pending-bar"]')
-  await expect(pendingBar).toBeVisible()
-  await expect(pendingBar).toContainText("发布 v0.9.17 检查")
-
-  await pendingBar.getByRole("button", { name: "撤销" }).click()
-  await expect(pendingBar).toBeHidden()
-  expect(dispatched.length).toBe(0)
+  // Legacy focus thread board, ambient bar, undo bar, and quick text input must be completely absent
+  await expect(page.locator('[data-slot="voice-thread-board"]')).toHaveCount(0)
+  await expect(page.locator('[data-slot="voice-ambient-bar"]')).toHaveCount(0)
+  await expect(page.locator('[data-slot="voice-pending-bar"]')).toHaveCount(0)
+  await expect(page.locator('[data-slot="voice-desk"] input[type="text"], [data-slot="voice-desk"] textarea')).toHaveCount(0)
 })
 
 test("settings dialog uses filtered searchable TTS picker, reasoning effort select, and auto-selects matching voice", async ({ page }) => {
@@ -240,23 +176,10 @@ test("settings dialog uses filtered searchable TTS picker, reasoning effort sele
   })
 })
 
-test("mobile layout renders blind-ops view and opens monitor drawer", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 })
-  await stubVoiceApi(page, true)
-  await page.goto("/e2e/voice-desk.html")
-
-  await expect(page.locator('[data-slot="voice-level-meter"]')).toBeVisible()
-
-  await page.getByRole("button", { name: /线程板/ }).click()
-  const dialog = page.getByRole("dialog")
-  await expect(dialog).toBeVisible()
-  await expect(dialog).toContainText("终极机器 · 磁盘检查")
-})
-
-test("global Voice Desk replaces hosted header pill, opens modal, persists across page navigation, and supports /voice redirect", async ({ page }) => {
+test("global Voice Desk replaces hosted header pill, opens modal, persists across page navigation, and jumps cleanly to master thread", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubWorkspace(page, { language: "zh", theme: "light" })
-  const { savedPayloads } = await stubVoiceApi(page, true)
+  const { savedPayloads, getMasterResetCount } = await stubVoiceApi(page, true)
 
   let sseRequests = 0
   await page.route("**/api/voice/events", (route) => {
@@ -278,49 +201,58 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists acros
   await expect(page.locator('a[href="#/voice"]')).toHaveCount(0)
   // Idle economy invariant: before opening modal or enabling always-on, SSE is not opened
   expect(sseRequests).toBe(0)
+
   // Open global modal from header
   await headerTrigger.click()
   const modal = page.locator('[data-slot="voice-desk-modal"]')
   await expect(modal).toBeVisible()
+  await expect(modal.locator('[data-slot="voice-master-thread-bar"]')).toContainText("语音总控")
+  await expect(modal.locator("input, textarea")).toHaveCount(0)
 
   // Enable always-on background persistence
   const alwaysOnToggle = modal.locator('[data-slot="voice-always-on-toggle"]')
   await alwaysOnToggle.click()
   await expect(alwaysOnToggle).toHaveAttribute("aria-pressed", "true")
 
-  // Switch to inline settings tab (no nested dialog) and update reasoning effort
+  // Switch to inline settings tab (no nested dialog), update reasoning effort, and verify backchannel filler toggle
   await modal.locator('[data-slot="voice-tab-settings"]').click()
   await expect(modal.locator('[data-slot="voice-settings-panel"]')).toBeVisible()
+  const fillersCard = modal.locator('[data-slot="voice-fillers-setting"]')
+  await expect(fillersCard).toBeVisible()
+  const fillersToggle = modal.locator('[data-slot="voice-fillers-toggle"]')
+  await expect(fillersToggle).toHaveAttribute("aria-pressed", "true")
+  await fillersToggle.click()
+  await expect(fillersToggle).toHaveAttribute("aria-pressed", "false")
+  await expect(fillersCard).toContainText("已关闭")
+
   await modal.locator("#voice-effort-select").click()
   await page.getByRole("option", { name: /medium/ }).click()
   await modal.getByRole("button", { name: "保存并启用" }).click()
   await expect(modal.locator('[data-slot="voice-desk"]')).toBeVisible()
   expect(savedPayloads.at(-1)).toMatchObject({ router_reasoning_effort: "medium" })
 
-  // Send a quick command inside the modal so timeline has state
-  await modal.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("继续推进发布")
-  await modal.getByRole("button", { name: "发送" }).click()
-  await expect(modal.locator('[data-slot="voice-pending-bar"]')).toBeVisible()
-  await modal.locator('[data-slot="voice-pending-bar"]').getByRole("button", { name: "撤销" }).click()
+  // Reset master thread starts a fresh session
+  await modal.locator('[data-slot="voice-master-reset"]').click()
+  await expect.poll(() => getMasterResetCount()).toBe(1)
 
-  // Close modal and navigate across multiple pages; runtime stays alive without remounting
+  // Close modal and navigate across multiple pages; always-on state persists without remounting
   await page.keyboard.press("Escape")
   await expect(modal).toBeHidden()
-  await expect(headerTrigger).toBeVisible()
-
   await page.goto("/#/notes")
   await expect(headerTrigger).toBeVisible()
   await page.goto("/#/configuration")
   await expect(headerTrigger).toBeVisible()
 
-  // Reopen modal from another route: previous spoken timeline is still intact
   await headerTrigger.click()
   await expect(modal).toBeVisible()
-  await expect(modal).toContainText("收到，将在三秒后发给发布检查线程。")
   await expect(modal.locator('[data-slot="voice-always-on-toggle"]')).toHaveAttribute("aria-pressed", "true")
 
+  // Clicking "进入主线程" navigates to the master thread and closes the modal automatically
+  await modal.locator('[data-slot="voice-master-open"]').click()
+  await expect(modal).toBeHidden()
+  await expect(page).toHaveURL(/#\/threads\/th-master-2$/)
+
   // Legacy #/voice URL redirects to /threads and opens the global modal
-  await page.keyboard.press("Escape")
   await page.goto("/#/voice")
   await expect(page).toHaveURL(/#\/threads$/)
   await expect(modal).toBeVisible()
@@ -332,6 +264,8 @@ test("global Voice Desk modal stays inside viewport with clickable close button 
     [{ width: 390, height: 844 }, true],
     [{ width: 375, height: 667 }, true],
   ] as const) {
+    await page.unrouteAll({ behavior: "ignoreErrors" })
+    await page.goto("about:blank")
     await page.setViewportSize(vp)
     await stubWorkspace(page, { language: "zh", theme: "dark" })
     await stubVoiceApi(page, ready)
@@ -345,6 +279,9 @@ test("global Voice Desk modal stays inside viewport with clickable close button 
     await expect(modal).toBeVisible()
     if (!ready) {
       await expect(page.locator('[data-slot="voice-setup-card"]')).toBeVisible()
+    } else {
+      await expect(modal.locator('[data-slot="voice-level-meter"]')).toBeVisible()
+      await expect(modal.locator('[data-slot="voice-master-thread-bar"]')).toBeVisible()
     }
 
     const modalBox = await modal.boundingBox()
@@ -372,82 +309,4 @@ test("global Voice Desk modal stays inside viewport with clickable close button 
     await closeBtn.click()
     await expect(modal).toBeHidden()
   }
-})
-
-test("global Voice Desk streams Voice Master Thread turns, resets session, and exposes local backchannel filler cache toggle", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await stubWorkspace(page, { language: "zh", theme: "light" })
-  const { getMasterResetCount } = await stubVoiceApi(page, true)
-
-  await page.route("**/api/voice/utterance", (route) =>
-    route.fulfill({
-      json: {
-        transcript: "帮我检查生产状态",
-        audio_ref: null,
-        media_type: null,
-        decision: {
-          action: "master_thread",
-          thread_id: "th-master-1",
-          title: "语音总控",
-          prompt: "帮我检查生产状态",
-          reply: "",
-          confirm_required: false,
-          ambient_reason: null,
-        },
-        sentences: [],
-        dispatched: true,
-        dispatched_thread_id: "th-master-1",
-        target_thread_title: "语音总控",
-        master_thread_id: "th-master-1",
-        turn_record_idx: 101,
-        streaming: true,
-      },
-    }),
-  )
-
-  const sseBody = [
-    'event: ready\ndata: {"connected":true,"ts":1}\n\n',
-    'event: master_sentence\ndata: {"id":"ms-1","event_type":"master_sentence","priority":"P1","thread_id":"th-master-1","thread_title":"语音总控","turn_id":"101","blocked":false,"summary":"正在帮你查看生产状态。","sentences":["正在帮你查看生产状态。"],"created_at":2}\n\n',
-    'event: master_sentence\ndata: {"id":"ms-2","event_type":"master_sentence","priority":"P1","thread_id":"th-master-1","thread_title":"语音总控","turn_id":"101","blocked":false,"summary":"目前全部节点运行正常。","sentences":["目前全部节点运行正常。"],"created_at":3}\n\n',
-    'event: master_done\ndata: {"id":"md-1","event_type":"master_done","priority":"P1","thread_id":"th-master-1","thread_title":"语音总控","turn_id":"101","blocked":false,"summary":"正在帮你查看生产状态。目前全部节点运行正常。","sentences":[],"created_at":4}\n\n',
-  ].join("")
-  let sentStream = false
-  await page.route("**/api/voice/events", (route) => {
-    const body = sentStream ? 'event: ready\ndata: {"connected":true,"ts":1}\n\n' : sseBody
-    sentStream = true
-    return route.fulfill({
-      status: 200,
-      contentType: "text/event-stream",
-      body,
-    })
-  })
-
-  await page.goto("/#/threads")
-  await page.locator('[data-slot="voice-header-trigger"]').click()
-  const modal = page.locator('[data-slot="voice-desk-modal"]')
-  await expect(modal).toBeVisible()
-
-  const masterBar = modal.locator('[data-slot="voice-master-thread-bar"]')
-  await expect(masterBar).toBeVisible()
-  await expect(masterBar).toContainText("语音总控")
-
-  // Submit a silent command and verify streaming sentences populate the master thread bubble
-  await modal.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("帮我检查生产状态")
-  await modal.getByRole("button", { name: "发送" }).click()
-  await expect(modal).toContainText("正在帮你查看生产状态。")
-  await expect(modal).toContainText("目前全部节点运行正常。")
-
-  // Reset master thread starts a fresh session
-  await modal.locator('[data-slot="voice-master-reset"]').click()
-  await expect.poll(() => getMasterResetCount()).toBe(1)
-
-  // Settings tab exposes local backchannel fillers toggle and cache status
-  await modal.locator('[data-slot="voice-tab-settings"]').click()
-  const fillersCard = modal.locator('[data-slot="voice-fillers-setting"]')
-  await expect(fillersCard).toBeVisible()
-  const fillersToggle = modal.locator('[data-slot="voice-fillers-toggle"]')
-  await expect(fillersToggle).toHaveAttribute("aria-pressed", "true")
-  await fillersToggle.click()
-  await expect(fillersToggle).toHaveAttribute("aria-pressed", "false")
-  await expect(fillersCard).toContainText("已关闭")
 })
