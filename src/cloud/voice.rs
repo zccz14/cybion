@@ -57,6 +57,7 @@ pub(super) struct DeskHub {
     subscribers: std::sync::Mutex<SubscriberMap>,
     master_threads: std::sync::Mutex<HashMap<String, String>>,
     streamed_turns: std::sync::Mutex<HashMap<String, i64>>,
+    pub(super) sessions: super::voice_session::ThreadVoiceHub,
 }
 
 impl DeskHub {
@@ -66,6 +67,7 @@ impl DeskHub {
             subscribers: std::sync::Mutex::new(HashMap::new()),
             master_threads: std::sync::Mutex::new(HashMap::new()),
             streamed_turns: std::sync::Mutex::new(HashMap::new()),
+            sessions: super::voice_session::ThreadVoiceHub::new(),
         }
     }
 
@@ -367,7 +369,7 @@ pub(super) fn sync_master_thread_with_preset(
     Ok(())
 }
 
-fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, ApiError> {
+pub(super) fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, ApiError> {
     let stored = load_stored_settings(connection)?;
     let voice_preset = load_voice_preset(connection)?;
     let norm_configured = upstreams::has_account(connection)?;
@@ -1606,7 +1608,7 @@ pub(super) async fn utterance(
     }))
 }
 
-fn build_voice_input_payload(
+pub(super) fn build_voice_input_payload(
     prompt: &str,
     audio_ref: Option<&str>,
     media_type: Option<&str>,
@@ -1666,7 +1668,7 @@ pub(super) fn audio_format_from_media_type(media_type: &str) -> String {
     }
 }
 
-fn build_audio_decision_state(bytes: &[u8], media_type: &str) -> Value {
+pub(super) fn build_audio_decision_state(bytes: &[u8], media_type: &str) -> Value {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let format = audio_format_from_media_type(media_type);
@@ -1737,7 +1739,7 @@ pub(super) fn parse_filler_decision_bucket(body: &Value) -> &'static str {
     bucket
 }
 
-async fn collect_parallel_filler_bucket(
+pub(super) async fn collect_parallel_filler_bucket(
     mut handle: tokio::task::JoinHandle<&'static str>,
 ) -> &'static str {
     match tokio::time::timeout(Duration::from_millis(FILLER_DECISION_GRACE_MS), &mut handle).await {
@@ -1750,7 +1752,7 @@ async fn collect_parallel_filler_bucket(
     }
 }
 
-async fn decide_voice_filler(
+pub(super) async fn decide_voice_filler(
     state: &AppState,
     upstream: &Upstream,
     model: &str,
@@ -1852,11 +1854,15 @@ async fn lightweight_responses_text(
 /// Desk clients as soon as each clause completes instead of waiting for the full
 /// turn to settle.
 pub(super) struct StreamEmitter {
+    state: AppState,
+    user: User,
     hub: Arc<DeskHub>,
     user_id: String,
     thread_id: String,
     thread_title: String,
     turn_record_id: i64,
+    emit_desk: bool,
+    emit_session: bool,
     buffer: String,
     in_code_fence: bool,
 }
@@ -1864,22 +1870,27 @@ pub(super) struct StreamEmitter {
 impl StreamEmitter {
     pub(super) fn maybe_new(
         state: &AppState,
-        user_id: &str,
+        user: &User,
         thread_id: &str,
         thread_title: &str,
         input_record_id: Option<i64>,
     ) -> Option<Self> {
-        if !state.voice.has_subscribers(user_id)
-            || !state.voice.is_master_thread(user_id, thread_id)
-        {
+        let emit_desk = state.voice.has_subscribers(&user.id)
+            && state.voice.is_master_thread(&user.id, thread_id);
+        let emit_session = state.voice.sessions.has_subscribers(&user.id, thread_id);
+        if !emit_desk && !emit_session {
             return None;
         }
         Some(Self {
+            state: state.clone(),
+            user: user.clone(),
             hub: Arc::clone(&state.voice),
-            user_id: user_id.to_owned(),
+            user_id: user.id.clone(),
             thread_id: thread_id.to_owned(),
             thread_title: thread_title.to_owned(),
             turn_record_id: input_record_id.unwrap_or(0),
+            emit_desk,
+            emit_session,
             buffer: String::new(),
             in_code_fence: false,
         })
@@ -1893,21 +1904,32 @@ impl StreamEmitter {
             crate::responses::ResponseEvent::OutputItemAdded(item) => {
                 if let Some(tool_label) = tool_call_label(item) {
                     self.flush();
-                    self.hub.publish(
-                        &self.user_id,
-                        VoiceEvent {
-                            id: Uuid::new_v4().to_string(),
-                            event_type: "master_status".to_owned(),
-                            priority: "P2".to_owned(),
-                            thread_id: Some(self.thread_id.clone()),
-                            thread_title: self.thread_title.clone(),
-                            turn_id: Some(self.turn_record_id.to_string()),
-                            blocked: false,
-                            summary: format!("tool:{tool_label}"),
-                            sentences: Vec::new(),
-                            created_at: now(),
-                        },
-                    );
+                    let turn_id = self.turn_record_id.to_string();
+                    if self.emit_desk {
+                        self.hub.publish(
+                            &self.user_id,
+                            VoiceEvent {
+                                id: Uuid::new_v4().to_string(),
+                                event_type: "master_status".to_owned(),
+                                priority: "P2".to_owned(),
+                                thread_id: Some(self.thread_id.clone()),
+                                thread_title: self.thread_title.clone(),
+                                turn_id: Some(turn_id.clone()),
+                                blocked: false,
+                                summary: format!("tool:{tool_label}"),
+                                sentences: Vec::new(),
+                                created_at: now(),
+                            },
+                        );
+                    }
+                    if self.emit_session {
+                        super::voice_session::push_tool_working(
+                            &self.state,
+                            &self.user,
+                            &self.thread_id,
+                            &turn_id,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1975,23 +1997,35 @@ impl StreamEmitter {
     }
 
     fn emit_sentence(&self, sentence: String) {
-        self.hub
-            .mark_turn_streamed(&self.user_id, &self.thread_id, self.turn_record_id);
-        self.hub.publish(
-            &self.user_id,
-            VoiceEvent {
-                id: Uuid::new_v4().to_string(),
-                event_type: "master_sentence".to_owned(),
-                priority: "P1".to_owned(),
-                thread_id: Some(self.thread_id.clone()),
-                thread_title: self.thread_title.clone(),
-                turn_id: Some(self.turn_record_id.to_string()),
-                blocked: false,
-                summary: sentence.clone(),
-                sentences: vec![sentence],
-                created_at: now(),
-            },
-        );
+        let turn_id = self.turn_record_id.to_string();
+        if self.emit_desk {
+            self.hub
+                .mark_turn_streamed(&self.user_id, &self.thread_id, self.turn_record_id);
+            self.hub.publish(
+                &self.user_id,
+                VoiceEvent {
+                    id: Uuid::new_v4().to_string(),
+                    event_type: "master_sentence".to_owned(),
+                    priority: "P1".to_owned(),
+                    thread_id: Some(self.thread_id.clone()),
+                    thread_title: self.thread_title.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    blocked: false,
+                    summary: sentence.clone(),
+                    sentences: vec![sentence.clone()],
+                    created_at: now(),
+                },
+            );
+        }
+        if self.emit_session {
+            super::voice_session::push_stream_sentence(
+                &self.state,
+                &self.user,
+                &self.thread_id,
+                &turn_id,
+                sentence,
+            );
+        }
     }
 }
 
@@ -2056,6 +2090,9 @@ pub(super) async fn on_thread_settled(
     thread: &ThreadView,
     output: &str,
 ) {
+    if state.voice.sessions.has_subscribers(&user.id, &thread.id) {
+        super::voice_session::on_thread_settled(state, user, thread, output);
+    }
     if !state.voice.has_subscribers(&user.id) {
         return;
     }
@@ -2117,6 +2154,9 @@ pub(super) async fn on_thread_failed(
     thread: &ThreadView,
     error_message: &str,
 ) {
+    if state.voice.sessions.has_subscribers(&user.id, &thread.id) {
+        super::voice_session::on_thread_failed(state, user, thread, error_message);
+    }
     if !state.voice.has_subscribers(&user.id) {
         return;
     }

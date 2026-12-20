@@ -61,6 +61,7 @@ mod traffic;
 mod upstreams;
 mod user_databases;
 mod voice;
+mod voice_session;
 mod worker_onboarding;
 mod worker_protocol;
 mod worker_sharing;
@@ -1486,6 +1487,18 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/threads/{id}/compact", post(thread_controls::compact))
         .route("/api/threads/{id}/title", post(generate_thread_title))
+        .route(
+            "/api/threads/{id}/voice/events",
+            get(voice_session::thread_events),
+        )
+        .route(
+            "/api/threads/{id}/voice/utterance",
+            post(voice_session::thread_utterance).layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route(
+            "/api/threads/{id}/voice/interrupt",
+            post(voice_session::thread_interrupt),
+        )
         .route("/api/insights", get(insights))
         .route("/api/objects/{id}", get(read_audio_object))
         .route("/api/history", get(history::list))
@@ -11078,7 +11091,7 @@ async fn consume_response_events(
     let mut voice_emitter = match (&thread, audit) {
         (Some(thread), Some(spec)) => voice::StreamEmitter::maybe_new(
             state,
-            &spec.user.id,
+            &spec.user,
             &thread.id,
             &thread.title,
             spec.input_record_id,

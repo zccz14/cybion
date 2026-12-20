@@ -28,6 +28,26 @@ import "@zccz14/cybion-components/styles.css"
 | `renderRecord` | 用宿主自己的记录渲染替换默认卡片 |
 | `readOnly` | 只读浏览，不渲染输入区 |
 
+## 嵌入语音助手（黑盒双工）
+
+如果只需要把 Cybion 语音助手整体嵌入第三方界面，使用 `CybionVoiceAssistant`（或无头钩子 `useCybionVoice`）。STT、并行垫音决策（decision model）、垫音缓存与音频合成、流式切句、并发 TTS 与打断取消全部封装在 Cybion 内部；外部只需绑定已有 `threadId`，或省略 `threadId` 让首通电话自动用内置 `voice` 预设创建线程即可持续对话：
+
+```tsx
+import { CybionThreadProvider, CybionVoiceAssistant } from "@zccz14/cybion-components"
+import "@zccz14/cybion-components/styles.css"
+
+<CybionThreadProvider baseUrl="https://cybion.ntnl.io" getToken={getToken} language="zh">
+  <CybionVoiceAssistant />
+</CybionThreadProvider>
+```
+
+需要自定义外观时，直接调用无头钩子 `useCybionVoice({ threadId, title, preset, onThreadCreated, onStateChange, onTranscript })`，拿到 `state` / `active` / `muted` / `outputMuted` / `levels` / `lastTranscript` 与 `start()` / `stop()` / `toggleMute()` / `toggleOutputMute()` / `interrupt()` / `sendText(text)`。
+
+| 导出 | Props / 返回 |
+| --- | --- |
+| `CybionVoiceAssistant` | `threadId?: string \| null` · `title?: string` · `preset?: string`（默认 `"voice"`）· `onThreadCreated?: (thread: Thread) => void` · `onStateChange?: (state: VoiceAssistantState) => void` · `onTranscript?: (entry: VoiceAssistantTranscript) => void` · `className?: string` |
+| `useCybionVoice(options?)` | `threadId` · `state` · `active` · `connected` · `muted` · `outputMuted` · `levels` · `lastTranscript` · `error` · `start()` · `stop()` · `toggleCall()` · `toggleMute()` · `toggleOutputMute()` · `interrupt()` · `sendText(text)` |
+
 ## 公开面
 
 两个入口：`@zccz14/cybion-components`（组件与钩子）、`@zccz14/cybion-components/styles.css`（样式表）。`/logic` 是纯解析与格式化的子路径，测试用；`/internal` 是**本仓库内部**入口，不是契约。

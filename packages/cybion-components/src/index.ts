@@ -76,3 +76,10 @@ export { formatBytes } from "./lib/format"
 export { formatRelativeTime, formatStatsDuration, formattedTime } from "./lib/time"
 export { useNowSeconds } from "./hooks/use-now"
 export { cn, errorMessage } from "./lib/utils"
+
+// Full-duplex black-box voice assistant: bind an existing Thread or auto-create one.
+export { CybionVoiceAssistant } from "./components/voice-assistant"
+export { useCybionVoice } from "./hooks/use-cybion-voice"
+export type { CybionVoiceAssistantProps } from "./components/voice-assistant"
+export type { CybionVoiceSession, UseCybionVoiceOptions } from "./hooks/use-cybion-voice"
+export type { VoiceAssistantState, VoiceAssistantTranscript } from "./lib/voice-session"
