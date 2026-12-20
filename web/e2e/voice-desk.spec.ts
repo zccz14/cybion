@@ -15,6 +15,7 @@ async function stubVoiceApi(page: Page, ready = true) {
     presence_mode: "solo",
     wake_words: ["Cybion", "赛比翁"],
     input_mode: "vad",
+    master_thread_id: ready ? "th-master-1" : null,
     norm_configured: true,
     ready,
     updated_at: 1,
@@ -23,10 +24,41 @@ async function stubVoiceApi(page: Page, ready = true) {
   const modelQueries: string[] = []
   const savedPayloads: unknown[] = []
 
+  let masterThread = ready
+    ? {
+        id: "th-master-1",
+        title: "语音总控",
+        status: "idle",
+        display_status: "idle",
+        blocked: false,
+        running_summary: null,
+        latest_preview: "你好，我是语音总控主线程。",
+        updated_at: 400,
+      }
+    : null
+  let masterResetCount = 0
+
+  await page.route("**/api/voice/master/reset", (route) => {
+    masterResetCount += 1
+    masterThread = {
+      id: `th-master-${masterResetCount + 1}`,
+      title: "语音总控",
+      status: "idle",
+      display_status: "idle",
+      blocked: false,
+      running_summary: null,
+      latest_preview: "",
+      updated_at: 500 + masterResetCount,
+    }
+    settings = { ...settings, master_thread_id: masterThread.id }
+    return route.fulfill({ json: { master_thread: masterThread, settings } })
+  })
+
   await page.route("**/api/voice/state", (route) =>
     route.fulfill({
       json: {
         settings,
+        master_thread: masterThread,
         threads: [
           {
             id: "th-2",
@@ -140,7 +172,7 @@ async function stubVoiceApi(page: Page, ready = true) {
       json: { model, voices },
     })
   })
-  return { dispatched, modelQueries, savedPayloads }
+  return { dispatched, modelQueries, savedPayloads, getMasterResetCount: () => masterResetCount }
 }
 
 test("desktop control room renders two-column layout, undo window, and ambient collapse", async ({ page }) => {
@@ -318,4 +350,82 @@ test("global Voice Desk modal never overflows html on desktop or mobile", async 
     await page.keyboard.press("Escape")
     await expect(page.locator('[data-slot="voice-desk-modal"]')).toBeHidden()
   }
+})
+
+test("global Voice Desk streams Voice Master Thread turns, resets session, and exposes local backchannel filler cache toggle", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await stubWorkspace(page, { language: "zh", theme: "light" })
+  const { getMasterResetCount } = await stubVoiceApi(page, true)
+
+  await page.route("**/api/voice/utterance", (route) =>
+    route.fulfill({
+      json: {
+        transcript: "帮我检查生产状态",
+        audio_ref: null,
+        media_type: null,
+        decision: {
+          action: "master_thread",
+          thread_id: "th-master-1",
+          title: "语音总控",
+          prompt: "帮我检查生产状态",
+          reply: "",
+          confirm_required: false,
+          ambient_reason: null,
+        },
+        sentences: [],
+        dispatched: true,
+        dispatched_thread_id: "th-master-1",
+        target_thread_title: "语音总控",
+        master_thread_id: "th-master-1",
+        turn_record_idx: 101,
+        streaming: true,
+      },
+    }),
+  )
+
+  const sseBody = [
+    'event: ready\ndata: {"connected":true,"ts":1}\n\n',
+    'event: master_sentence\ndata: {"id":"ms-1","event_type":"master_sentence","priority":"P1","thread_id":"th-master-1","thread_title":"语音总控","turn_id":"101","blocked":false,"summary":"正在帮你查看生产状态。","sentences":["正在帮你查看生产状态。"],"created_at":2}\n\n',
+    'event: master_sentence\ndata: {"id":"ms-2","event_type":"master_sentence","priority":"P1","thread_id":"th-master-1","thread_title":"语音总控","turn_id":"101","blocked":false,"summary":"目前全部节点运行正常。","sentences":["目前全部节点运行正常。"],"created_at":3}\n\n',
+    'event: master_done\ndata: {"id":"md-1","event_type":"master_done","priority":"P1","thread_id":"th-master-1","thread_title":"语音总控","turn_id":"101","blocked":false,"summary":"正在帮你查看生产状态。目前全部节点运行正常。","sentences":[],"created_at":4}\n\n',
+  ].join("")
+  let sentStream = false
+  await page.route("**/api/voice/events", (route) => {
+    const body = sentStream ? 'event: ready\ndata: {"connected":true,"ts":1}\n\n' : sseBody
+    sentStream = true
+    return route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body,
+    })
+  })
+
+  await page.goto("/#/threads")
+  await page.locator('[data-slot="voice-header-trigger"]').click()
+  const modal = page.locator('[data-slot="voice-desk-modal"]')
+  await expect(modal).toBeVisible()
+
+  const masterBar = modal.locator('[data-slot="voice-master-thread-bar"]')
+  await expect(masterBar).toBeVisible()
+  await expect(masterBar).toContainText("语音总控")
+
+  // Submit a silent command and verify streaming sentences populate the master thread bubble
+  await modal.getByPlaceholder("不方便开口？直接输入一句话并回车…").fill("帮我检查生产状态")
+  await modal.getByRole("button", { name: "发送" }).click()
+  await expect(modal).toContainText("正在帮你查看生产状态。")
+  await expect(modal).toContainText("目前全部节点运行正常。")
+
+  // Reset master thread starts a fresh session
+  await modal.locator('[data-slot="voice-master-reset"]').click()
+  await expect.poll(() => getMasterResetCount()).toBe(1)
+
+  // Settings tab exposes local backchannel fillers toggle and cache status
+  await modal.locator('[data-slot="voice-tab-settings"]').click()
+  const fillersCard = modal.locator('[data-slot="voice-fillers-setting"]')
+  await expect(fillersCard).toBeVisible()
+  const fillersToggle = modal.locator('[data-slot="voice-fillers-toggle"]')
+  await expect(fillersToggle).toHaveAttribute("aria-pressed", "true")
+  await fillersToggle.click()
+  await expect(fillersToggle).toHaveAttribute("aria-pressed", "false")
+  await expect(fillersCard).toContainText("已关闭")
 })

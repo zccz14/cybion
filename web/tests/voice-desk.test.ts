@@ -202,3 +202,90 @@ test("global Voice Desk mounts in AppShell headerSlot, preserves /voice redirect
   assert.match(panels, /VOICE_REASONING_EFFORTS/)
   assert.match(panels, /export function VoiceSettingsPanel/)
 })
+
+import {
+  allFillerEntries,
+  clearMemoryFillerCacheForTests,
+  fillerCacheKey,
+  pickCachedFiller,
+  setCachedFillerBlob,
+  warmVoiceFillers,
+} from "../src/lib/voice-fillers.ts"
+
+test("SNR VAD gate closes speech segment after 8 silent frames (400ms)", () => {
+  let state = createSnrGateState()
+  for (let i = 0; i < 3; i += 1) {
+    state = stepSnrGate(state, 0.05, { playbackActive: false, presenceMode: "solo" }).next
+  }
+  assert.equal(state.speaking, true)
+
+  let lastEvent: string = "none"
+  for (let i = 0; i < 7; i += 1) {
+    const step = stepSnrGate(state, 0.005, { playbackActive: false, presenceMode: "solo" })
+    state = step.next
+    lastEvent = step.event
+  }
+  assert.equal(lastEvent, "none")
+  assert.equal(state.speaking, true)
+
+  const eighth = stepSnrGate(state, 0.005, { playbackActive: false, presenceMode: "solo" })
+  assert.equal(eighth.event, "speech_end")
+  assert.equal(eighth.next.speaking, false)
+})
+
+test("backchannel filler engine caches by voice profile, avoids repeats, and warms missing phrases only", async () => {
+  clearMemoryFillerCacheForTests()
+  const profileA = { ttsModel: "edge-tts", ttsVoice: "zh-CN-XiaoyiNeural", language: "zh" as const }
+  const profileB = { ttsModel: "edge-tts", ttsVoice: "zh-CN-YunxiNeural", language: "zh" as const }
+
+  assert.notEqual(fillerCacheKey(profileA, "嗯嗯。"), fillerCacheKey(profileB, "嗯嗯。"))
+  assert.equal(pickCachedFiller(profileA, "ack", null), null)
+
+  // Pre-seed two ack phrases on profile A and ensure no consecutive repeat
+  const blob1 = new Blob([new Uint8Array([1, 2, 3])], { type: "audio/wav" })
+  const blob2 = new Blob([new Uint8Array([4, 5, 6])], { type: "audio/wav" })
+  setCachedFillerBlob(profileA, "嗯嗯。", blob1)
+  setCachedFillerBlob(profileA, "让我想想。", blob2)
+
+  // Profile B must not see Profile A's cache
+  assert.equal(pickCachedFiller(profileB, "ack", null), null)
+
+  const picked1 = pickCachedFiller(profileA, "ack", "嗯嗯。", () => 0)
+  assert.equal(picked1?.phrase, "让我想想。")
+  const picked2 = pickCachedFiller(profileA, "ack", "让我想想。", () => 0)
+  assert.equal(picked2?.phrase, "嗯嗯。")
+
+  // warmVoiceFillers fetches only missing phrases for profile A
+  const fetched: string[] = []
+  const progressLog: { ready: number; total: number; warming: boolean }[] = []
+  const controller = new AbortController()
+  await warmVoiceFillers(
+    profileA,
+    async (phrase) => {
+      fetched.push(phrase)
+      return new Blob([new Uint8Array([9, 9])], { type: "audio/wav" })
+    },
+    (p) => progressLog.push(p),
+    controller.signal,
+  )
+
+  const total = allFillerEntries("zh").length
+  assert.equal(fetched.length, total - 2)
+  assert.equal(fetched.includes("嗯嗯。"), false)
+  assert.equal(fetched.includes("让我想想。"), false)
+  assert.deepEqual(progressLog.at(-1), { ready: total, total, warming: false })
+
+  // Second warm run hits memory cache with zero extra fetches
+  fetched.length = 0
+  await warmVoiceFillers(
+    profileA,
+    async (phrase) => {
+      fetched.push(phrase)
+      return new Blob([new Uint8Array([9])], { type: "audio/wav" })
+    },
+    () => {},
+    controller.signal,
+  )
+  assert.equal(fetched.length, 0)
+  clearMemoryFillerCacheForTests()
+})

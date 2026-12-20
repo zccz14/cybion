@@ -345,3 +345,188 @@ async fn voice_settings_reject_invalid_reasoning_effort_and_forward_effort_to_re
     assert_eq!(captured[0]["reasoning"]["effort"], json!("none"));
     assert_eq!(captured[1]["reasoning"]["effort"], json!("low"));
 }
+
+#[tokio::test]
+async fn voice_stream_emitter_splits_live_sentences_skips_code_blocks_and_reports_tools() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "voice-stream-user").unwrap();
+    state.voice.set_master_thread(&user.id, "master-1");
+    let (mut rx, _guard) = state.voice.subscribe(&user.id);
+
+    let mut emitter =
+        voice::StreamEmitter::maybe_new(&state, &user.id, "master-1", "语音总控", Some(42))
+            .expect("subscribed master thread must create stream emitter");
+
+    // Non-master thread gets no emitter
+    assert!(
+        voice::StreamEmitter::maybe_new(&state, &user.id, "other-thread", "Other", Some(43))
+            .is_none()
+    );
+
+    emitter.on_event(&crate::responses::ResponseEvent::OutputTextDelta {
+        delta: "版本 v0.9.18 已经构建完成。接下来".to_owned(),
+        item_id: None,
+        content_index: None,
+    });
+    let first = rx.recv().await.unwrap();
+    assert_eq!(first.event_type, "master_sentence");
+    assert_eq!(first.turn_id.as_deref(), Some("42"));
+    assert_eq!(first.sentences, vec!["版本 v0.9.18 已经构建完成。"]);
+
+    // Code block content is ignored while trailing prose is flushed
+    emitter.on_event(&crate::responses::ResponseEvent::OutputTextDelta {
+        delta: "看代码\n```rust\nfn secret() {}\n```\n测试全过了！".to_owned(),
+        item_id: None,
+        content_index: None,
+    });
+    let second = rx.recv().await.unwrap();
+    assert_eq!(second.event_type, "master_sentence");
+    assert_eq!(second.sentences, vec!["接下来看代码"]);
+    let third = rx.recv().await.unwrap();
+    assert_eq!(third.event_type, "master_sentence");
+    assert_eq!(third.sentences, vec!["测试全过了！"]);
+
+    // Tool call emits master_status
+    emitter.on_event(&crate::responses::ResponseEvent::OutputItemAdded(
+        crate::responses::ResponseItem::FunctionCall(crate::responses::FunctionCall {
+            id: None,
+            name: "create_thread".to_owned(),
+            call_id: "call-1".to_owned(),
+            arguments: "{}".to_owned(),
+            namespace: None,
+            encrypted_function_args: None,
+            extra: Default::default(),
+        }),
+    ));
+    let status = rx.recv().await.unwrap();
+    assert_eq!(status.event_type, "master_status");
+    assert_eq!(status.summary, "tool:create_thread");
+
+    // Trailing fragment flushed on completion
+    emitter.on_event(&crate::responses::ResponseEvent::OutputTextDelta {
+        delta: "已派发子线程处理".to_owned(),
+        item_id: None,
+        content_index: None,
+    });
+    emitter.flush();
+    let tail = rx.recv().await.unwrap();
+    assert_eq!(tail.event_type, "master_sentence");
+    assert_eq!(tail.sentences, vec!["已派发子线程处理"]);
+}
+
+#[tokio::test]
+async fn voice_master_thread_lifecycle_reset_and_briefing_context_memory() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "voice-master-lifecycle").unwrap();
+    insert_upstream_with_key(&state, &user, "norm", "http://127.0.0.1:9/v1", "sk-test").await;
+
+    // 1. Reset creates a brand-new persistent master thread and persists master_thread_id
+    let first = voice::reset_master_thread(
+        State(state.clone()),
+        identity(&user),
+        Some(Json(voice::ResetMasterThreadInput {
+            language: Some("zh".to_owned()),
+        })),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(first.master_thread.title, "语音总控");
+    assert_eq!(
+        first.settings.master_thread_id.as_deref(),
+        Some(first.master_thread.id.as_str())
+    );
+
+    // desk_state returns the master thread summary
+    let desk = voice::desk_state(State(state.clone()), identity(&user))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        desk.master_thread.as_ref().map(|t| t.id.as_str()),
+        Some(first.master_thread.id.as_str())
+    );
+
+    // 2. Updating router_model & reasoning_effort syncs onto the master thread
+    let _ = voice::update_settings(
+        State(state.clone()),
+        identity(&user),
+        Json(voice::UpdateVoiceSettingsInput {
+            stt_model: None,
+            tts_model: None,
+            tts_voice: None,
+            router_model: Some("deepseek-flash".to_owned()),
+            router_reasoning_effort: Some("low".to_owned()),
+            presence_mode: None,
+            wake_words: None,
+            input_mode: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let synced = read_thread_for(&state, &user, first.master_thread.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(synced.model, "deepseek-flash");
+    assert_eq!(synced.reasoning_effort, "low");
+
+    // 3. Master thread settlement emits master_done (with fallback sentences if unstreamed)
+    let (mut rx, _guard) = state.voice.subscribe(&user.id);
+    voice::on_thread_settled(&state, &user, &synced, "好的，一切正常。").await;
+    let done = rx.recv().await.unwrap();
+    assert_eq!(done.event_type, "master_done");
+    assert_eq!(done.sentences, vec!["好的，一切正常。"]);
+
+    // 4. Non-master thread settlement emits briefing AND appends folded context to master thread
+    let worker_thread = create_thread_for(
+        &state,
+        &user,
+        serde_json::from_value(json!({ "title": "后台构建任务" })).unwrap(),
+        ThreadOrigin::Web,
+    )
+    .await
+    .unwrap();
+    voice::on_thread_settled(
+        &state,
+        &user,
+        &worker_thread,
+        "构建全部成功，共 42 个测试通过。",
+    )
+    .await;
+    let briefing = rx.recv().await.unwrap();
+    assert_eq!(briefing.event_type, "briefing");
+    assert_eq!(briefing.thread_title, "后台构建任务");
+
+    let master_history = history_for(&state, &user, first.master_thread.id.clone(), 0)
+        .await
+        .unwrap();
+    assert!(
+        master_history.iter().any(|rec| {
+            rec.kind == "activity"
+                && rec.payload["type"] == "context"
+                && rec.payload["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("后台构建任务") && c.contains("语音简报已播报"))
+        }),
+        "master thread must retain folded briefing memory"
+    );
+
+    // 5. Resetting again creates a fresh master thread while keeping old master thread intact
+    let second = voice::reset_master_thread(
+        State(state.clone()),
+        identity(&user),
+        Some(Json(voice::ResetMasterThreadInput {
+            language: Some("en".to_owned()),
+        })),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_ne!(second.master_thread.id, first.master_thread.id);
+    assert_eq!(second.master_thread.title, "Voice Desk");
+    assert!(
+        read_thread_for(&state, &user, first.master_thread.id)
+            .await
+            .is_ok()
+    );
+}

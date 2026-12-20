@@ -28,6 +28,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@zccz14/cybion-components/internal"
+import type { FillerProgress } from "@/lib/voice-fillers"
 import {
   filterVoiceOptions,
   sortVoiceThreads,
@@ -539,6 +540,9 @@ type VoiceConfigCatalogProps = {
   ttsError?: string | null
   chatError?: string | null
   voicesError?: string | null
+  fillersEnabled?: boolean
+  onFillersEnabledChange?: (enabled: boolean) => void
+  fillerProgress?: FillerProgress
 }
 
 function VoiceConfigFields({
@@ -557,6 +561,9 @@ function VoiceConfigFields({
   ttsError,
   chatError,
   voicesError,
+  fillersEnabled,
+  onFillersEnabledChange,
+  fillerProgress,
   onTestVoice,
   testingVoice,
 }: VoiceConfigCatalogProps & {
@@ -742,6 +749,41 @@ function VoiceConfigFields({
           <p className="text-xs text-muted-foreground">{t.wakeWordsHint}</p>
         </div>
       </div>
+
+      {onFillersEnabledChange && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/20 px-3 py-2.5"
+          data-slot="voice-fillers-setting"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-medium">{t.fillersLabel}</span>
+              <Badge variant={fillersEnabled ? "secondary" : "outline"} className="font-mono text-[10px]">
+                {!fillersEnabled
+                  ? t.fillersDisabled
+                  : fillerProgress?.warming
+                    ? t.fillersWarming
+                        .replace("{ready}", String(fillerProgress.ready))
+                        .replace("{total}", String(fillerProgress.total))
+                    : t.fillersCached
+                        .replace("{ready}", String(fillerProgress?.ready ?? 0))
+                        .replace("{total}", String(fillerProgress?.total ?? 0))}
+              </Badge>
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">{t.fillersHint}</p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant={fillersEnabled ? "secondary" : "outline"}
+            aria-pressed={Boolean(fillersEnabled)}
+            onClick={() => onFillersEnabledChange(!fillersEnabled)}
+            data-slot="voice-fillers-toggle"
+          >
+            {fillersEnabled ? "ON" : "OFF"}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
