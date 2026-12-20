@@ -28,6 +28,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@zccz14/cybion-components/internal"
 import type { FillerProgress } from "@/lib/voice-fillers"
 import {
+  DEFAULT_FILLER_DECISION_MODEL,
   filterVoiceOptions,
   voiceCopy,
   type DeskMeterState,
@@ -46,9 +47,11 @@ export type VoiceSettingsDraft = {
   router_model: string
   router_reasoning_effort: VoiceReasoningEffort
   wake_words: string[]
+  filler_decision_model: string
 }
 
 const DEFAULT_MODEL_SENTINEL = "__account_default__"
+const DECISION_OFF_SENTINEL = "__decision_off__"
 
 function meterBarHeights(state: DeskMeterState, levels: readonly number[]): number[] {
   const count = 24
@@ -378,15 +381,18 @@ type VoiceConfigCatalogProps = {
   sttModels: readonly string[]
   ttsModels: readonly string[]
   chatModels: readonly string[]
+  decisionModels: readonly string[]
   voices: readonly VoiceOption[]
   voicesModel: string
   loadingStt: boolean
   loadingTts: boolean
   loadingChat: boolean
+  loadingDecision: boolean
   loadingVoices: boolean
   sttError?: string | null
   ttsError?: string | null
   chatError?: string | null
+  decisionError?: string | null
   voicesError?: string | null
   fillersEnabled?: boolean
   onFillersEnabledChange?: (enabled: boolean) => void
@@ -400,14 +406,17 @@ function VoiceConfigFields({
   sttModels,
   ttsModels,
   chatModels,
+  decisionModels,
   voices,
   loadingStt,
   loadingTts,
   loadingChat,
+  loadingDecision,
   loadingVoices,
   sttError,
   ttsError,
   chatError,
+  decisionError,
   voicesError,
   fillersEnabled,
   onFillersEnabledChange,
@@ -443,6 +452,15 @@ function VoiceConfigFields({
     ],
     [chatModels, t.useDefaultModel],
   )
+  const decisionOptions = useMemo<SelectableVoiceOption[]>(() => {
+    const merged = decisionModels.includes(DEFAULT_FILLER_DECISION_MODEL)
+      ? [...decisionModels]
+      : [DEFAULT_FILLER_DECISION_MODEL, ...decisionModels]
+    return [
+      { value: DECISION_OFF_SENTINEL, label: t.fillerDecisionOff },
+      ...merged.map((model) => ({ value: model, label: model })),
+    ]
+  }, [decisionModels, t.fillerDecisionOff])
 
   return (
     <div className="grid gap-4">
@@ -598,40 +616,67 @@ function VoiceConfigFields({
         </div>
       </div>
 
-      {onFillersEnabledChange && (
-        <div
-          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/20 px-3 py-2.5"
-          data-slot="voice-fillers-setting"
-        >
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-medium">{t.fillersLabel}</span>
-              <Badge variant={fillersEnabled ? "secondary" : "outline"} className="font-mono text-[10px]">
-                {!fillersEnabled
-                  ? t.fillersDisabled
-                  : fillerProgress?.warming
-                    ? t.fillersWarming
-                        .replace("{ready}", String(fillerProgress.ready))
-                        .replace("{total}", String(fillerProgress.total))
-                    : t.fillersCached
-                        .replace("{ready}", String(fillerProgress?.ready ?? 0))
-                        .replace("{total}", String(fillerProgress?.total ?? 0))}
-              </Badge>
+      <div
+        className="flex flex-col gap-3 rounded-md border border-border bg-muted/20 px-3 py-2.5"
+        data-slot="voice-fillers-setting"
+      >
+        {onFillersEnabledChange && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium">{t.fillersLabel}</span>
+                <Badge variant={fillersEnabled ? "secondary" : "outline"} className="font-mono text-[10px]">
+                  {!fillersEnabled
+                    ? t.fillersDisabled
+                    : fillerProgress?.warming
+                      ? t.fillersWarming
+                          .replace("{ready}", String(fillerProgress.ready))
+                          .replace("{total}", String(fillerProgress.total))
+                      : t.fillersCached
+                          .replace("{ready}", String(fillerProgress?.ready ?? 0))
+                          .replace("{total}", String(fillerProgress?.total ?? 0))}
+                </Badge>
+              </div>
+              <p className="mt-0.5 text-xs text-muted-foreground">{t.fillersHint}</p>
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">{t.fillersHint}</p>
+            <Button
+              type="button"
+              size="sm"
+              variant={fillersEnabled ? "secondary" : "outline"}
+              aria-pressed={Boolean(fillersEnabled)}
+              onClick={() => onFillersEnabledChange(!fillersEnabled)}
+              data-slot="voice-fillers-toggle"
+            >
+              {fillersEnabled ? "ON" : "OFF"}
+            </Button>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant={fillersEnabled ? "secondary" : "outline"}
-            aria-pressed={Boolean(fillersEnabled)}
-            onClick={() => onFillersEnabledChange(!fillersEnabled)}
-            data-slot="voice-fillers-toggle"
-          >
-            {fillersEnabled ? "ON" : "OFF"}
-          </Button>
+        )}
+
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <Label htmlFor="voice-filler-decision-select">{t.fillerDecisionModel}</Label>
+          <VoiceSearchSelect
+            id="voice-filler-decision-select"
+            ariaLabel={t.fillerDecisionModel}
+            value={draft.filler_decision_model || DECISION_OFF_SENTINEL}
+            options={decisionOptions}
+            placeholder={t.fillerDecisionOff}
+            searchPlaceholder={t.searchModelPlaceholder}
+            emptyHint={t.noModelsAvailable}
+            loadingLabel={t.loadingModels}
+            loading={loadingDecision}
+            error={decisionError ? `${t.catalogLoadFailed}: ${decisionError}` : null}
+            customLabelTemplate={t.useCustomValue}
+            searchEmptyLabel={t.searchEmpty}
+            onChange={(value) =>
+              onChange({
+                ...draft,
+                filler_decision_model: value === DECISION_OFF_SENTINEL ? "" : value,
+              })
+            }
+          />
+          <p className="text-xs text-muted-foreground">{t.fillerDecisionModelHint}</p>
         </div>
-      )}
+      </div>
     </div>
   )
 }
@@ -667,6 +712,7 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
     router_model: settings.router_model,
     router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
+    filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
   useEffect(() => {
@@ -767,6 +813,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
     router_model: settings.router_model,
     router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
+    filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
   // Only initialize draft when the dialog opens (false -> true), so background
@@ -780,6 +827,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
         router_model: settings.router_model,
         router_reasoning_effort: settings.router_reasoning_effort ?? "none",
         wake_words: settings.wake_words,
+        filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
       })
     }
     wasOpenRef.current = open
@@ -862,6 +910,7 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
     router_model: settings.router_model,
     router_reasoning_effort: settings.router_reasoning_effort ?? "none",
     wake_words: settings.wake_words,
+    filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
   useEffect(() => {
@@ -873,6 +922,7 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
         router_model: settings.router_model,
         router_reasoning_effort: settings.router_reasoning_effort ?? "none",
         wake_words: settings.wake_words,
+        filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
       })
     }
     wasActiveRef.current = active

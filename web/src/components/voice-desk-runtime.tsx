@@ -21,6 +21,7 @@ import {
 } from "@/lib/voice-audio"
 import {
   allFillerEntries,
+  fillerCategoryForBucket,
   pickCachedFiller,
   readFillersEnabled,
   warmVoiceFillers,
@@ -164,7 +165,6 @@ export function useVoiceDeskRuntime(
   const suppressedTurnIdsRef = useRef<Set<string>>(new Set())
   const pendingInterruptRef = useRef<InterruptedPlaybackContext | null>(null)
   const utteranceQueueRef = useRef<Array<{ audio: Blob; meta?: VoiceSegmentMeta }>>([])
-  const ackFillerTimerRef = useRef<number | null>(null)
   const briefingCooldownUntilRef = useRef<number>(0)
   const lastFillerByCategoryRef = useRef<Record<string, string | null>>({})
   const lastFillerAtRef = useRef<number>(0)
@@ -175,13 +175,6 @@ export function useVoiceDeskRuntime(
       playerRef.current = new SentenceSpeechPlayer()
     }
     return playerRef.current
-  }, [])
-
-  const clearAckFillerTimer = useCallback(() => {
-    if (ackFillerTimerRef.current !== null) {
-      window.clearTimeout(ackFillerTimerRef.current)
-      ackFillerTimerRef.current = null
-    }
   }, [])
 
   const notifyServerInterrupt = useCallback(() => {
@@ -271,6 +264,13 @@ export function useVoiceDeskRuntime(
     staleTime: 5 * 60_000,
     retry: false,
   })
+  const decisionCatalog = useQuery({
+    queryKey: ["voice-models", "decision", sessionId],
+    queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models?kind=decision", { signal }),
+    enabled: catalogNeeded,
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
   const voicesCatalog = useQuery({
     queryKey: ["voice-voices", activeTtsModel, sessionId],
     queryFn: ({ signal }) =>
@@ -286,9 +286,11 @@ export function useVoiceDeskRuntime(
   const sttModels = useMemo(() => flattenCatalog(sttCatalog.data), [sttCatalog.data])
   const ttsModels = useMemo(() => flattenCatalog(ttsCatalog.data), [ttsCatalog.data])
   const chatModels = useMemo(() => flattenCatalog(chatCatalog.data), [chatCatalog.data])
+  const decisionModels = useMemo(() => flattenCatalog(decisionCatalog.data), [decisionCatalog.data])
   const sttError = catalogErrorMessage(sttCatalog.data, sttCatalog.error)
   const ttsError = catalogErrorMessage(ttsCatalog.data, ttsCatalog.error)
   const chatError = catalogErrorMessage(chatCatalog.data, chatCatalog.error)
+  const decisionError = catalogErrorMessage(decisionCatalog.data, decisionCatalog.error)
   const voices = voicesCatalog.data?.voices ?? []
   const voicesModel = voicesCatalog.data?.model ?? ""
   const voicesError = voicesCatalog.error ? errorMessage(voicesCatalog.error) : null
@@ -423,7 +425,6 @@ export function useVoiceDeskRuntime(
       const { decision } = result
 
       if (decision.action === "resume_playback") {
-        clearAckFillerTimer()
         pendingInterruptRef.current = null
         if (playerRef.current?.hasSuspendedPlayback()) {
           playerRef.current.resumeSuspended()
@@ -432,7 +433,6 @@ export function useVoiceDeskRuntime(
       }
 
       if (decision.action === "ignore_ambient") {
-        clearAckFillerTimer()
         if (pendingInterruptRef.current && playerRef.current?.hasSuspendedPlayback()) {
           pendingInterruptRef.current = null
           playerRef.current.resumeSuspended()
@@ -456,6 +456,12 @@ export function useVoiceDeskRuntime(
         suppressedTurnIdsRef.current.delete(turnKey)
         setMasterRunning(Boolean(result.streaming))
         setMasterToolStatus(null)
+        if (result.streaming && !userSpeakingRef.current && !speakingRef.current) {
+          const fillerCategory = fillerCategoryForBucket(result.filler_bucket)
+          if (fillerCategory) {
+            playCachedFiller(fillerCategory, { minGapMs: 3_000 })
+          }
+        }
         if (result.sentences.length > 0 && !result.streaming) {
           void speakNow(result.sentences)
         }
@@ -467,7 +473,7 @@ export function useVoiceDeskRuntime(
         void speakNow(result.sentences)
       }
     },
-    [clearAckFillerTimer, queryClient, sessionId, speakNow],
+    [playCachedFiller, queryClient, sessionId, speakNow],
   )
 
   const submitUtterance = useCallback(
@@ -491,16 +497,6 @@ export function useVoiceDeskRuntime(
           const interruptSnap = pendingInterruptRef.current
           const wasInterrupting = Boolean(item.meta?.wasInterrupting || interruptSnap)
 
-          clearAckFillerTimer()
-          if (!wasInterrupting && (effectivePresence === "solo" || inHotWindow)) {
-            ackFillerTimerRef.current = window.setTimeout(() => {
-              ackFillerTimerRef.current = null
-              if (processingRef.current && !userSpeakingRef.current && !speakingRef.current) {
-                playCachedFiller("ack", { minGapMs: 3_500 })
-              }
-            }, 350)
-          }
-
           const form = new FormData()
           const ext = item.audio.type.includes("wav") ? "wav" : "webm"
           form.append("audio", item.audio, `recording.${ext}`)
@@ -517,7 +513,6 @@ export function useVoiceDeskRuntime(
           form.append("hot_window_active", inHotWindow ? "true" : "false")
           form.append("language", language)
           const result = await requestForm<UtteranceResponse>("/api/voice/utterance", form)
-          clearAckFillerTimer()
           briefingCooldownUntilRef.current = Date.now() + 1_200
           handleUtteranceResult(result)
           if (utteranceQueueRef.current.length > 0) {
@@ -525,7 +520,6 @@ export function useVoiceDeskRuntime(
           }
         }
       } catch (error) {
-        clearAckFillerTimer()
         const msg = errorMessage(error)
         if (/ASR_RESPONSE_HAVE_NO_WORDS|NO_SPEECH|AUDIO_TOO_SHORT|NO_WORDS/i.test(msg)) {
           pendingInterruptRef.current = null
@@ -540,7 +534,7 @@ export function useVoiceDeskRuntime(
         setProcessing(false)
       }
     },
-    [clearAckFillerTimer, ensurePlayer, handleUtteranceResult, language, playCachedFiller, requestForm],
+    [ensurePlayer, handleUtteranceResult, language, requestForm],
   )
 
   const handleServerEvent = useCallback(
@@ -738,11 +732,10 @@ export function useVoiceDeskRuntime(
 
   useEffect(() => {
     return () => {
-      clearAckFillerTimer()
       captureRef.current?.stop()
       playerRef.current?.stop()
     }
-  }, [clearAckFillerTimer])
+  }, [])
 
   const toggleMic = useCallback(async () => {
     if (micActive) {
@@ -758,7 +751,6 @@ export function useVoiceDeskRuntime(
       onLevels: (bars) => setLevels(bars),
       onSpeechStart: ({ duringPlayback }) => {
         userSpeakingRef.current = true
-        clearAckFillerTimer()
         if (duringPlayback || speakingRef.current) {
           const snapshot = ensurePlayer().duckAndPause()
           if (snapshot.spokenText || snapshot.unspokenText || snapshot.hasSuspendedAudio) {
@@ -802,22 +794,20 @@ export function useVoiceDeskRuntime(
           : t.micDenied
       setErrorBanner(msg)
     }
-  }, [clearAckFillerTimer, ensurePlayer, inputMode, micActive, muted, notifyServerInterrupt, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
+  }, [ensurePlayer, inputMode, micActive, muted, notifyServerInterrupt, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
 
   const handleSkipSpeech = useCallback(() => {
-    clearAckFillerTimer()
     pendingInterruptRef.current = null
     suppressActiveMasterTurn()
     notifyServerInterrupt()
     playerRef.current?.stop()
     setSpeaking(false)
-  }, [clearAckFillerTimer, notifyServerInterrupt, suppressActiveMasterTurn])
+  }, [notifyServerInterrupt, suppressActiveMasterTurn])
 
   const startPttHold = useCallback(() => {
     if (!micActive || muted) return
     ensurePlayer().unlock()
     userSpeakingRef.current = true
-    clearAckFillerTimer()
     if (speakingRef.current) {
       const snapshot = ensurePlayer().duckAndPause()
       if (snapshot.spokenText || snapshot.unspokenText || snapshot.hasSuspendedAudio) {
@@ -829,7 +819,7 @@ export function useVoiceDeskRuntime(
     notifyServerInterrupt()
     setPttHolding(true)
     captureRef.current?.startManualHold()
-  }, [clearAckFillerTimer, ensurePlayer, micActive, muted, notifyServerInterrupt, suppressActiveMasterTurn])
+  }, [ensurePlayer, micActive, muted, notifyServerInterrupt, suppressActiveMasterTurn])
 
   const stopPttHold = useCallback(() => {
     if (!pttHolding) return
@@ -893,6 +883,7 @@ export function useVoiceDeskRuntime(
         router_model: draft.router_model,
         router_reasoning_effort: draft.router_reasoning_effort,
         wake_words: draft.wake_words,
+        filler_decision_model: draft.filler_decision_model,
       })
     },
     [saveSettingsMutation],
@@ -977,12 +968,15 @@ export function useVoiceDeskRuntime(
     sttModels,
     ttsModels,
     chatModels,
+    decisionModels,
     sttLoading: sttCatalog.isLoading || sttCatalog.isFetching,
     ttsLoading: ttsCatalog.isLoading || ttsCatalog.isFetching,
     chatLoading: chatCatalog.isLoading || chatCatalog.isFetching,
+    decisionLoading: decisionCatalog.isLoading || decisionCatalog.isFetching,
     sttError,
     ttsError,
     chatError,
+    decisionError,
     voices,
     voicesModel,
     voicesLoading: voicesCatalog.isLoading || voicesCatalog.isFetching,

@@ -1,6 +1,16 @@
-import type { VoiceLanguage } from "@/lib/voice-desk"
+import type { FillerBucket, VoiceLanguage } from "@/lib/voice-desk"
 
-export type FillerCategory = "ack" | "working" | "briefing" | "alert"
+export type OpeningFillerCategory =
+  | "ack_neutral"
+  | "check_lookup"
+  | "think_analyze"
+  | "execute_action"
+
+export type FillerCategory =
+  | OpeningFillerCategory
+  | "working"
+  | "briefing"
+  | "alert"
 
 export type FillerProfile = {
   ttsModel: string
@@ -20,12 +30,21 @@ const STORE_NAME = "clips"
 
 export const FILLER_PHRASES: Record<VoiceLanguage, Record<FillerCategory, readonly string[]>> = {
   zh: {
-    ack: [
-      "嗯嗯。",
-      "明白你的意思。",
-      "让我想想。",
-      "好的，我看一下。",
-      "收到，稍等。",
+    ack_neutral: [
+      "嗯，收到。",
+      "明白。",
+    ],
+    check_lookup: [
+      "好的，我查一下。",
+      "稍等，我看一眼。",
+    ],
+    think_analyze: [
+      "嗯，我想一下。",
+      "我分析一下。",
+    ],
+    execute_action: [
+      "好的，我来处理。",
+      "收到，这就办。",
     ],
     working: [
       "正在处理，稍等一下。",
@@ -40,12 +59,21 @@ export const FILLER_PHRASES: Record<VoiceLanguage, Record<FillerCategory, readon
     ],
   },
   en: {
-    ack: [
-      "Mm-hmm.",
+    ack_neutral: [
       "Got it.",
+      "Understood.",
+    ],
+    check_lookup: [
+      "Let me check.",
+      "One sec, looking that up.",
+    ],
+    think_analyze: [
       "Let me think.",
-      "Sure, checking now.",
-      "One second.",
+      "Let me look into that.",
+    ],
+    execute_action: [
+      "On it.",
+      "Sure, handling that now.",
     ],
     working: [
       "Working on it.",
@@ -59,6 +87,25 @@ export const FILLER_PHRASES: Record<VoiceLanguage, Record<FillerCategory, readon
       "Heads up, an alert.",
     ],
   },
+}
+
+/**
+ * Maps a server-classified semantic filler bucket onto a local cached phrase
+ * category. Returns null for `"none"` or unrecognized values so greetings and
+ * low-confidence turns stay silent instead of playing a jarring cue.
+ */
+export function fillerCategoryForBucket(
+  bucket: FillerBucket | string | null | undefined,
+): OpeningFillerCategory | null {
+  switch (bucket) {
+    case "ack_neutral":
+    case "check_lookup":
+    case "think_analyze":
+    case "execute_action":
+      return bucket
+    default:
+      return null
+  }
 }
 
 const memoryCache = new Map<string, Blob>()
@@ -87,7 +134,7 @@ export function fillerCacheKey(profile: FillerProfile, phrase: string): string {
 
 export function allFillerEntries(language: VoiceLanguage): { category: FillerCategory; phrase: string }[] {
   const bank = FILLER_PHRASES[language]
-  const orderedCategories: FillerCategory[] = ["ack", "briefing", "alert", "working"]
+  const orderedCategories: FillerCategory[] = ["ack_neutral", "check_lookup", "think_analyze", "execute_action", "briefing", "alert", "working"]
   const entries: { category: FillerCategory; phrase: string }[] = []
   for (const category of orderedCategories) {
     for (const phrase of bank[category]) {

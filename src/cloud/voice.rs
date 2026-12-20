@@ -20,11 +20,17 @@ use super::*;
 
 const AUDIO_SPEECH_SUFFIX: &str = "/audio/speech";
 const AUDIO_VOICES_SUFFIX: &str = "/audio/voices";
+const DECISIONS_SUFFIX: &str = "/decisions";
 const MAX_VOICE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SPEAK_CHARS: usize = 2000;
 const MAX_WAKE_WORDS: usize = 16;
 const DEFAULT_WAKE_WORDS: &[&str] = &["Cybion", "赛比翁"];
 const DEFAULT_ROUTER_REASONING_EFFORT: &str = "none";
+const DEFAULT_FILLER_DECISION_MODEL: &str = "gemini-decision-1";
+const FILLER_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.70;
+const FILLER_DECISION_GRACE_MS: u64 = 200;
+const FILLER_DECISION_AUDIO_TIMEOUT_SECS: u64 = 8;
+const FILLER_DECISION_TEXT_TIMEOUT_MS: u64 = 1500;
 const VOICE_MASTER_CONTEXT_ZH: &str = "你是 Cybion 全局语音总控主线程。用户正戴着耳机与你实时语音对话，你的文字回复会被实时切句并合成为语音播报给用户。\n\
 请严格遵守以下口语规范：\n\
 1. 只输出自然、简练的口语，不要使用 Markdown 标题、表格、代码块、长 URL 或生硬的项目符号；\n\
@@ -209,6 +215,7 @@ pub(super) struct VoiceSettingsView {
     pub(super) wake_words: Vec<String>,
     pub(super) input_mode: String,
     pub(super) master_thread_id: Option<String>,
+    pub(super) filler_decision_model: String,
     pub(super) norm_configured: bool,
     pub(super) ready: bool,
     pub(super) updated_at: i64,
@@ -233,6 +240,8 @@ pub(super) struct UpdateVoiceSettingsInput {
     pub(super) wake_words: Option<Vec<String>>,
     #[serde(default)]
     pub(super) input_mode: Option<String>,
+    #[serde(default)]
+    pub(super) filler_decision_model: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +255,7 @@ struct StoredVoiceSettings {
     wake_words: Vec<String>,
     input_mode: String,
     master_thread_id: String,
+    filler_decision_model: String,
     updated_at: i64,
 }
 
@@ -261,6 +271,7 @@ impl Default for StoredVoiceSettings {
             wake_words: DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
             input_mode: "vad".to_owned(),
             master_thread_id: String::new(),
+            filler_decision_model: DEFAULT_FILLER_DECISION_MODEL.to_owned(),
             updated_at: 0,
         }
     }
@@ -269,7 +280,7 @@ impl Default for StoredVoiceSettings {
 fn load_stored_settings(connection: &Connection) -> Result<StoredVoiceSettings, ApiError> {
     let row = connection
         .query_row(
-            "SELECT stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,updated_at
+            "SELECT stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,filler_decision_model,updated_at
              FROM voice_settings WHERE id=1",
             [],
             |row| {
@@ -292,7 +303,8 @@ fn load_stored_settings(connection: &Connection) -> Result<StoredVoiceSettings, 
                     wake_words,
                     input_mode: row.get(7)?,
                     master_thread_id: row.get(8)?,
-                    updated_at: row.get(9)?,
+                    filler_decision_model: row.get(9)?,
+                    updated_at: row.get(10)?,
                 })
             },
         )
@@ -322,8 +334,8 @@ fn persist_stored_settings(
 ) -> Result<(), ApiError> {
     let wake_json = serde_json::to_string(&current.wake_words).map_err(ApiError::internal)?;
     connection.execute(
-        "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,updated_at)
-         VALUES(1,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO voice_settings(id,stt_model,tts_model,tts_voice,router_model,router_reasoning_effort,presence_mode,wake_words,input_mode,master_thread_id,filler_decision_model,updated_at)
+         VALUES(1,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
            stt_model=excluded.stt_model,
            tts_model=excluded.tts_model,
@@ -334,6 +346,7 @@ fn persist_stored_settings(
            wake_words=excluded.wake_words,
            input_mode=excluded.input_mode,
            master_thread_id=excluded.master_thread_id,
+           filler_decision_model=excluded.filler_decision_model,
            updated_at=excluded.updated_at",
         params![
             current.stt_model,
@@ -345,6 +358,7 @@ fn persist_stored_settings(
             wake_json,
             current.input_mode,
             current.master_thread_id,
+            current.filler_decision_model,
             current.updated_at
         ],
     )?;
@@ -382,6 +396,7 @@ fn build_settings_view(connection: &Connection) -> Result<VoiceSettingsView, Api
         wake_words: stored.wake_words,
         input_mode: stored.input_mode,
         master_thread_id,
+        filler_decision_model: stored.filler_decision_model,
         norm_configured,
         ready,
         updated_at: stored.updated_at,
@@ -478,6 +493,10 @@ pub(super) async fn update_settings(
                 "ptt" => current.input_mode = "ptt".to_owned(),
                 _ => return Err(ApiError::bad_request("input_mode must be vad or ptt")),
             }
+        }
+        if let Some(value) = input.filler_decision_model {
+            current.filler_decision_model =
+                clean_optional_field(value, "filler_decision_model", 160)?;
         }
         current.updated_at = now();
         persist_stored_settings(connection, &current)?;
@@ -881,6 +900,8 @@ pub(super) struct UtteranceView {
     pub(super) master_thread_id: Option<String>,
     pub(super) turn_record_idx: Option<i64>,
     pub(super) streaming: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) filler_bucket: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1345,6 +1366,9 @@ pub(super) async fn utterance(
         ApiError::conflict("no inference endpoint configured: paste a Norm consumer key in Personal settings first")
     })?;
 
+    let filler_model = settings.filler_decision_model.trim().to_owned();
+    let mut parallel_filler_task: Option<tokio::task::JoinHandle<&'static str>> = None;
+
     let (transcript, audio_ref, media_type) = if let Some(bytes) = audio_bytes {
         if settings.effective_stt_model.is_empty() {
             return Err(ApiError::conflict(
@@ -1352,6 +1376,27 @@ pub(super) async fn utterance(
             ));
         }
         let reference = objects::put(&state.data_dir, &bytes)?;
+
+        if !was_interrupting
+            && !filler_model.is_empty()
+            && decision_model_supports_audio(&filler_model)
+        {
+            let decision_state = build_audio_decision_state(&bytes, &audio_media_type);
+            let state_clone = state.clone();
+            let upstream_clone = upstream.clone();
+            let model_clone = filler_model.clone();
+            parallel_filler_task = Some(tokio::spawn(async move {
+                decide_voice_filler(
+                    &state_clone,
+                    &upstream_clone,
+                    &model_clone,
+                    decision_state,
+                    Duration::from_secs(FILLER_DECISION_AUDIO_TIMEOUT_SECS),
+                )
+                .await
+            }));
+        }
+
         let (text, _req_id) = match transcribe_audio(
             &state,
             &upstream,
@@ -1365,6 +1410,9 @@ pub(super) async fn utterance(
         {
             Ok(pair) => pair,
             Err(err) if is_no_speech_asr_error(&err.message) => {
+                if let Some(handle) = parallel_filler_task.take() {
+                    handle.abort();
+                }
                 let action = if was_interrupting {
                     "resume_playback"
                 } else {
@@ -1391,9 +1439,15 @@ pub(super) async fn utterance(
                     master_thread_id: settings.master_thread_id.clone(),
                     turn_record_idx: None,
                     streaming: false,
+                    filler_bucket: None,
                 }));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if let Some(handle) = parallel_filler_task.take() {
+                    handle.abort();
+                }
+                return Err(err);
+            }
         };
         let stt_model = settings.effective_stt_model.clone();
         let ref_for_db = reference.clone();
@@ -1412,6 +1466,9 @@ pub(super) async fn utterance(
     };
 
     if is_empty_or_asr_hallucination(&transcript) {
+        if let Some(handle) = parallel_filler_task.take() {
+            handle.abort();
+        }
         let action = if was_interrupting {
             "resume_playback"
         } else {
@@ -1438,10 +1495,14 @@ pub(super) async fn utterance(
             master_thread_id: settings.master_thread_id.clone(),
             turn_record_idx: None,
             streaming: false,
+            filler_bucket: None,
         }));
     }
 
     if was_interrupting && is_backchannel_continuation(&transcript) {
+        if let Some(handle) = parallel_filler_task.take() {
+            handle.abort();
+        }
         return Ok(Json(UtteranceView {
             transcript,
             audio_ref,
@@ -1463,6 +1524,7 @@ pub(super) async fn utterance(
             master_thread_id: settings.master_thread_id.clone(),
             turn_record_idx: None,
             streaming: false,
+            filler_bucket: None,
         }));
     }
 
@@ -1471,6 +1533,9 @@ pub(super) async fn utterance(
         && !hot_window_active
         && !matches_wake_word(&transcript, &settings.wake_words)
     {
+        if let Some(handle) = parallel_filler_task.take() {
+            handle.abort();
+        }
         return Ok(Json(UtteranceView {
             transcript,
             audio_ref,
@@ -1492,6 +1557,7 @@ pub(super) async fn utterance(
             master_thread_id: settings.master_thread_id.clone(),
             turn_record_idx: None,
             streaming: false,
+            filler_bucket: None,
         }));
     }
 
@@ -1520,13 +1586,45 @@ pub(super) async fn utterance(
 
     let payload =
         build_voice_input_payload(&transcript, audio_ref.as_deref(), media_type.as_deref())?;
-    let req = enqueue_request(
-        state.clone(),
-        identity.user.clone(),
-        master_thread.id.clone(),
-        payload,
-    )
-    .await?;
+
+    let (req_res, filler_bucket) = if let Some(handle) = parallel_filler_task.take() {
+        let req_res = enqueue_request(
+            state.clone(),
+            identity.user.clone(),
+            master_thread.id.clone(),
+            payload,
+        )
+        .await;
+        let bucket = collect_parallel_filler_bucket(handle).await;
+        (req_res, bucket)
+    } else if !was_interrupting && !filler_model.is_empty() {
+        let (req_res, bucket) = tokio::join!(
+            enqueue_request(
+                state.clone(),
+                identity.user.clone(),
+                master_thread.id.clone(),
+                payload,
+            ),
+            decide_voice_filler(
+                &state,
+                &upstream,
+                &filler_model,
+                json!(transcript),
+                Duration::from_millis(FILLER_DECISION_TEXT_TIMEOUT_MS),
+            )
+        );
+        (req_res, bucket)
+    } else {
+        let req_res = enqueue_request(
+            state.clone(),
+            identity.user.clone(),
+            master_thread.id.clone(),
+            payload,
+        )
+        .await;
+        (req_res, "none")
+    };
+    let req = req_res?;
 
     let decision = RouterDecision {
         action: "master_thread".to_owned(),
@@ -1551,6 +1649,7 @@ pub(super) async fn utterance(
         master_thread_id: Some(master_thread.id),
         turn_record_idx: Some(req.record_idx),
         streaming: true,
+        filler_bucket: Some(filler_bucket.to_owned()),
     }))
 }
 
@@ -1584,6 +1683,164 @@ fn build_voice_input_payload(
         }))
     } else {
         Ok(json!({ "role": "user", "content": text }))
+    }
+}
+
+pub(super) fn decision_model_supports_audio(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("gemini-decision") || lower.contains("clef-omni")
+}
+
+pub(super) fn audio_format_from_media_type(media_type: &str) -> String {
+    let base = media_type
+        .split(';')
+        .next()
+        .unwrap_or("audio/wav")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav".to_owned(),
+        "audio/mpeg" | "audio/mp3" => "mp3".to_owned(),
+        "audio/webm" => "webm".to_owned(),
+        "audio/ogg" => "ogg".to_owned(),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "mp4".to_owned(),
+        other => other
+            .split('/')
+            .nth(1)
+            .filter(|sub| !sub.is_empty())
+            .unwrap_or("wav")
+            .to_owned(),
+    }
+}
+
+fn build_audio_decision_state(bytes: &[u8], media_type: &str) -> Value {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let format = audio_format_from_media_type(media_type);
+    // Standard OpenAI/System One `input_audio` part works natively on Norm's
+    // `opencode-go` pool AND bridges automatically to `google-gemini` `/v1beta/decisions`.
+    json!([
+        {
+            "type": "input_audio",
+            "input_audio": {
+                "format": format,
+                "data": encoded,
+            }
+        }
+    ])
+}
+
+fn build_filler_decision_payload(model: &str, decision_state: Value) -> Value {
+    json!({
+        "model": model,
+        "state": decision_state,
+        "questions": {
+            "filler": {
+                "type": "choice",
+                "instructions": "你是语音助手的即时垫音路由器。根据用户刚说完的一句话或语音，决定在主模型开始生成完整回答前，应该播放哪一类极短垫音。",
+                "criteria": {
+                    "none": "纯打招呼、寒暄、道谢、简单确认，不需要垫音（直接等回答）",
+                    "ack_neutral": "补充背景、说明偏好、提供线索或一般陈述，适合极简中性应答（如「收到」「明白」）",
+                    "check_lookup": "需要查询状态、搜索信息、查看日志/文件/数据/天气（如「我查一下」「我看一眼」）",
+                    "think_analyze": "需要分析原因、对比方案、评估风险、推理思考（如「我想一下」「我分析一下」）",
+                    "execute_action": "要求执行具体操作、改代码、合并、发版、删除、创建任务（如「好的，我来处理」「这就办」）"
+                }
+            }
+        }
+    })
+}
+
+pub(super) fn parse_filler_decision_bucket(body: &Value) -> &'static str {
+    let Some(answer) = body
+        .get("answers")
+        .and_then(|answers| answers.get("filler"))
+    else {
+        return "none";
+    };
+    let Some(choice) = answer.get("choice").and_then(Value::as_str) else {
+        return "none";
+    };
+    let bucket = match choice.trim() {
+        "none" => "none",
+        "ack_neutral" => "ack_neutral",
+        "check_lookup" => "check_lookup",
+        "think_analyze" => "think_analyze",
+        "execute_action" => "execute_action",
+        _ => return "none",
+    };
+    let confidence = answer
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            answer
+                .get("probabilities")
+                .and_then(|probs| probs.get(bucket))
+                .and_then(Value::as_f64)
+        })
+        .unwrap_or(0.0);
+    if !confidence.is_finite() || confidence < FILLER_DECISION_CONFIDENCE_THRESHOLD {
+        return "none";
+    }
+    bucket
+}
+
+async fn collect_parallel_filler_bucket(
+    mut handle: tokio::task::JoinHandle<&'static str>,
+) -> &'static str {
+    match tokio::time::timeout(Duration::from_millis(FILLER_DECISION_GRACE_MS), &mut handle).await {
+        Ok(Ok(bucket)) => bucket,
+        Ok(Err(_)) => "none",
+        Err(_) => {
+            handle.abort();
+            "none"
+        }
+    }
+}
+
+async fn decide_voice_filler(
+    state: &AppState,
+    upstream: &Upstream,
+    model: &str,
+    decision_state: Value,
+    timeout: Duration,
+) -> &'static str {
+    let payload = build_filler_decision_payload(model, decision_state);
+    let url = format!(
+        "{}{}",
+        upstream.base_url.trim_end_matches('/'),
+        DECISIONS_SUFFIX
+    );
+    let response = match state
+        .client
+        .post(url)
+        .bearer_auth(upstream.api_key.as_str())
+        .header("originator", CYBION_ORIGINATOR)
+        .header(SESSION_ID_HEADER, Uuid::new_v4().to_string())
+        .json(&payload)
+        .timeout(timeout)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            tracing::debug!(model, error = %error, "voice filler decision request failed; falling back to none");
+            return "none";
+        }
+    };
+    if !response.status().is_success() {
+        tracing::debug!(
+            model,
+            status = response.status().as_u16(),
+            "voice filler decision returned non-success status; falling back to none"
+        );
+        return "none";
+    }
+    match response.json::<Value>().await {
+        Ok(body) => parse_filler_decision_bucket(&body),
+        Err(error) => {
+            tracing::debug!(model, error = %error, "voice filler decision response decode failed; falling back to none");
+            "none"
+        }
     }
 }
 

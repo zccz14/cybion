@@ -5,6 +5,13 @@ export type VoicePriority = "P0" | "P1" | "P2"
 export type DeskMeterState = "idle" | "listening" | "processing" | "speaking" | "muted" | "hot_window"
 export type VoiceReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max"
 export const VOICE_REASONING_EFFORTS: readonly VoiceReasoningEffort[] = ["none", "low", "medium", "high", "xhigh", "max"]
+export type FillerBucket =
+  | "none"
+  | "ack_neutral"
+  | "check_lookup"
+  | "think_analyze"
+  | "execute_action"
+export const DEFAULT_FILLER_DECISION_MODEL = "gemini-decision-1"
 
 export type VoiceSettings = {
   stt_model: string
@@ -18,6 +25,7 @@ export type VoiceSettings = {
   wake_words: string[]
   input_mode: InputMode
   master_thread_id?: string | null
+  filler_decision_model: string
   norm_configured: boolean
   ready: boolean
   updated_at: number
@@ -68,6 +76,7 @@ export type UtteranceResponse = {
   master_thread_id?: string | null
   turn_record_idx?: number | null
   streaming?: boolean
+  filler_bucket?: FillerBucket | null
 }
 
 export type VoiceServerEvent = {
@@ -385,10 +394,13 @@ const copy = {
     masterThreadReset: "New session",
     masterThreadResetting: "Starting…",
     fillersLabel: "Spoken backchannel fillers",
-    fillersHint: "Pre-synthesize short replies locally (e.g. \"Mm-hmm\", \"Let me think\", \"Results are in\") so Voice Desk responds with zero awkward silence.",
+    fillersHint: "Pre-synthesize short intent-matched replies locally and classify each utterance in parallel with STT so greetings stay silent while lookups and actions get natural cues.",
     fillersCached: "Cached {ready}/{total}",
     fillersWarming: "Caching {ready}/{total}…",
     fillersDisabled: "Off",
+    fillerDecisionModel: "Filler decision model",
+    fillerDecisionModelHint: "Runs in parallel with STT (0ms extra wait for Gemini Decision); turn off to stay silent before replies.",
+    fillerDecisionOff: "Off (no opening filler)",
     routerReasoningEffort: "Reasoning effort",
     routerReasoningEffortHint: "Used by Voice Master Thread and spoken briefings. Default is none for lowest latency.",
     effortNone: "none (fastest · no thinking)",
@@ -469,10 +481,13 @@ const copy = {
     masterThreadReset: "新开会话",
     masterThreadResetting: "新建中…",
     fillersLabel: "本地垫音缓存",
-    fillersHint: "按当前音色在本地缓存短回应（如「嗯嗯」「让我想想」「有结果了」），开口后减少等待静默。",
+    fillersHint: "按当前音色在本地缓存语义分桶短回应，并与语音识别并行决策：纯打招呼自动静默，查询、分析与执行任务秒播匹配提示。",
     fillersCached: "已缓存 {ready}/{total}",
     fillersWarming: "缓存中 {ready}/{total}…",
     fillersDisabled: "已关闭",
+    fillerDecisionModel: "垫音决策模型",
+    fillerDecisionModelHint: "与 STT 并行分类（Gemini Decision 零额外等待）；关闭后开口前不再播放开场垫音。",
+    fillerDecisionOff: "关闭（不播开场垫音）",
     routerReasoningEffort: "思考强度",
     routerReasoningEffortHint: "用于语音主线程与口头简报，默认 none 以获得最低首字延迟。",
     effortNone: "none（极速 · 不思考）",
