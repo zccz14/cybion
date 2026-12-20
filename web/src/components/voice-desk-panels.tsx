@@ -234,8 +234,14 @@ function VoiceSearchSelect({
     }
   }
 
+  const selectedDisplay = selectedOption
+    ? selectedOption.note
+      ? `${selectedOption.label} · ${selectedOption.note}`
+      : selectedOption.label
+    : null
+
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex w-full min-w-0 flex-col gap-1">
       <Popover open={open} onOpenChange={handleOpenChange}>
         <PopoverTrigger asChild>
           <Button
@@ -247,18 +253,13 @@ function VoiceSearchSelect({
             aria-expanded={open}
             aria-haspopup="listbox"
             aria-controls={open ? listboxId : undefined}
-            className="w-full justify-between px-2.5 font-normal"
+            title={selectedDisplay ?? undefined}
+            className="w-full min-w-0 max-w-full justify-between overflow-hidden px-2.5 font-normal"
           >
-            <span className={cn("flex min-w-0 items-center gap-2 truncate", !selectedOption && "text-muted-foreground")}>
+            <span className={cn("flex min-w-0 flex-1 items-center gap-2 overflow-hidden", !selectedOption && "text-muted-foreground")}>
               {loading && !selectedOption && <Spinner className="size-3.5 shrink-0" />}
-              <span className="truncate">
-                {selectedOption
-                  ? selectedOption.note
-                    ? `${selectedOption.label} · ${selectedOption.note}`
-                    : selectedOption.label
-                  : loading
-                    ? loadingLabel
-                    : placeholder}
+              <span className="block min-w-0 truncate">
+                {selectedDisplay ?? (loading ? loadingLabel : placeholder)}
               </span>
             </span>
             <span className="ml-2 flex shrink-0 items-center gap-1.5">
@@ -446,7 +447,7 @@ function VoiceConfigFields({
   return (
     <div className="grid gap-4">
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="grid min-w-0 gap-1.5">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <Label htmlFor="voice-stt-select">{t.sttModel}</Label>
           <VoiceSearchSelect
             id="voice-stt-select"
@@ -465,7 +466,7 @@ function VoiceConfigFields({
           />
         </div>
 
-        <div className="grid min-w-0 gap-1.5">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <Label htmlFor="voice-tts-select">{t.ttsModel}</Label>
           <VoiceSearchSelect
             id="voice-tts-select"
@@ -492,14 +493,14 @@ function VoiceConfigFields({
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="grid min-w-0 gap-1.5">
-          <div className="flex min-h-6 items-center justify-between">
-            <Label htmlFor="voice-voice-select">{t.ttsVoice}</Label>
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex min-h-6 min-w-0 items-center justify-between gap-2">
+            <Label htmlFor="voice-voice-select" className="min-w-0 truncate">{t.ttsVoice}</Label>
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              className="h-6 px-2 text-xs"
+              className="h-6 shrink-0 px-2 text-xs"
               disabled={testingVoice || loadingVoices || !draft.tts_model || !draft.tts_voice}
               onClick={onTestVoice}
             >
@@ -524,8 +525,8 @@ function VoiceConfigFields({
           />
         </div>
 
-        <div className="grid min-w-0 gap-1.5">
-          <div className="flex min-h-6 items-center"><Label htmlFor="voice-router-select">{t.routerModel}</Label></div>
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex min-h-6 min-w-0 items-center"><Label htmlFor="voice-router-select" className="min-w-0 truncate">{t.routerModel}</Label></div>
           <VoiceSearchSelect
             id="voice-router-select"
             ariaLabel={t.routerModel}
@@ -547,7 +548,7 @@ function VoiceConfigFields({
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="grid min-w-0 gap-1.5">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <Label htmlFor="voice-effort-select">{t.routerReasoningEffort}</Label>
           <Select
             value={draft.router_reasoning_effort}
@@ -577,7 +578,7 @@ function VoiceConfigFields({
           <p className="text-xs text-muted-foreground">{t.routerReasoningEffortHint}</p>
         </div>
 
-        <div className="grid min-w-0 gap-1.5">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <Label htmlFor="voice-wake-words">{t.wakeWords}</Label>
         <Input
           id="voice-wake-words"
