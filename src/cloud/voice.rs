@@ -32,7 +32,8 @@ const VOICE_MASTER_CONTEXT_ZH: &str = "你是 Cybion 全局语音总控主线程
 3. 你拥有完整的 Cybion 工具和持续多轮记忆：查状态、追问、简短计算直接回答；需要执行耗时任务、改代码或独立调研时，优先用 create_thread 派发后台子线程，并口头告诉用户已经派发；\n\
 4. 你默认开启了工作区总控权限（workspace_control）：你可以用 list_workspace_threads 查看全工作区所有线程、用 read_thread 读取任意线程的最近对话与结果、用 control_thread 对任意非自身线程发消息/继续/停止/调预算、用 wait_for_thread 等待其完成，或用 create_thread(detached: true) 新开独立顶层线程；\n\
 5. 其他后台线程完成、受阻或终极机器告警后，系统会把播报过的简报以折叠上下文写入本线程，用户追问时请直接基于这些记录回答；\n\
-6. 当收到 [语音打断上下文] 时，说明用户在你上一轮播报中途插话：请自然承接用户的插话，不要机械重复用户已经听过的句子；若用户示意继续，则从尚未播出的断点处自然接着说完。";
+6. 当收到 [语音打断上下文] 时，说明用户在你上一轮播报中途插话：请自然承接用户的插话，不要机械重复用户已经听过的句子；若用户示意继续，则从尚未播出的断点处自然接着说完。\n\
+7. 用户的语音已由系统高质量初转写完毕，除非关键专有名词或数字明显听不清导致无法理解，否则直接按转写内容回答，不要重复调用 normai_audio_transcription。";
 const VOICE_MASTER_CONTEXT_EN: &str = "You are Cybion's persistent Voice Desk master Thread. The user is wearing headphones and talking to you in real time; your text output is streamed sentence-by-sentence directly into text-to-speech.\n\
 Follow these spoken rules strictly:\n\
 1. Reply in natural, crisp spoken prose only: zero Markdown headings, tables, code blocks, URLs, or bullet lists.\n\
@@ -40,7 +41,8 @@ Follow these spoken rules strictly:\n\
 3. You have full Cybion tools and multi-turn memory: answer quick questions directly, and delegate heavy or long-running work with create_thread while briefly telling the user.\n\
 4. Workspace control is enabled on this Thread by default: use list_workspace_threads to inspect all workspace Threads, read_thread to read any Thread's recent messages, control_thread to message/continue/stop/top_up any non-self Thread, wait_for_thread to wait on it, or create_thread with detached=true for independent top-level Threads.\n\
 5. Spoken briefings from other Threads and Ultimate Machine alerts are appended here as folded context so you always remember what was just announced.\n\
-6. When a [Voice Interruption Context] note is present, the user stepped in mid-utterance: respond naturally to their interruption without repeating what they already heard, and if they ask you to continue, pick up smoothly from the unspoken remainder.";
+6. When a [Voice Interruption Context] note is present, the user stepped in mid-utterance: respond naturally to their interruption without repeating what they already heard, and if they ask you to continue, pick up smoothly from the unspoken remainder.\n\
+7. User audio is already transcribed on ingress; answer directly from the transcript and only call normai_audio_transcription when an essential proper noun or number is genuinely garbled.";
 
 /// Per-user SSE subscriber hub for Voice Desk.
 type SubscriberMap = HashMap<String, Vec<(u64, mpsc::Sender<VoiceEvent>)>>;
@@ -910,22 +912,29 @@ async fn ensure_master_thread(
         && let Ok(mut existing) = read_thread_for(state, user, existing_id.to_owned()).await
         && existing.archived_at.is_none()
     {
+        let desired_stt = (!settings.effective_stt_model.is_empty())
+            .then(|| settings.effective_stt_model.clone());
         let needs_model_sync = !settings.effective_router_model.is_empty()
             && (existing.model != settings.effective_router_model
                 || existing.reasoning_effort != settings.router_reasoning_effort);
+        let needs_stt_sync =
+            desired_stt.is_some() && existing.audio_transcription_model != desired_stt;
         let needs_wc_sync = !existing.workspace_control;
-        if needs_model_sync || needs_wc_sync {
+        if needs_model_sync || needs_stt_sync || needs_wc_sync {
             let target_model = if settings.effective_router_model.is_empty() {
                 existing.model.clone()
             } else {
                 settings.effective_router_model.clone()
             };
             let target_effort = settings.router_reasoning_effort.clone();
+            let target_stt = desired_stt
+                .clone()
+                .or_else(|| existing.audio_transcription_model.clone());
             let tid = existing.id.clone();
             let _ = user_db(state, user, false, move |connection| {
                 connection.execute(
-                    "UPDATE threads SET model=?, reasoning_effort=?, workspace_control=1, updated_at=? WHERE id=?",
-                    params![&target_model, &target_effort, now(), &tid],
+                    "UPDATE threads SET model=?, reasoning_effort=?, audio_transcription_model=?, workspace_control=1, updated_at=? WHERE id=?",
+                    params![&target_model, &target_effort, &target_stt, now(), &tid],
                 )?;
                 Ok(())
             })
@@ -933,6 +942,9 @@ async fn ensure_master_thread(
             if needs_model_sync {
                 existing.model = settings.effective_router_model.clone();
                 existing.reasoning_effort = settings.router_reasoning_effort.clone();
+            }
+            if needs_stt_sync {
+                existing.audio_transcription_model = desired_stt;
             }
             existing.workspace_control = true;
         }
@@ -949,6 +961,9 @@ async fn ensure_master_thread(
     });
     if !settings.effective_router_model.is_empty() {
         create_body["model"] = json!(settings.effective_router_model);
+    }
+    if !settings.effective_stt_model.is_empty() {
+        create_body["audio_transcription_model"] = json!(settings.effective_stt_model);
     }
     let create_input: CreateThreadInput =
         serde_json::from_value(create_body).map_err(ApiError::internal)?;
@@ -1554,10 +1569,12 @@ fn build_voice_input_payload(
         reference.len() == 64 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
     });
     if let Some(reference) = valid_ref {
+        // The transcript is already cached in `audio_transcripts` under `reference`,
+        // so sending a single `input_audio` part avoids duplicating the user's words
+        // in both the Thread UI and the compiled model prompt while keeping 0 extra STT calls.
         Ok(json!({
             "role": "user",
             "content": [
-                { "type": "input_text", "text": text },
                 {
                     "type": "input_audio",
                     "audio_ref": reference,
