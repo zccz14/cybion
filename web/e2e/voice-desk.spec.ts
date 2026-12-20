@@ -310,3 +310,46 @@ test("global Voice Desk modal stays inside viewport with clickable close button 
     await expect(modal).toBeHidden()
   }
 })
+
+test("Voice Settings 2-column grid truncates long voice names without overlapping adjacent columns", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await stubWorkspace(page, { language: "zh", theme: "dark" })
+  await stubVoiceApi(page, true)
+  await page.route("**/api/voice/events", (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" }),
+  )
+  await page.route("**/api/voice/voices**", (route) =>
+    route.fulfill({
+      json: {
+        model: "qwen3-tts-flash",
+        voices: [
+          {
+            id: "Cherry",
+            name: "Xiaoyi - Chinese (Mainland)",
+            note: "zh-CN · Female · Natural Conversational Expressive",
+          },
+        ],
+      },
+    }),
+  )
+
+  await page.goto("/#/threads")
+  await page.locator('[data-slot="voice-header-trigger"]').click()
+  const modal = page.locator('[data-slot="voice-desk-modal"]')
+  await expect(modal).toBeVisible()
+  await modal.locator('[data-slot="voice-tab-settings"]').click()
+  await expect(modal.locator('[data-slot="voice-settings-panel"]')).toBeVisible()
+  await expect(modal.locator("#voice-voice-select")).toContainText("Xiaoyi - Chinese (Mainland)")
+
+  const modalBox = (await modal.boundingBox())!
+  const voiceBox = (await modal.locator("#voice-voice-select").boundingBox())!
+  const routerBox = (await modal.locator("#voice-router-select").boundingBox())!
+  const testVoiceBtn = modal.getByRole("button", { name: "试听音色" })
+  const testVoiceBox = (await testVoiceBtn.boundingBox())!
+  const routerLabelBox = (await modal.locator('label[for="voice-router-select"]').boundingBox())!
+
+  // Left column controls must never overlap the right column or overflow the modal
+  expect(voiceBox.x + voiceBox.width).toBeLessThanOrEqual(routerBox.x - 4)
+  expect(testVoiceBox.x + testVoiceBox.width).toBeLessThanOrEqual(routerLabelBox.x - 4)
+  expect(routerBox.x + routerBox.width).toBeLessThanOrEqual(modalBox.x + modalBox.width)
+})
