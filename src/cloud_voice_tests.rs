@@ -1790,3 +1790,169 @@ async fn thread_voice_session_blackbox_encapsulates_decision_fillers_tts_and_api
     app_server.abort();
     upstream_server.abort();
 }
+
+#[test]
+fn voice_wake_match_detail_detects_exact_short_false_wake_and_near_miss() {
+    let words = vec!["Cybion".to_owned(), "赛比翁".to_owned()];
+
+    let hit = voice_metrics::evaluate_wake_match("赛比翁帮我查一下今天的日志", &words);
+    assert!(hit.matched);
+    assert_eq!(hit.matched_word.as_deref(), Some("赛比翁"));
+    assert!(hit.remaining_chars > 1);
+    assert!(!hit.near_miss);
+
+    let bare_call = voice_metrics::evaluate_wake_match("赛比翁。", &words);
+    assert!(bare_call.matched);
+    assert_eq!(bare_call.remaining_chars, 0);
+
+    let near_zh = voice_metrics::evaluate_wake_match("赛比昂帮我查一下状态", &words);
+    assert!(!near_zh.matched);
+    assert!(near_zh.near_miss);
+
+    let near_en = voice_metrics::evaluate_wake_match("hey cybian check the build", &words);
+    assert!(!near_en.matched);
+    assert!(near_en.near_miss);
+
+    let unrelated = voice_metrics::evaluate_wake_match("中午我们去吃拉面吧", &words);
+    assert!(!unrelated.matched);
+    assert!(!unrelated.near_miss);
+}
+
+#[test]
+fn voice_filler_decision_detail_separates_low_confidence_model_none_and_ok() {
+    let ok = voice::parse_filler_decision_detail(&json!({
+        "answers": { "filler": { "choice": "check_lookup", "confidence": 0.88 } }
+    }));
+    assert_eq!(ok.outcome, "ok");
+    assert_eq!(ok.bucket, "check_lookup");
+    assert_eq!(ok.confidence, Some(0.88));
+
+    let low = voice::parse_filler_decision_detail(&json!({
+        "answers": { "filler": { "choice": "execute_action", "confidence": 0.52 } }
+    }));
+    assert_eq!(low.outcome, "low_confidence");
+    assert_eq!(low.bucket, "none");
+    assert_eq!(low.raw_choice.as_deref(), Some("execute_action"));
+
+    let model_none = voice::parse_filler_decision_detail(&json!({
+        "answers": { "filler": { "choice": "none", "confidence": 0.95 } }
+    }));
+    assert_eq!(model_none.outcome, "model_none");
+    assert_eq!(model_none.bucket, "none");
+
+    let malformed = voice::parse_filler_decision_detail(&json!({ "answers": {} }));
+    assert_eq!(malformed.outcome, "decode_error");
+    assert_eq!(malformed.bucket, "none");
+}
+
+#[tokio::test]
+async fn voice_metrics_and_telemetry_endpoints_enforce_admin_and_aggregate_funnel() {
+    let (root, state) = test_state();
+    let admin = User {
+        id: "admin-voice-metrics".to_owned(),
+        path: state.data_dir.join("admin-voice-metrics.db"),
+    };
+    let regular = User {
+        id: "user-voice-metrics".to_owned(),
+        path: state.data_dir.join("user-voice-metrics.db"),
+    };
+    assert!(is_admin(&state, &admin.id, true).await.unwrap());
+
+    // Non-admin cannot read cross-tenant metrics.
+    let err = voice_metrics::read_metrics(State(state.clone()), identity(&regular))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+    // Any authenticated user can submit frontend telemetry events.
+    let batch: voice_metrics::TelemetryBatchInput = serde_json::from_value(json!({
+        "events": [
+            { "kind": "wake_funnel", "presence_mode": "shared", "window_state": "cold", "stage": "cold_speech_start" },
+            { "kind": "wake_funnel", "presence_mode": "shared", "window_state": "cold", "stage": "cold_segment_emitted", "voiced_ms": 620, "audio_bytes": 19840 },
+            { "kind": "hot_window", "action": "opened", "chime_status": "played", "remaining_ms": 45000 },
+            { "kind": "hot_window", "action": "cleared_refresh", "chime_status": "none", "remaining_ms": 21000 },
+            { "kind": "filler_playback", "outcome": "played", "bucket": "check_lookup", "turn_id": "10" },
+            { "kind": "filler_playback", "outcome": "preempted_by_reply", "bucket": "think_analyze", "turn_id": "11" },
+            { "kind": "filler_playback", "outcome": "dropped_cache_miss", "bucket": "execute_action", "turn_id": "12" },
+            { "kind": "filler_playback", "outcome": "decision_none", "bucket": "none", "turn_id": "13" }
+        ]
+    }))
+    .unwrap();
+    let resp =
+        voice_metrics::ingest_telemetry(State(state.clone()), identity(&regular), Json(batch))
+            .await
+            .unwrap();
+    assert_eq!(resp.0["accepted"], 8);
+
+    // Record backend STT, decision, and turn latency metrics.
+    state.voice.metrics.record_stt(
+        "desk",
+        "ok",
+        "cold",
+        "gpt-4o-mini-transcribe",
+        16000,
+        3840,
+        12,
+    );
+    state
+        .voice
+        .metrics
+        .record_filler_decision(voice_metrics::FillerDecisionRecord {
+            surface: "desk",
+            branch: "audio_parallel",
+            outcome: "grace_timeout",
+            bucket: "none",
+            model: "gemini-decision-1",
+            raw_choice: None,
+            confidence: None,
+            http_status: None,
+            latency_ms: Some(200),
+            invoked: true,
+        });
+    let started = std::time::Instant::now();
+    state.voice.metrics.record_turn_enqueued(
+        &regular.id,
+        "thread-voice-1",
+        10,
+        "desk",
+        started,
+        started,
+        Some(3840),
+        "check_lookup",
+    );
+    state
+        .voice
+        .metrics
+        .record_turn_first_token(&regular.id, "thread-voice-1", 10);
+    state
+        .voice
+        .metrics
+        .record_turn_first_sentence(&regular.id, "thread-voice-1", 10);
+
+    let Json(snapshot) = voice_metrics::read_metrics(State(state.clone()), identity(&admin))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.filler_decision.total, 1);
+    assert_eq!(snapshot.filler_decision.timeout_count, 1);
+    assert_eq!(snapshot.filler_playback.triggered, 3);
+    assert_eq!(snapshot.filler_playback.played, 1);
+    assert_eq!(snapshot.filler_playback.preempted, 1);
+    assert_eq!(snapshot.filler_playback.dropped, 1);
+    assert_eq!(snapshot.latency.stt_total, 1);
+    assert_eq!(snapshot.latency.stt_ms.max_ms, 3840);
+    assert_eq!(snapshot.latency.ttft_ms.count, 1);
+    assert_eq!(snapshot.latency.ttfs_ms.count, 1);
+    assert_eq!(snapshot.wake.chime_played, 1);
+    assert_eq!(
+        snapshot.wake.hot_window_events.get("cleared_refresh"),
+        Some(&1)
+    );
+
+    // Verify snapshot JSON file persistence works atomically.
+    let snap_file = root.path().join("voice-metrics.json");
+    state.voice.metrics.persist_snapshot_to(&snap_file).unwrap();
+    let parsed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&snap_file).unwrap()).unwrap();
+    assert_eq!(parsed["wake"]["chime_played"], 1);
+    assert_eq!(parsed["latency"]["stt_total"], 1);
+}

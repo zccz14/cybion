@@ -61,6 +61,7 @@ mod traffic;
 mod upstreams;
 mod user_databases;
 mod voice;
+mod voice_metrics;
 mod voice_session;
 mod worker_onboarding;
 mod worker_protocol;
@@ -521,6 +522,10 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
     tokio::spawn(stats::supervise(state.clone()));
     tokio::spawn(machines::supervise(state.clone()));
     tokio::spawn(exe::supervise(state.clone()));
+    tokio::spawn(voice_metrics::VoiceMetrics::persist_periodically(
+        state.voice.clone(),
+        run_dir,
+    ));
     axum::serve(listener, app(state)).await?;
     Ok(())
 }
@@ -1564,6 +1569,11 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/voice/master/reset", post(voice::reset_master_thread))
         .route("/api/voice/interrupt", post(voice::interrupt_master_thread))
+        .route("/api/voice/metrics", get(voice_metrics::read_metrics))
+        .route(
+            "/api/voice/telemetry",
+            post(voice_metrics::ingest_telemetry),
+        )
         .route(
             "/api/integrations/linkit",
             get(linkit_notifications::read)

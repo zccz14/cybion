@@ -49,6 +49,58 @@ const DUCK_FADE_MS = 85
 const RESUME_FADE_MS = 120
 const RESUME_REWIND_SEC = 0.35
 
+export type WakeChimeNote = {
+  freqHz: number
+  startOffsetSec: number
+  durationSec: number
+  peakGain: number
+}
+
+/**
+ * Gentle two-note ascending fifth (D5 -> A5, ~155ms total) played once when
+ * Shared-room mode transitions from cold standby into the 45s hot window.
+ */
+export const WAKE_CHIME_NOTES: readonly WakeChimeNote[] = [
+  { freqHz: 587.33, startOffsetSec: 0, durationSec: 0.075, peakGain: 0.14 },
+  { freqHz: 880.0, startOffsetSec: 0.055, durationSec: 0.1, peakGain: 0.16 },
+]
+
+export function scheduleWakeChime(ctx: AudioContext): boolean {
+  try {
+    if ((ctx.state as string) !== "running") {
+      void ctx.resume().catch(() => {})
+    }
+    const baseTime = ctx.currentTime + 0.005
+    for (const note of WAKE_CHIME_NOTES) {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = "sine"
+      osc.frequency.setValueAtTime(note.freqHz, baseTime + note.startOffsetSec)
+      const startAt = baseTime + note.startOffsetSec
+      const attackAt = startAt + 0.008
+      const endAt = startAt + note.durationSec
+      gain.gain.setValueAtTime(0.0001, startAt)
+      gain.gain.linearRampToValueAtTime(note.peakGain, attackAt)
+      gain.gain.exponentialRampToValueAtTime(0.0001, endAt)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.onended = () => {
+        try {
+          osc.disconnect()
+          gain.disconnect()
+        } catch {
+          // ignore disconnect errors
+        }
+      }
+      osc.start(startAt)
+      osc.stop(endAt + 0.01)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Linear-interpolation downsampler from browser AudioContext rate (typically 44.1/48kHz)
  * to 16kHz mono float samples for crisp, low-overhead STT WAV encoding.
@@ -452,10 +504,13 @@ export class VoiceCaptureEngine {
   }
 }
 
+export type BlobPlaybackOutcome = "played" | "interrupted" | "autoplay_blocked"
+
 type SpeechQueueItem = {
   text: string
   isFiller: boolean
   promise: Promise<Blob>
+  onSettled?: (outcome: BlobPlaybackOutcome) => void
 }
 
 type SuspendedPlayback = {
@@ -619,14 +674,39 @@ export class SentenceSpeechPlayer {
    * onto the active streaming playback queue so subsequent streamed sentences
    * start immediately after it without an extra stop/start gap.
    */
+  /**
+   * Plays a brief, non-intrusive ascending chime when cold mode enters the hot
+   * conversation window. Uses the gesture-unlocked AudioContext directly so it
+   * never disrupts queued speech items.
+   */
+  playWakeChime(): boolean {
+    const ctx = this.ensureAudioContext()
+    if (!ctx) return false
+    return scheduleWakeChime(ctx)
+  }
+
   enqueueBlob(
     blob: Blob,
     onPlayingChange: (playing: boolean) => void,
     onError?: (error: unknown) => void,
+    onSettled?: (outcome: BlobPlaybackOutcome) => void,
   ) {
     this.discardSuspended()
     this.ensureStreamSession(onPlayingChange, onError)
-    this.streamQueue.push({ text: "", isFiller: true, promise: Promise.resolve(blob) })
+    let settled = false
+    const settleOnce = onSettled
+      ? (outcome: BlobPlaybackOutcome) => {
+          if (settled) return
+          settled = true
+          onSettled(outcome)
+        }
+      : undefined
+    this.streamQueue.push({
+      text: "",
+      isFiller: true,
+      promise: Promise.resolve(blob),
+      onSettled: settleOnce,
+    })
     void this.drainStreamQueue()
   }
 
@@ -685,6 +765,13 @@ export class SentenceSpeechPlayer {
     const onPlayingChange = this.streamOnPlayingChange
     const onError = this.streamOnError
     const spokenCopy = [...this.spokenSentences]
+
+    if (currentItem?.isFiller) {
+      currentItem.onSettled?.("interrupted")
+    }
+    for (const queued of remainingQueue) {
+      if (queued.isFiller) queued.onSettled?.("interrupted")
+    }
 
     // Detach active loop without aborting prefetched audio promises so resume is instant.
     this.runToken += 1
@@ -978,13 +1065,25 @@ export class SentenceSpeechPlayer {
         const item = this.streamQueue.shift()!
         this.currentItem = item
         const blob = await item.promise
-        if (this.runToken !== token || controller?.signal.aborted) return
+        if (this.runToken !== token || controller?.signal.aborted) {
+          item.onSettled?.("interrupted")
+          return
+        }
         await this.playBlob(blob, token)
-        if (this.runToken !== token || controller?.signal.aborted) return
+        if (this.runToken !== token || controller?.signal.aborted) {
+          item.onSettled?.("interrupted")
+          return
+        }
+        item.onSettled?.("played")
         if (!item.isFiller && item.text) this.spokenSentences.push(item.text)
         this.currentItem = null
       }
     } catch (error) {
+      if (isAutoplayBlockedError(error)) {
+        this.currentItem?.onSettled?.("autoplay_blocked")
+      } else {
+        this.currentItem?.onSettled?.("interrupted")
+      }
       if (this.runToken === token && !controller?.signal.aborted) {
         this.streamOnError?.(error)
       }
@@ -1008,6 +1107,12 @@ export class SentenceSpeechPlayer {
     this.clearPlaybackSafetyTimer()
     this.pendingBlockedQueue = null
     this.discardSuspended()
+    if (this.currentItem?.isFiller) {
+      this.currentItem.onSettled?.("interrupted")
+    }
+    for (const queued of this.streamQueue) {
+      if (queued.isFiller) queued.onSettled?.("interrupted")
+    }
     this.runToken += 1
     this.streamQueue = []
     this.streamDraining = false

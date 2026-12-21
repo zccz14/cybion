@@ -5,6 +5,8 @@ import {
   downsampleFloat32,
   encodeMonoPcmWav,
   isAutoplayBlockedError,
+  scheduleWakeChime,
+  WAKE_CHIME_NOTES,
 } from "../src/lib/voice-audio.ts"
 import {
   createSnrGateState,
@@ -18,7 +20,11 @@ import {
   VAD_POST_PLAYBACK_GUARD_FRAMES,
   VAD_SILENCE_END_FRAMES,
   VAD_UNCONFIRMED_ABORT_FRAMES,
+  classifyWakeWindowState,
+  detectHotWindowRefreshClear,
+  HOT_WINDOW_REFRESH_PROBE_KEY,
   voiceCopy,
+  writeHotWindowRefreshProbe,
 } from "../src/lib/voice-desk.ts"
 import {
   allFillerEntries,
@@ -398,4 +404,70 @@ test("isAutoplayBlockedError matches browser/iOS autoplay policy rejections only
   assert.match(audio, /deferAutoplayBlockedBlob/)
   assert.match(runtime, /window\.addEventListener\("pointerdown"/)
   assert.match(runtime, /window\.addEventListener\("touchstart"/)
+})
+
+
+test("scheduleWakeChime synthesizes a brief ascending two-note chime without throwing", () => {
+  assert.equal(WAKE_CHIME_NOTES.length, 2)
+  assert.ok(WAKE_CHIME_NOTES[1].freqHz > WAKE_CHIME_NOTES[0].freqHz)
+
+  const startedNotes: number[] = []
+  const fakeCtx = {
+    state: "running",
+    currentTime: 1.0,
+    destination: {},
+    resume: () => Promise.resolve(),
+    createOscillator: () => ({
+      type: "sine",
+      frequency: {
+        setValueAtTime: (freq: number) => {
+          startedNotes.push(freq)
+        },
+      },
+      connect: () => {},
+      disconnect: () => {},
+      start: () => {},
+      stop: () => {},
+      onended: null as null | (() => void),
+    }),
+    createGain: () => ({
+      gain: {
+        setValueAtTime: () => {},
+        linearRampToValueAtTime: () => {},
+        exponentialRampToValueAtTime: () => {},
+      },
+      connect: () => {},
+      disconnect: () => {},
+    }),
+  } as unknown as AudioContext
+
+  assert.equal(scheduleWakeChime(fakeCtx), true)
+  assert.deepEqual(startedNotes, [WAKE_CHIME_NOTES[0].freqHz, WAKE_CHIME_NOTES[1].freqHz])
+})
+
+test("wake window classification and refresh-clear probe detect hot-window wipes without restoring", () => {
+  assert.equal(classifyWakeWindowState("solo", 0, 1000), "solo")
+  assert.equal(classifyWakeWindowState("shared", 500, 1000), "cold")
+  assert.equal(classifyWakeWindowState("shared", 5000, 1000), "hot")
+
+  const store = new Map<string, string>()
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v)
+    },
+    removeItem: (k: string) => {
+      store.delete(k)
+    },
+  }
+
+  writeHotWindowRefreshProbe(storage, 25_000)
+  assert.equal(store.get(HOT_WINDOW_REFRESH_PROBE_KEY), "25000")
+  assert.equal(detectHotWindowRefreshClear(storage, 10_000), 15_000)
+  // Probe is consumed once so it never double-reports or restores the window.
+  assert.equal(store.has(HOT_WINDOW_REFRESH_PROBE_KEY), false)
+  assert.equal(detectHotWindowRefreshClear(storage, 10_000), null)
+
+  writeHotWindowRefreshProbe(storage, 5_000)
+  assert.equal(detectHotWindowRefreshClear(storage, 10_000), null)
 })
