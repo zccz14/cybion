@@ -75,11 +75,7 @@ impl LatencyHistogram {
     }
 
     fn summary(&self) -> LatencySummary {
-        let avg_ms = if self.count == 0 {
-            0
-        } else {
-            self.sum_ms / self.count
-        };
+        let avg_ms = self.sum_ms.checked_div(self.count).unwrap_or(0);
         LatencySummary {
             count: self.count,
             avg_ms,
