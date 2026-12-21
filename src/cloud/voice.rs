@@ -21,16 +21,10 @@ use super::*;
 
 const AUDIO_SPEECH_SUFFIX: &str = "/audio/speech";
 const AUDIO_VOICES_SUFFIX: &str = "/audio/voices";
-const DECISIONS_SUFFIX: &str = "/decisions";
 const MAX_VOICE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SPEAK_CHARS: usize = 2000;
 const MAX_WAKE_WORDS: usize = 16;
 const DEFAULT_WAKE_WORDS: &[&str] = &["Cybion", "赛比翁"];
-const DEFAULT_FILLER_DECISION_MODEL: &str = "gemini-decision-1";
-const FILLER_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.70;
-const FILLER_DECISION_GRACE_MS: u64 = 200;
-const FILLER_DECISION_AUDIO_TIMEOUT_SECS: u64 = 8;
-const FILLER_DECISION_TEXT_TIMEOUT_MS: u64 = 1500;
 const VOICE_MASTER_CONTEXT_ZH: &str = "你是 Cybion 全局语音总控主线程。用户正戴着耳机与你实时语音对话，你的文字回复会被实时切句并合成为语音播报给用户。\n\
 请严格遵守以下口语规范：\n\
 1. 只输出自然、简练的口语，不要使用 Markdown 标题、表格、代码块、长 URL 或生硬的项目符号；\n\
@@ -216,7 +210,6 @@ pub(super) struct VoiceSettingsView {
     pub(super) presence_mode: String,
     pub(super) wake_words: Vec<String>,
     pub(super) master_thread_id: Option<String>,
-    pub(super) filler_decision_model: String,
     pub(super) norm_configured: bool,
     pub(super) ready: bool,
     pub(super) updated_at: i64,
@@ -233,6 +226,7 @@ pub(super) struct UpdateVoiceSettingsInput {
     pub(super) presence_mode: Option<String>,
     #[serde(default)]
     pub(super) wake_words: Option<Vec<String>>,
+    /// Accepted and ignored for backwards compatibility with older web clients.
     #[serde(default)]
     pub(super) filler_decision_model: Option<String>,
 }
@@ -256,7 +250,7 @@ impl Default for StoredVoiceSettings {
             presence_mode: "solo".to_owned(),
             wake_words: DEFAULT_WAKE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
             master_thread_id: String::new(),
-            filler_decision_model: DEFAULT_FILLER_DECISION_MODEL.to_owned(),
+            filler_decision_model: String::new(),
             updated_at: 0,
         }
     }
@@ -393,7 +387,6 @@ pub(super) fn build_settings_view(connection: &Connection) -> Result<VoiceSettin
         presence_mode: stored.presence_mode,
         wake_words: stored.wake_words,
         master_thread_id,
-        filler_decision_model: stored.filler_decision_model,
         norm_configured,
         ready,
         updated_at: stored.updated_at,
@@ -475,10 +468,8 @@ pub(super) async fn update_settings(
         if let Some(words) = input.wake_words {
             current.wake_words = clean_wake_words(words)?;
         }
-        if let Some(value) = input.filler_decision_model {
-            current.filler_decision_model =
-                clean_optional_field(value, "filler_decision_model", 160)?;
-        }
+        let _ = input.filler_decision_model;
+        current.filler_decision_model.clear();
         current.updated_at = now();
         persist_stored_settings(connection, &current)?;
         build_settings_view(connection)
@@ -1331,8 +1322,6 @@ pub(super) async fn utterance(
     } else {
         "solo"
     };
-    let filler_model = settings.filler_decision_model.trim().to_owned();
-    let mut parallel_filler_task: Option<tokio::task::JoinHandle<FillerDecisionRun>> = None;
     let mut stt_ms: Option<u64> = None;
 
     let (transcript, audio_ref, media_type) = if let Some(bytes) = audio_bytes {
@@ -1343,26 +1332,6 @@ pub(super) async fn utterance(
         }
         let audio_byte_len = bytes.len();
         let reference = objects::put(&state.data_dir, &bytes)?;
-
-        if !was_interrupting
-            && !filler_model.is_empty()
-            && decision_model_supports_audio(&filler_model)
-        {
-            let decision_state = build_audio_decision_state(&bytes, &audio_media_type);
-            let state_clone = state.clone();
-            let upstream_clone = upstream.clone();
-            let model_clone = filler_model.clone();
-            parallel_filler_task = Some(tokio::spawn(async move {
-                decide_voice_filler_measured(
-                    &state_clone,
-                    &upstream_clone,
-                    &model_clone,
-                    decision_state,
-                    Duration::from_secs(FILLER_DECISION_AUDIO_TIMEOUT_SECS),
-                )
-                .await
-            }));
-        }
 
         let stt_started = Instant::now();
         let (text, _req_id) = match transcribe_audio(
@@ -1400,12 +1369,6 @@ pub(super) async fn utterance(
                     audio_byte_len,
                     elapsed,
                     0,
-                );
-                abort_parallel_filler_task(
-                    &state.voice.metrics,
-                    parallel_filler_task.take(),
-                    "desk",
-                    &filler_model,
                 );
                 let action = if was_interrupting {
                     "resume_playback"
@@ -1447,12 +1410,6 @@ pub(super) async fn utterance(
                     elapsed,
                     0,
                 );
-                abort_parallel_filler_task(
-                    &state.voice.metrics,
-                    parallel_filler_task.take(),
-                    "desk",
-                    &filler_model,
-                );
                 return Err(err);
             }
         };
@@ -1483,12 +1440,6 @@ pub(super) async fn utterance(
                 None,
             );
         }
-        abort_parallel_filler_task(
-            &state.voice.metrics,
-            parallel_filler_task.take(),
-            "desk",
-            &filler_model,
-        );
         let action = if was_interrupting {
             "resume_playback"
         } else {
@@ -1520,12 +1471,6 @@ pub(super) async fn utterance(
     }
 
     if was_interrupting && is_backchannel_continuation(&transcript) {
-        abort_parallel_filler_task(
-            &state.voice.metrics,
-            parallel_filler_task.take(),
-            "desk",
-            &filler_model,
-        );
         return Ok(Json(UtteranceView {
             transcript,
             audio_ref,
@@ -1562,12 +1507,6 @@ pub(super) async fn utterance(
                 Some(&wake_detail),
                 None,
                 None,
-            );
-            abort_parallel_filler_task(
-                &state.voice.metrics,
-                parallel_filler_task.take(),
-                "desk",
-                &filler_model,
             );
             return Ok(Json(UtteranceView {
                 transcript,
@@ -1648,78 +1587,13 @@ pub(super) async fn utterance(
         build_voice_input_payload(&transcript, audio_ref.as_deref(), media_type.as_deref())?;
 
     let enqueued_at = Instant::now();
-    let (req_res, filler_bucket) = if let Some(handle) = parallel_filler_task.take() {
-        let req_res = enqueue_request(
-            state.clone(),
-            identity.user.clone(),
-            master_thread.id.clone(),
-            payload,
-        )
-        .await;
-        let run = collect_parallel_filler_run(handle).await;
-        record_filler_run(
-            &state.voice.metrics,
-            "desk",
-            "audio_parallel",
-            &filler_model,
-            &run,
-        );
-        (req_res, run.bucket)
-    } else if !was_interrupting && !filler_model.is_empty() {
-        let (req_res, run) = tokio::join!(
-            enqueue_request(
-                state.clone(),
-                identity.user.clone(),
-                master_thread.id.clone(),
-                payload,
-            ),
-            decide_voice_filler_measured(
-                &state,
-                &upstream,
-                &filler_model,
-                json!(transcript),
-                Duration::from_millis(FILLER_DECISION_TEXT_TIMEOUT_MS),
-            )
-        );
-        record_filler_run(
-            &state.voice.metrics,
-            "desk",
-            "text_sync",
-            &filler_model,
-            &run,
-        );
-        (req_res, run.bucket)
-    } else {
-        let branch = if was_interrupting {
-            "skipped_interrupting"
-        } else {
-            "skipped_disabled"
-        };
-        state
-            .voice
-            .metrics
-            .record_filler_decision(super::voice_metrics::FillerDecisionRecord {
-                surface: "desk",
-                branch,
-                outcome: "skipped",
-                bucket: "none",
-                model: &filler_model,
-                raw_choice: None,
-                confidence: None,
-                http_status: None,
-                latency_ms: None,
-                invoked: false,
-            });
-        let req_res = enqueue_request(
-            state.clone(),
-            identity.user.clone(),
-            master_thread.id.clone(),
-            payload,
-        )
-        .await;
-        (req_res, "none")
-    };
-    let req = req_res?;
+    let req = enqueue_request(
+        state.clone(),
+        identity.user.clone(),
+        master_thread.id.clone(),
+        payload,
+    )
+    .await?;
     state.voice.metrics.record_turn_enqueued(
         &identity.user.id,
         &master_thread.id,
@@ -1728,7 +1602,7 @@ pub(super) async fn utterance(
         utterance_started_at,
         enqueued_at,
         stt_ms,
-        filler_bucket,
+        "none",
     );
 
     let decision = RouterDecision {
@@ -1754,7 +1628,7 @@ pub(super) async fn utterance(
         master_thread_id: Some(master_thread.id),
         turn_record_idx: Some(req.record_idx),
         streaming: true,
-        filler_bucket: Some(filler_bucket.to_owned()),
+        filler_bucket: None,
     }))
 }
 
@@ -1788,309 +1662,6 @@ pub(super) fn build_voice_input_payload(
         }))
     } else {
         Ok(json!({ "role": "user", "content": text }))
-    }
-}
-
-pub(super) fn decision_model_supports_audio(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.contains("gemini-decision") || lower.contains("clef-omni")
-}
-
-pub(super) fn audio_format_from_media_type(media_type: &str) -> String {
-    let base = media_type
-        .split(';')
-        .next()
-        .unwrap_or("audio/wav")
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav".to_owned(),
-        "audio/mpeg" | "audio/mp3" => "mp3".to_owned(),
-        "audio/webm" => "webm".to_owned(),
-        "audio/ogg" => "ogg".to_owned(),
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "mp4".to_owned(),
-        other => other
-            .split('/')
-            .nth(1)
-            .filter(|sub| !sub.is_empty())
-            .unwrap_or("wav")
-            .to_owned(),
-    }
-}
-
-pub(super) fn build_audio_decision_state(bytes: &[u8], media_type: &str) -> Value {
-    use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let format = audio_format_from_media_type(media_type);
-    // Standard OpenAI/System One `input_audio` part works natively on Norm's
-    // `opencode-go` pool AND bridges automatically to `google-gemini` `/v1beta/decisions`.
-    json!([
-        {
-            "type": "input_audio",
-            "input_audio": {
-                "format": format,
-                "data": encoded,
-            }
-        }
-    ])
-}
-
-fn build_filler_decision_payload(model: &str, decision_state: Value) -> Value {
-    json!({
-        "model": model,
-        "state": decision_state,
-        "questions": {
-            "filler": {
-                "type": "choice",
-                "instructions": "你是语音助手的即时垫音路由器。根据用户刚说完的一句话或语音，决定在主模型开始生成完整回答前，应该播放哪一类极短垫音。",
-                "criteria": {
-                    "none": "纯打招呼、寒暄、道谢、简单确认，不需要垫音（直接等回答）",
-                    "ack_neutral": "补充背景、说明偏好、提供线索或一般陈述，适合极简中性应答（如「收到」「明白」）",
-                    "check_lookup": "需要查询状态、搜索信息、查看日志/文件/数据/天气（如「我查一下」「我看一眼」）",
-                    "think_analyze": "需要分析原因、对比方案、评估风险、推理思考（如「我想一下」「我分析一下」）",
-                    "execute_action": "要求执行具体操作、改代码、合并、发版、删除、创建任务（如「好的，我来处理」「这就办」）"
-                }
-            }
-        }
-    })
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct FillerDecisionRun {
-    pub(super) outcome: &'static str,
-    pub(super) bucket: &'static str,
-    pub(super) raw_choice: Option<String>,
-    pub(super) confidence: Option<f64>,
-    pub(super) http_status: Option<u16>,
-    pub(super) latency_ms: u64,
-}
-
-pub(super) fn parse_filler_decision_detail(body: &Value) -> FillerDecisionRun {
-    let Some(answer) = body
-        .get("answers")
-        .and_then(|answers| answers.get("filler"))
-    else {
-        return FillerDecisionRun {
-            outcome: "decode_error",
-            bucket: "none",
-            raw_choice: None,
-            confidence: None,
-            http_status: Some(200),
-            latency_ms: 0,
-        };
-    };
-    let Some(choice) = answer.get("choice").and_then(Value::as_str) else {
-        return FillerDecisionRun {
-            outcome: "decode_error",
-            bucket: "none",
-            raw_choice: None,
-            confidence: None,
-            http_status: Some(200),
-            latency_ms: 0,
-        };
-    };
-    let trimmed_choice = choice.trim();
-    let bucket = match trimmed_choice {
-        "none" => "none",
-        "ack_neutral" => "ack_neutral",
-        "check_lookup" => "check_lookup",
-        "think_analyze" => "think_analyze",
-        "execute_action" => "execute_action",
-        _ => {
-            return FillerDecisionRun {
-                outcome: "decode_error",
-                bucket: "none",
-                raw_choice: Some(truncate_chars(trimmed_choice, 40)),
-                confidence: None,
-                http_status: Some(200),
-                latency_ms: 0,
-            };
-        }
-    };
-    let confidence = answer
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            answer
-                .get("probabilities")
-                .and_then(|probs| probs.get(bucket))
-                .and_then(Value::as_f64)
-        })
-        .unwrap_or(0.0);
-    if bucket == "none" {
-        return FillerDecisionRun {
-            outcome: "model_none",
-            bucket: "none",
-            raw_choice: Some("none".to_owned()),
-            confidence: confidence.is_finite().then_some(confidence),
-            http_status: Some(200),
-            latency_ms: 0,
-        };
-    }
-    if !confidence.is_finite() || confidence < FILLER_DECISION_CONFIDENCE_THRESHOLD {
-        return FillerDecisionRun {
-            outcome: "low_confidence",
-            bucket: "none",
-            raw_choice: Some(bucket.to_owned()),
-            confidence: confidence.is_finite().then_some(confidence),
-            http_status: Some(200),
-            latency_ms: 0,
-        };
-    }
-    FillerDecisionRun {
-        outcome: "ok",
-        bucket,
-        raw_choice: Some(bucket.to_owned()),
-        confidence: Some(confidence),
-        http_status: Some(200),
-        latency_ms: 0,
-    }
-}
-
-#[cfg(test)]
-pub(super) fn parse_filler_decision_bucket(body: &Value) -> &'static str {
-    parse_filler_decision_detail(body).bucket
-}
-
-pub(super) fn record_filler_run(
-    metrics: &super::voice_metrics::VoiceMetrics,
-    surface: &'static str,
-    branch: &'static str,
-    model: &str,
-    run: &FillerDecisionRun,
-) {
-    metrics.record_filler_decision(super::voice_metrics::FillerDecisionRecord {
-        surface,
-        branch,
-        outcome: run.outcome,
-        bucket: run.bucket,
-        model,
-        raw_choice: run.raw_choice.as_deref(),
-        confidence: run.confidence,
-        http_status: run.http_status,
-        latency_ms: Some(run.latency_ms),
-        invoked: true,
-    });
-}
-
-pub(super) fn abort_parallel_filler_task(
-    metrics: &super::voice_metrics::VoiceMetrics,
-    handle: Option<tokio::task::JoinHandle<FillerDecisionRun>>,
-    surface: &'static str,
-    model: &str,
-) {
-    if let Some(task) = handle {
-        task.abort();
-        metrics.record_filler_decision(super::voice_metrics::FillerDecisionRecord {
-            surface,
-            branch: "aborted_before_dispatch",
-            outcome: "aborted",
-            bucket: "none",
-            model,
-            raw_choice: None,
-            confidence: None,
-            http_status: None,
-            latency_ms: None,
-            invoked: true,
-        });
-    }
-}
-
-pub(super) async fn collect_parallel_filler_run(
-    mut handle: tokio::task::JoinHandle<FillerDecisionRun>,
-) -> FillerDecisionRun {
-    let waited = Instant::now();
-    match tokio::time::timeout(Duration::from_millis(FILLER_DECISION_GRACE_MS), &mut handle).await {
-        Ok(Ok(run)) => run,
-        Ok(Err(_)) => FillerDecisionRun {
-            outcome: "task_join_error",
-            bucket: "none",
-            raw_choice: None,
-            confidence: None,
-            http_status: None,
-            latency_ms: waited.elapsed().as_millis() as u64,
-        },
-        Err(_) => {
-            handle.abort();
-            FillerDecisionRun {
-                outcome: "grace_timeout",
-                bucket: "none",
-                raw_choice: None,
-                confidence: None,
-                http_status: None,
-                latency_ms: FILLER_DECISION_GRACE_MS,
-            }
-        }
-    }
-}
-
-pub(super) async fn decide_voice_filler_measured(
-    state: &AppState,
-    upstream: &Upstream,
-    model: &str,
-    decision_state: Value,
-    timeout: Duration,
-) -> FillerDecisionRun {
-    let started = Instant::now();
-    let payload = build_filler_decision_payload(model, decision_state);
-    let url = format!(
-        "{}{}",
-        upstream.base_url.trim_end_matches('/'),
-        DECISIONS_SUFFIX
-    );
-    let response = match state
-        .client
-        .post(url)
-        .bearer_auth(upstream.api_key.as_str())
-        .header("originator", CYBION_ORIGINATOR)
-        .header(SESSION_ID_HEADER, Uuid::new_v4().to_string())
-        .json(&payload)
-        .timeout(timeout)
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(error) => {
-            let outcome = if error.is_timeout() {
-                "request_timeout"
-            } else {
-                "network_error"
-            };
-            return FillerDecisionRun {
-                outcome,
-                bucket: "none",
-                raw_choice: None,
-                confidence: None,
-                http_status: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-            };
-        }
-    };
-    let status = response.status();
-    if !status.is_success() {
-        return FillerDecisionRun {
-            outcome: "http_error",
-            bucket: "none",
-            raw_choice: None,
-            confidence: None,
-            http_status: Some(status.as_u16()),
-            latency_ms: started.elapsed().as_millis() as u64,
-        };
-    }
-    match response.json::<Value>().await {
-        Ok(body) => {
-            let mut parsed = parse_filler_decision_detail(&body);
-            parsed.latency_ms = started.elapsed().as_millis() as u64;
-            parsed
-        }
-        Err(_) => FillerDecisionRun {
-            outcome: "decode_error",
-            bucket: "none",
-            raw_choice: None,
-            confidence: None,
-            http_status: Some(status.as_u16()),
-            latency_ms: started.elapsed().as_millis() as u64,
-        },
     }
 }
 

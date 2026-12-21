@@ -3,14 +3,6 @@ export type PresenceMode = "solo" | "shared"
 export type VoicePriority = "P0" | "P1" | "P2"
 export type DeskMeterState = "idle" | "listening" | "processing" | "speaking" | "muted" | "hot_window"
 export type VoiceReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max"
-export type FillerBucket =
-  | "none"
-  | "ack_neutral"
-  | "check_lookup"
-  | "think_analyze"
-  | "execute_action"
-export const DEFAULT_FILLER_DECISION_MODEL = "gemini-decision-1"
-
 export type VoiceSettings = {
   effective_stt_model: string
   tts_model: string
@@ -20,7 +12,6 @@ export type VoiceSettings = {
   presence_mode: PresenceMode
   wake_words: string[]
   master_thread_id?: string | null
-  filler_decision_model: string
   norm_configured: boolean
   ready: boolean
   updated_at: number
@@ -71,7 +62,6 @@ export type UtteranceResponse = {
   master_thread_id?: string | null
   turn_record_idx?: number | null
   streaming?: boolean
-  filler_bucket?: FillerBucket | null
 }
 
 export type VoiceServerEvent = {
@@ -503,14 +493,11 @@ const copy = {
     masterThreadOpen: "Open thread",
     masterThreadReset: "New session",
     masterThreadResetting: "Starting…",
-    fillersLabel: "Spoken backchannel fillers",
-    fillersHint: "Pre-synthesize short intent-matched replies locally and classify each utterance in parallel with STT so greetings stay silent while lookups and actions get natural cues.",
+    fillersLabel: "Instant cues & status prompts",
+    fillersHint: "Play sub-20ms local Web Audio tones for mic, turn receipt, and interrupts, plus cached status voice prompts for long tasks and briefings.",
     fillersCached: "Cached {ready}/{total}",
     fillersWarming: "Caching {ready}/{total}…",
     fillersDisabled: "Off",
-    fillerDecisionModel: "Filler decision model",
-    fillerDecisionModelHint: "Runs in parallel with STT (0ms extra wait for Gemini Decision); turn off to stay silent before replies.",
-    fillerDecisionOff: "Off (no opening filler)",
     headerIdle: "Voice",
     headerOnline: "Voice live",
     headerSetup: "Voice setup",
@@ -588,14 +575,11 @@ const copy = {
     masterThreadOpen: "进入主线程",
     masterThreadReset: "新开会话",
     masterThreadResetting: "新建中…",
-    fillersLabel: "本地垫音缓存",
-    fillersHint: "按当前音色在本地缓存语义分桶短回应，并与语音识别并行决策：纯打招呼自动静默，查询、分析与执行任务秒播匹配提示。",
+    fillersLabel: "即时提示音与状态语音",
+    fillersHint: "本地合成 <20ms 轻提示音反馈开关麦、收音确认与打断，并缓存长任务和播报的状态语音。",
     fillersCached: "已缓存 {ready}/{total}",
     fillersWarming: "缓存中 {ready}/{total}…",
     fillersDisabled: "已关闭",
-    fillerDecisionModel: "垫音决策模型",
-    fillerDecisionModelHint: "与 STT 并行分类（Gemini Decision 零额外等待）；关闭后开口前不再播放开场垫音。",
-    fillerDecisionOff: "关闭（不播开场垫音）",
     headerIdle: "语音总控",
     headerOnline: "语音在线",
     headerSetup: "配置语音",

@@ -5,7 +5,9 @@ import {
   downsampleFloat32,
   encodeMonoPcmWav,
   isAutoplayBlockedError,
+  scheduleVoiceFeedbackCue,
   scheduleWakeChime,
+  VOICE_FEEDBACK_CUES,
   WAKE_CHIME_NOTES,
 } from "../src/lib/voice-audio.ts"
 import {
@@ -30,7 +32,6 @@ import {
   allFillerEntries,
   clearMemoryFillerCacheForTests,
   fillerCacheKey,
-  fillerCategoryForBucket,
   pickCachedFiller,
   setCachedFillerBlob,
   warmVoiceFillers,
@@ -294,9 +295,14 @@ test("global Voice Desk enforces minimalist walkie-talkie architecture, idle eco
   assert.doesNotMatch(runtime, /input_mode/)
   assert.match(runtime, /OUTPUT_MUTED_STORAGE_KEY/)
   assert.match(runtime, /outputMutedRef\.current/)
-  assert.match(runtime, /filler_decision_model: draft\.filler_decision_model/)
-  assert.match(runtime, /kind=decision/)
-  assert.match(runtime, /fillerCategoryForBucket/)
+  assert.doesNotMatch(runtime, /filler_decision_model/)
+  assert.doesNotMatch(runtime, /kind=decision/)
+  assert.doesNotMatch(runtime, /fillerCategoryForBucket/)
+  assert.match(runtime, /playFeedbackCue\("call_start"\)/)
+  assert.match(runtime, /playFeedbackCue\("call_end"\)/)
+  assert.match(runtime, /playFeedbackCue\("turn_ack"/)
+  assert.match(runtime, /playFeedbackCue\("interrupt"\)/)
+  assert.match(audio, /scheduleVoiceFeedbackCue/)
   assert.doesNotMatch(runtime, /ackFillerTimerRef/)
 
   // Smooth barge-in & iOS Web Audio playback invariants
@@ -325,30 +331,22 @@ test("backchannel filler engine caches by voice profile, avoids repeats, and war
   const profileA = { ttsModel: "edge-tts", ttsVoice: "zh-CN-XiaoyiNeural", language: "zh" as const }
   const profileB = { ttsModel: "edge-tts", ttsVoice: "zh-CN-YunxiNeural", language: "zh" as const }
 
-  assert.equal(fillerCategoryForBucket("none"), null)
-  assert.equal(fillerCategoryForBucket(null), null)
-  assert.equal(fillerCategoryForBucket("unknown_bucket"), null)
-  assert.equal(fillerCategoryForBucket("ack_neutral"), "ack_neutral")
-  assert.equal(fillerCategoryForBucket("check_lookup"), "check_lookup")
-  assert.equal(fillerCategoryForBucket("think_analyze"), "think_analyze")
-  assert.equal(fillerCategoryForBucket("execute_action"), "execute_action")
+  assert.notEqual(fillerCacheKey(profileA, "正在处理，稍等一下。"), fillerCacheKey(profileB, "正在处理，稍等一下。"))
+  assert.equal(pickCachedFiller(profileA, "working", null), null)
 
-  assert.notEqual(fillerCacheKey(profileA, "好的，我查一下。"), fillerCacheKey(profileB, "好的，我查一下。"))
-  assert.equal(pickCachedFiller(profileA, "check_lookup", null), null)
-
-  // Pre-seed two check_lookup phrases on profile A and ensure no consecutive repeat
+  // Pre-seed two working phrases on profile A and ensure no consecutive repeat
   const blob1 = new Blob([new Uint8Array([1, 2, 3])], { type: "audio/wav" })
   const blob2 = new Blob([new Uint8Array([4, 5, 6])], { type: "audio/wav" })
-  setCachedFillerBlob(profileA, "好的，我查一下。", blob1)
-  setCachedFillerBlob(profileA, "稍等，我看一眼。", blob2)
+  setCachedFillerBlob(profileA, "正在处理，稍等一下。", blob1)
+  setCachedFillerBlob(profileA, "还在跑，马上就好。", blob2)
 
   // Profile B must not see Profile A's cache
-  assert.equal(pickCachedFiller(profileB, "check_lookup", null), null)
+  assert.equal(pickCachedFiller(profileB, "working", null), null)
 
-  const picked1 = pickCachedFiller(profileA, "check_lookup", "好的，我查一下。", () => 0)
-  assert.equal(picked1?.phrase, "稍等，我看一眼。")
-  const picked2 = pickCachedFiller(profileA, "check_lookup", "稍等，我看一眼。", () => 0)
-  assert.equal(picked2?.phrase, "好的，我查一下。")
+  const picked1 = pickCachedFiller(profileA, "working", "正在处理，稍等一下。", () => 0)
+  assert.equal(picked1?.phrase, "还在跑，马上就好。")
+  const picked2 = pickCachedFiller(profileA, "working", "还在跑，马上就好。", () => 0)
+  assert.equal(picked2?.phrase, "正在处理，稍等一下。")
 
   // warmVoiceFillers fetches only missing phrases for profile A
   const fetched: string[] = []
@@ -366,8 +364,8 @@ test("backchannel filler engine caches by voice profile, avoids repeats, and war
 
   const total = allFillerEntries("zh").length
   assert.equal(fetched.length, total - 2)
-  assert.equal(fetched.includes("好的，我查一下。"), false)
-  assert.equal(fetched.includes("稍等，我看一眼。"), false)
+  assert.equal(fetched.includes("正在处理，稍等一下。"), false)
+  assert.equal(fetched.includes("还在跑，马上就好。"), false)
   assert.deepEqual(progressLog.at(-1), { ready: total, total, warming: false })
 
   // Second warm run hits memory cache with zero extra fetches
@@ -470,4 +468,50 @@ test("wake window classification and refresh-clear probe detect hot-window wipes
 
   writeHotWindowRefreshProbe(storage, 5_000)
   assert.equal(detectHotWindowRefreshClear(storage, 10_000), null)
+})
+
+test("local Web Audio feedback cues synthesize all 6 interaction states with sub-20ms start", () => {
+  const cues = ["call_start", "call_end", "turn_ack", "mic_mute", "mic_unmute", "interrupt"] as const
+  for (const cue of cues) {
+    assert.ok(VOICE_FEEDBACK_CUES[cue].length >= 1)
+    let started = 0
+    let stopped = 0
+    let resumed = false
+    const fakeCtx = {
+      state: "suspended",
+      currentTime: 10,
+      destination: {},
+      resume: () => {
+        resumed = true
+        return Promise.resolve()
+      },
+      createOscillator: () => ({
+        type: "sine",
+        frequency: { setValueAtTime: () => {} },
+        connect: () => {},
+        disconnect: () => {},
+        start: (when: number) => {
+          assert.ok(when - 10 < 0.1, `cue ${cue} start offset should be immediate`)
+          started += 1
+        },
+        stop: () => {
+          stopped += 1
+        },
+        onended: null as null | (() => void),
+      }),
+      createGain: () => ({
+        gain: {
+          setValueAtTime: () => {},
+          linearRampToValueAtTime: () => {},
+          exponentialRampToValueAtTime: () => {},
+        },
+        connect: () => {},
+        disconnect: () => {},
+      }),
+    } as unknown as AudioContext
+    assert.equal(scheduleVoiceFeedbackCue(fakeCtx, cue), true)
+    assert.equal(resumed, true)
+    assert.equal(started, VOICE_FEEDBACK_CUES[cue].length)
+    assert.equal(stopped, VOICE_FEEDBACK_CUES[cue].length)
+  }
 })

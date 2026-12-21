@@ -195,11 +195,8 @@ function VoiceDeskModal() {
     setModalTab,
     sseConnected,
     ttsModels,
-    decisionModels,
     ttsLoading,
-    decisionLoading,
     ttsError,
-    decisionError,
     voices,
     voicesModel,
     voicesLoading,
@@ -288,11 +285,8 @@ function VoiceDeskModal() {
               language={language}
               settings={settings}
               ttsModels={ttsModels}
-              decisionModels={decisionModels}
               loadingTts={ttsLoading}
-              loadingDecision={decisionLoading}
               ttsError={ttsError}
-              decisionError={decisionError}
               voices={voices}
               voicesModel={voicesModel}
               loadingVoices={voicesLoading}
@@ -352,11 +346,8 @@ function VoiceDeskStandalone(props: VoiceDeskProps) {
           language={runtime.language}
           settings={settings}
           ttsModels={runtime.ttsModels}
-          decisionModels={runtime.decisionModels}
           loadingTts={runtime.ttsLoading}
-          loadingDecision={runtime.decisionLoading}
           ttsError={runtime.ttsError}
-          decisionError={runtime.decisionError}
           voices={runtime.voices}
           voicesModel={runtime.voicesModel}
           loadingVoices={runtime.voicesLoading}
@@ -413,11 +404,8 @@ function VoiceDeskControlBody({
     masterRunning,
     masterToolStatus,
     ttsModels,
-    decisionModels,
     ttsLoading,
-    decisionLoading,
     ttsError,
-    decisionError,
     voices,
     voicesModel,
     voicesLoading,
@@ -448,11 +436,8 @@ function VoiceDeskControlBody({
         language={language}
         settings={settings}
         ttsModels={ttsModels}
-        decisionModels={decisionModels}
         loadingTts={ttsLoading}
-        loadingDecision={decisionLoading}
         ttsError={ttsError}
-        decisionError={decisionError}
         voices={voices}
         voicesModel={voicesModel}
         loadingVoices={voicesLoading}

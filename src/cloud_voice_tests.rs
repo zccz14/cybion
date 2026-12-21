@@ -118,7 +118,6 @@ async fn voice_settings_crud_and_readiness_work() {
     assert_eq!(updated.router_reasoning_effort, "low");
     assert_eq!(updated.presence_mode, "shared");
     assert_eq!(updated.wake_words, vec!["Cybion", "总控"]);
-    assert_eq!(updated.filler_decision_model, "jev-1.14");
 }
 
 #[tokio::test]
@@ -1006,88 +1005,22 @@ async fn voice_utterance_transcribes_once_and_sends_pure_audio_without_duplicate
 }
 
 #[test]
-fn filler_decision_helpers_enforce_whitelist_confidence_and_audio_support() {
-    assert!(voice::decision_model_supports_audio("gemini-decision-1"));
-    assert!(voice::decision_model_supports_audio(
-        "google/gemini-decision-2"
-    ));
-    assert!(voice::decision_model_supports_audio("clef-omni"));
-    assert!(!voice::decision_model_supports_audio("jev-1.14"));
-    assert!(!voice::decision_model_supports_audio("gpt-6-luna-decision"));
+fn voice_session_warms_all_working_phrases_for_both_languages() {
+    let zh = voice_session::warm_filler_phrases("zh");
+    assert_eq!(zh.len(), 2);
+    assert!(zh.contains(&"正在处理，稍等一下。"));
+    assert!(zh.contains(&"还在跑，马上就好。"));
 
-    assert_eq!(voice::audio_format_from_media_type("audio/wav"), "wav");
-    assert_eq!(
-        voice::audio_format_from_media_type("audio/x-wav; codecs=pcm"),
-        "wav"
-    );
-    assert_eq!(voice::audio_format_from_media_type("audio/mpeg"), "mp3");
-    assert_eq!(
-        voice::audio_format_from_media_type("audio/webm;codecs=opus"),
-        "webm"
-    );
-
-    // High-confidence whitelisted bucket passes
-    assert_eq!(
-        voice::parse_filler_decision_bucket(&json!({
-            "answers": {
-                "filler": {
-                    "type": "choice",
-                    "choice": "check_lookup",
-                    "confidence": 0.88,
-                    "probabilities": { "check_lookup": 0.88, "none": 0.05 }
-                }
-            }
-        })),
-        "check_lookup"
-    );
-    // Low confidence (< 0.70) falls back to none
-    assert_eq!(
-        voice::parse_filler_decision_bucket(&json!({
-            "answers": {
-                "filler": {
-                    "type": "choice",
-                    "choice": "execute_action",
-                    "confidence": 0.52,
-                    "probabilities": { "execute_action": 0.52, "none": 0.40 }
-                }
-            }
-        })),
-        "none"
-    );
-    // Unknown choice falls back to none
-    assert_eq!(
-        voice::parse_filler_decision_bucket(&json!({
-            "answers": {
-                "filler": {
-                    "type": "choice",
-                    "choice": "unexpected_bucket",
-                    "confidence": 0.99
-                }
-            }
-        })),
-        "none"
-    );
-    // Missing confidence falls back to probabilities[choice]
-    assert_eq!(
-        voice::parse_filler_decision_bucket(&json!({
-            "answers": {
-                "filler": {
-                    "type": "choice",
-                    "choice": "think_analyze",
-                    "probabilities": { "think_analyze": 0.81 }
-                }
-            }
-        })),
-        "think_analyze"
-    );
+    let en = voice_session::warm_filler_phrases("en");
+    assert_eq!(en.len(), 2);
+    assert!(en.contains(&"Working on it."));
+    assert!(en.contains(&"Almost there."));
 }
 
 #[tokio::test]
-async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_and_disabled() {
-    let decision_requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
-    let decision_requests_cb = decision_requests.clone();
-    let decision_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
-    let decision_status_cb = decision_status.clone();
+async fn voice_utterance_never_calls_cloud_decision_model_and_enqueues_directly() {
+    let decision_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decision_hits_cb = decision_hits.clone();
 
     let fake_upstream = Router::new()
         .route(
@@ -1098,35 +1031,13 @@ async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_an
         )
         .route(
             "/v1/decisions",
-            post(move |Json(body): Json<Value>| {
-                let captured = decision_requests_cb.clone();
-                let status = decision_status_cb.clone();
+            post(move || {
+                let hits = decision_hits_cb.clone();
                 async move {
-                    captured.lock().await.push(body);
-                    let code = status.load(std::sync::atomic::Ordering::SeqCst);
-                    if code != 200 {
-                        return (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "error": "upstream_boom" })),
-                        );
-                    }
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     (
-                        axum::http::StatusCode::OK,
-                        Json(json!({
-                            "object": "decision",
-                            "model": "gemini-decision-1",
-                            "answers": {
-                                "filler": {
-                                    "type": "choice",
-                                    "choice": "check_lookup",
-                                    "confidence": 0.94,
-                                    "probabilities": {
-                                        "check_lookup": 0.94,
-                                        "none": 0.03
-                                    }
-                                }
-                            }
-                        })),
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "decisions_must_not_be_called" })),
                     )
                 }
             }),
@@ -1149,8 +1060,8 @@ async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_an
 
     let (_root, state) = test_state();
     let user = User {
-        id: "voice-filler-decision-user".to_owned(),
-        path: state.data_dir.join("voice-filler-decision-user.db"),
+        id: "voice-no-decision-user".to_owned(),
+        path: state.data_dir.join("voice-no-decision-user.db"),
     };
     let app = Router::new()
         .route("/api/voice/settings", put(voice::update_settings))
@@ -1198,89 +1109,40 @@ async fn voice_utterance_runs_parallel_audio_filler_decision_and_handles_text_an
     .unwrap();
 
     let client = reqwest::Client::new();
-    // 1. Default filler_decision_model is gemini-decision-1 -> audio WAV sent directly as input_audio
+    // Legacy filler_decision_model sent by older clients is accepted without 400 and ignored.
     let settings_resp = client
         .put(format!("http://{address}/api/voice/settings"))
         .json(&json!({
             "tts_model": "qwen-tts",
-            "tts_voice": "Cherry"
+            "tts_voice": "Cherry",
+            "filler_decision_model": "gemini-decision-1"
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(settings_resp.status(), reqwest::StatusCode::OK);
     let settings_json: Value = settings_resp.json().await.unwrap();
-    assert_eq!(settings_json["filler_decision_model"], "gemini-decision-1");
+    assert!(settings_json.get("filler_decision_model").is_none());
 
-    let send_wav = |client: &reqwest::Client| {
-        let wav_part =
-            reqwest::multipart::Part::bytes(b"RIFF\x24\x00\x00\x00WAVEfmt-filler".to_vec())
-                .file_name("utterance.wav")
-                .mime_str("audio/wav")
-                .unwrap();
-        let form = reqwest::multipart::Form::new()
-            .part("audio", wav_part)
-            .text("was_interrupting", "false")
-            .text("language", "zh");
-        client
-            .post(format!("http://{address}/api/voice/utterance"))
-            .multipart(form)
-            .send()
-    };
-
-    let resp = send_wav(&client).await.unwrap();
+    let wav_part = reqwest::multipart::Part::bytes(b"RIFF\x24\x00\x00\x00WAVEfmt-filler".to_vec())
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let form = reqwest::multipart::Form::new()
+        .part("audio", wav_part)
+        .text("was_interrupting", "false")
+        .text("language", "zh");
+    let resp = client
+        .post(format!("http://{address}/api/voice/utterance"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["decision"]["action"], "master_thread");
-    assert_eq!(body["filler_bucket"], "check_lookup");
-    {
-        let reqs = decision_requests.lock().await;
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0]["model"], "gemini-decision-1");
-        assert_eq!(reqs[0]["state"][0]["type"], "input_audio");
-        assert_eq!(reqs[0]["state"][0]["input_audio"]["format"], "wav");
-    }
-
-    // 2. Upstream /v1/decisions 500 degrades gracefully to "none" without breaking enqueue
-    decision_status.store(500, std::sync::atomic::Ordering::SeqCst);
-    let resp_err = send_wav(&client).await.unwrap();
-    assert_eq!(resp_err.status(), reqwest::StatusCode::OK);
-    let body_err: Value = resp_err.json().await.unwrap();
-    assert_eq!(body_err["decision"]["action"], "master_thread");
-    assert_eq!(body_err["filler_bucket"], "none");
-
-    // 3. Text-only decision model (jev-1.14) sends transcript text state instead of input_audio
-    decision_status.store(200, std::sync::atomic::Ordering::SeqCst);
-    client
-        .put(format!("http://{address}/api/voice/settings"))
-        .json(&json!({ "filler_decision_model": "jev-1.14" }))
-        .send()
-        .await
-        .unwrap();
-    let resp_text = send_wav(&client).await.unwrap();
-    assert_eq!(resp_text.status(), reqwest::StatusCode::OK);
-    let body_text: Value = resp_text.json().await.unwrap();
-    assert_eq!(body_text["filler_bucket"], "check_lookup");
-    {
-        let reqs = decision_requests.lock().await;
-        let last = reqs.last().unwrap();
-        assert_eq!(last["model"], "jev-1.14");
-        assert_eq!(last["state"], "帮我看看生产服务器磁盘还剩多少");
-    }
-
-    // 4. Empty filler_decision_model disables /v1/decisions completely (0 extra calls)
-    let count_before_disable = decision_requests.lock().await.len();
-    client
-        .put(format!("http://{address}/api/voice/settings"))
-        .json(&json!({ "filler_decision_model": "" }))
-        .send()
-        .await
-        .unwrap();
-    let resp_off = send_wav(&client).await.unwrap();
-    assert_eq!(resp_off.status(), reqwest::StatusCode::OK);
-    let body_off: Value = resp_off.json().await.unwrap();
-    assert_eq!(body_off["filler_bucket"], "none");
-    assert_eq!(decision_requests.lock().await.len(), count_before_disable);
+    assert!(body.get("filler_bucket").is_none());
+    assert_eq!(decision_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     server.abort();
     upstream_server.abort();
@@ -1675,7 +1537,7 @@ async fn thread_voice_session_blackbox_encapsulates_decision_fillers_tts_and_api
     let turn_id = payload["turn_id"].as_str().unwrap().to_owned();
     assert!(payload.get("filler_bucket").is_none());
     assert!(payload.get("decision").is_none());
-    assert!(decision_hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(decision_hits.load(Ordering::SeqCst), 0);
 
     // Emit live sentences and finish turn on thread A
     let mut emitter = voice::StreamEmitter::maybe_new(
@@ -1715,14 +1577,12 @@ async fn thread_voice_session_blackbox_encapsulates_decision_fillers_tts_and_api
         }
     }
     assert!(saw_done, "done must arrive after all speech frames");
-    // Expected 3 speech frames in strict order: opening filler + 2 streamed sentences
-    assert_eq!(speeches.len(), 3);
+    // Expected 2 speech frames in strict order (no cloud-decided opening filler)
+    assert_eq!(speeches.len(), 2);
     assert_eq!(speeches[0].seq, Some(1));
     assert_eq!(speeches[1].seq, Some(2));
-    assert_eq!(speeches[2].seq, Some(3));
-    assert_eq!(speeches[0].text.as_deref(), Some("好的，我查一下。"));
-    assert_eq!(speeches[1].text.as_deref(), Some("第一句已经查好。"));
-    assert_eq!(speeches[2].text.as_deref(), Some("第二句部署完全正常。"));
+    assert_eq!(speeches[0].text.as_deref(), Some("第一句已经查好。"));
+    assert_eq!(speeches[1].text.as_deref(), Some("第二句部署完全正常。"));
     for speech in &speeches {
         assert_eq!(speech.media_type.as_deref(), Some("audio/wav"));
         assert!(
@@ -1775,7 +1635,7 @@ async fn thread_voice_session_blackbox_encapsulates_decision_fillers_tts_and_api
         .unwrap();
     assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
 
-    assert!(tts_hits.load(Ordering::SeqCst) >= 3);
+    assert!(tts_hits.load(Ordering::SeqCst) >= 2);
 
     state
         .voice
@@ -1816,33 +1676,6 @@ fn voice_wake_match_detail_detects_exact_short_false_wake_and_near_miss() {
     let unrelated = voice_metrics::evaluate_wake_match("中午我们去吃拉面吧", &words);
     assert!(!unrelated.matched);
     assert!(!unrelated.near_miss);
-}
-
-#[test]
-fn voice_filler_decision_detail_separates_low_confidence_model_none_and_ok() {
-    let ok = voice::parse_filler_decision_detail(&json!({
-        "answers": { "filler": { "choice": "check_lookup", "confidence": 0.88 } }
-    }));
-    assert_eq!(ok.outcome, "ok");
-    assert_eq!(ok.bucket, "check_lookup");
-    assert_eq!(ok.confidence, Some(0.88));
-
-    let low = voice::parse_filler_decision_detail(&json!({
-        "answers": { "filler": { "choice": "execute_action", "confidence": 0.52 } }
-    }));
-    assert_eq!(low.outcome, "low_confidence");
-    assert_eq!(low.bucket, "none");
-    assert_eq!(low.raw_choice.as_deref(), Some("execute_action"));
-
-    let model_none = voice::parse_filler_decision_detail(&json!({
-        "answers": { "filler": { "choice": "none", "confidence": 0.95 } }
-    }));
-    assert_eq!(model_none.outcome, "model_none");
-    assert_eq!(model_none.bucket, "none");
-
-    let malformed = voice::parse_filler_decision_detail(&json!({ "answers": {} }));
-    assert_eq!(malformed.outcome, "decode_error");
-    assert_eq!(malformed.bucket, "none");
 }
 
 #[tokio::test]

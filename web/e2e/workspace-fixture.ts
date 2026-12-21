@@ -111,7 +111,6 @@ export async function stubWorkspace(page: Page, options: {
             presence_mode: "solo",
             wake_words: ["Cybion", "赛比翁"],
             master_thread_id: null,
-            filler_decision_model: "gemini-decision-1",
             norm_configured: options.normConfigured !== false,
             ready: false,
             updated_at: now,

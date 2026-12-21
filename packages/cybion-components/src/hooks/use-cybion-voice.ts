@@ -9,6 +9,7 @@ import {
   EmbeddedVoicePlayer,
   isAutoplayBlockedError,
   type InterruptedPlaybackContext,
+  type VoiceFeedbackCue,
   type ThreadVoiceServerEvent,
   type VoiceAssistantState,
   type VoiceAssistantTranscript,
@@ -50,8 +51,8 @@ export type CybionVoiceSession = {
  * Full-duplex black-box voice session attached to one Cybion Thread.
  *
  * The caller either passes an existing `threadId` or lets `start()` create one
- * automatically, then talks continuously. STT, filler decision model, filler
- * audio, sentence splitting, TTS synthesis, VAD, and barge-in are handled inside.
+ * automatically, then talks continuously. STT, sub-20ms local feedback tones,
+ * cached status audio, sentence splitting, TTS synthesis, VAD, and barge-in are handled inside.
  */
 export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoiceSession {
   const {
@@ -90,6 +91,7 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
   const suppressedTurnsRef = useRef<Set<string>>(new Set())
   const pendingInterruptRef = useRef<InterruptedPlaybackContext | null>(null)
   const utteranceQueueRef = useRef<Array<{ audio?: Blob; text?: string; meta?: VoiceSegmentMeta }>>([])
+  const lastTurnAckCueAtRef = useRef<number>(0)
   const callbacksRef = useRef({ onThreadCreated, onStateChange, onTranscript })
   callbacksRef.current = { onThreadCreated, onStateChange, onTranscript }
 
@@ -109,6 +111,19 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
     if (!playerRef.current) playerRef.current = new EmbeddedVoicePlayer()
     return playerRef.current
   }, [])
+
+  const playFeedbackCue = useCallback(
+    (cue: VoiceFeedbackCue, options?: { minGapMs?: number }): boolean => {
+      if (outputMutedRef.current) return false
+      if (cue === "turn_ack" && options?.minGapMs) {
+        const nowMs = Date.now()
+        if (nowMs - lastTurnAckCueAtRef.current < options.minGapMs) return false
+        lastTurnAckCueAtRef.current = nowMs
+      }
+      return ensurePlayer().playFeedbackCue(cue)
+    },
+    [ensurePlayer],
+  )
 
   const pushTranscript = useCallback((role: "user" | "assistant", text: string) => {
     const clean = text.trim()
@@ -328,6 +343,7 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
   }, [])
 
   const stop = useCallback(() => {
+    const wasActive = Boolean(captureRef.current)
     captureRef.current?.stop()
     captureRef.current = null
     playerRef.current?.stop()
@@ -339,7 +355,8 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
     setSpeaking(false)
     setServerPhase("idle")
     setLevels([])
-  }, [])
+    if (wasActive) playFeedbackCue("call_end")
+  }, [playFeedbackCue])
 
   const start = useCallback(async (): Promise<string | null> => {
     if (active || connecting) return threadIdRef.current
@@ -364,6 +381,7 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
           suppressActiveTurn()
           const id = threadIdRef.current
           if (id) void client.threadVoiceInterrupt(id).catch(() => {})
+          playFeedbackCue("interrupt")
         },
         onSpeechAbort: () => {
           userSpeakingRef.current = false
@@ -374,6 +392,10 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
         },
         onSegment: (blob, meta) => {
           userSpeakingRef.current = false
+          const wasInterrupting = Boolean(meta?.wasInterrupting || pendingInterruptRef.current)
+          if (!wasInterrupting && (meta?.voicedMs ?? 400) >= 300) {
+            playFeedbackCue("turn_ack", { minGapMs: 1_500 })
+          }
           void submitTurn({ audio: blob, meta })
         },
         onError: (msg) => setError(msg),
@@ -383,6 +405,7 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
       ensurePlayer().unlock()
       captureRef.current = engine
       setActive(true)
+      playFeedbackCue("call_start")
       return tid
     } catch (err) {
       const msg =
@@ -401,7 +424,7 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
     } finally {
       setConnecting(false)
     }
-  }, [active, client, connecting, ensurePlayer, ensureThreadId, language, muted, submitTurn, suppressActiveTurn])
+  }, [active, client, connecting, ensurePlayer, ensureThreadId, language, muted, playFeedbackCue, submitTurn, suppressActiveTurn])
 
   const toggleCall = useCallback(async () => {
     if (active) {
@@ -412,8 +435,12 @@ export function useCybionVoice(options: UseCybionVoiceOptions = {}): CybionVoice
   }, [active, start, stop])
 
   const toggleMute = useCallback(() => {
-    setMuted((prev) => !prev)
-  }, [])
+    setMuted((prev) => {
+      const next = !prev
+      if (captureRef.current) playFeedbackCue(next ? "mic_mute" : "mic_unmute")
+      return next
+    })
+  }, [playFeedbackCue])
 
   const toggleOutputMute = useCallback(() => {
     setOutputMuted((prev) => {
