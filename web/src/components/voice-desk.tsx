@@ -8,7 +8,6 @@ import {
   MicOffIcon,
   PhoneIcon,
   PhoneOffIcon,
-  RadioIcon,
   RotateCcwIcon,
   Settings2Icon,
   Volume2Icon,
@@ -66,7 +65,6 @@ export function VoiceDeskHeaderControl() {
     outputMuted,
     speaking,
     processing,
-    alwaysOn,
     sseConnected,
     unreadCount,
     openModal,
@@ -75,7 +73,7 @@ export function VoiceDeskHeaderControl() {
   } = runtime
 
   const needsSetup = settings !== null && !settings.ready
-  const isLive = micActive || speaking || processing || (alwaysOn && sseConnected)
+  const isLive = micActive || speaking || processing || sseConnected
   const isActiveAudio = speaking || (micActive && !muted)
 
   const statusText = speaking
@@ -90,7 +88,7 @@ export function VoiceDeskHeaderControl() {
             : t.stateListening
         : needsSetup
           ? t.headerSetup
-          : alwaysOn && sseConnected
+          : sseConnected
             ? t.headerOnline
             : t.headerIdle
 
@@ -100,7 +98,7 @@ export function VoiceDeskHeaderControl() {
       ? "bg-foreground animate-pulse"
       : muted && micActive
         ? "bg-amber-500"
-        : alwaysOn && sseConnected
+        : sseConnected
           ? "bg-emerald-500"
           : "bg-muted-foreground/45"
 
@@ -195,8 +193,6 @@ function VoiceDeskModal() {
     setModalOpen,
     modalTab,
     setModalTab,
-    alwaysOn,
-    setAlwaysOn,
     sseConnected,
     ttsModels,
     decisionModels,
@@ -253,23 +249,6 @@ function VoiceDeskModal() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setAlwaysOn(!alwaysOn)}
-              title={t.alwaysOnHint}
-              aria-pressed={alwaysOn}
-              className={cn(
-                "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors",
-                alwaysOn
-                  ? "border-foreground bg-foreground text-background"
-                  : "border-border/80 bg-transparent text-muted-foreground hover:border-foreground/25 hover:text-foreground",
-              )}
-              data-slot="voice-always-on-toggle"
-            >
-              <RadioIcon className="size-3" />
-              <span className="hidden xs:inline sm:inline">{t.alwaysOnLabel}</span>
-            </button>
-
             <div className="inline-flex h-7 items-center rounded-full border border-border/80 bg-muted/40 p-0.5">
               <button
                 type="button"

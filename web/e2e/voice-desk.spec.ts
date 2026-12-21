@@ -226,13 +226,14 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
 
   await page.goto("/#/threads")
 
-  // Header shows Voice Desk trigger instead of the static Hosted pill, and sidebar has no /voice link
+  // Header shows Voice Desk trigger instead of the static Hosted pill, sidebar has no /voice link,
+  // and SSE connects immediately without needing a manual always-on toggle.
   const headerTrigger = page.locator('[data-slot="voice-header-trigger"]')
   await expect(headerTrigger).toBeVisible()
-  await expect(headerTrigger).toContainText("语音总控")
+  await expect(headerTrigger).toContainText(/语音总控|语音在线/)
   await expect(page.getByText("托管工作区")).toHaveCount(0)
   await expect(page.locator('a[href="#/voice"]')).toHaveCount(0)
-  expect(sseRequests).toBe(0)
+  await expect.poll(() => sseRequests).toBeGreaterThanOrEqual(1)
 
   // Open global modal from header
   await headerTrigger.click()
@@ -249,10 +250,8 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await page.waitForTimeout(150)
   expect(getSpeakRequests()).toBe(speakCountAfterMute)
 
-  // Enable always-on background persistence
-  const alwaysOnToggle = modal.locator('[data-slot="voice-always-on-toggle"]')
-  await alwaysOnToggle.click()
-  await expect(alwaysOnToggle).toHaveAttribute("aria-pressed", "true")
+  // No redundant always-on toggle — Voice Desk is always online by default
+  await expect(modal.locator('[data-slot="voice-always-on-toggle"]')).toHaveCount(0)
 
   // Switch to inline settings tab, verify voice preset card & backchannel filler toggle, save wake words
   await modal.locator('[data-slot="voice-tab-settings"]').click()
@@ -275,17 +274,19 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await modal.locator('[data-slot="voice-master-reset"]').click()
   await expect.poll(() => getMasterResetCount()).toBe(1)
 
-  // Close modal and navigate across multiple pages; always-on state persists without remounting
+  // Close modal and navigate across multiple pages; Voice Desk runtime persists without remounting
   await page.keyboard.press("Escape")
   await expect(modal).toBeHidden()
   await page.goto("/#/notes")
   await expect(headerTrigger).toBeVisible()
+  await expect(page.locator('[data-slot="voice-header-output-muted-icon"]')).toBeVisible()
   await page.goto("/#/configuration")
   await expect(headerTrigger).toBeVisible()
+  await expect(page.locator('[data-slot="voice-header-output-muted-icon"]')).toBeVisible()
 
   await headerTrigger.click()
   await expect(modal).toBeVisible()
-  await expect(modal.locator('[data-slot="voice-always-on-toggle"]')).toHaveAttribute("aria-pressed", "true")
+  await expect(modal.locator('[data-slot="voice-output-muted-badge"]')).toBeVisible()
 
   // Clicking "进入主线程" navigates to the master thread and closes the modal automatically
   await modal.locator('[data-slot="voice-master-open"]').click()
@@ -314,11 +315,15 @@ test("global Voice Desk modal stays inside viewport with clickable close button 
     )
 
     await page.goto("/#/threads")
-    await page.locator('[data-slot="voice-header-trigger"]').click()
+    const trigger = page.locator('[data-slot="voice-header-trigger"]')
+    if (!ready) {
+      await expect(trigger).toContainText("配置语音")
+    }
+    await trigger.click()
     const modal = page.locator('[data-slot="voice-desk-modal"]')
     await expect(modal).toBeVisible()
     if (!ready) {
-      await expect(page.locator('[data-slot="voice-setup-card"]')).toBeVisible()
+      await expect(modal.locator('[data-slot="voice-settings-panel"]')).toBeVisible()
     } else {
       await expect(modal.locator('[data-slot="voice-level-meter"]')).toBeVisible()
       await expect(modal.locator('[data-slot="voice-master-thread-bar"]')).toBeVisible()
