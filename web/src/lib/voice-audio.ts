@@ -101,6 +101,77 @@ export function scheduleWakeChime(ctx: AudioContext): boolean {
   }
 }
 
+export type VoiceFeedbackCue =
+  | "call_start"
+  | "call_end"
+  | "turn_ack"
+  | "mic_mute"
+  | "mic_unmute"
+  | "interrupt"
+
+export type VoiceFeedbackNote = {
+  freqHz: number
+  startOffsetSec: number
+  durationSec: number
+  peakGain: number
+}
+
+export const VOICE_FEEDBACK_CUES: Record<VoiceFeedbackCue, readonly VoiceFeedbackNote[]> = {
+  call_start: [
+    { freqHz: 523.25, startOffsetSec: 0, durationSec: 0.065, peakGain: 0.1 },
+    { freqHz: 783.99, startOffsetSec: 0.05, durationSec: 0.095, peakGain: 0.11 },
+  ],
+  call_end: [
+    { freqHz: 587.33, startOffsetSec: 0, durationSec: 0.055, peakGain: 0.085 },
+    { freqHz: 392.0, startOffsetSec: 0.045, durationSec: 0.08, peakGain: 0.08 },
+  ],
+  turn_ack: [
+    { freqHz: 523.25, startOffsetSec: 0, durationSec: 0.05, peakGain: 0.1 },
+    { freqHz: 659.25, startOffsetSec: 0.04, durationSec: 0.075, peakGain: 0.11 },
+  ],
+  mic_mute: [{ freqHz: 349.23, startOffsetSec: 0, durationSec: 0.05, peakGain: 0.08 }],
+  mic_unmute: [{ freqHz: 523.25, startOffsetSec: 0, durationSec: 0.05, peakGain: 0.085 }],
+  interrupt: [
+    { freqHz: 440.0, startOffsetSec: 0, durationSec: 0.045, peakGain: 0.08 },
+    { freqHz: 329.63, startOffsetSec: 0.032, durationSec: 0.055, peakGain: 0.07 },
+  ],
+}
+
+export function scheduleVoiceFeedbackCue(ctx: AudioContext, cue: VoiceFeedbackCue): boolean {
+  const notes = VOICE_FEEDBACK_CUES[cue]
+  if (!notes || notes.length === 0) return false
+  try {
+    if ((ctx.state as string) !== "running") void ctx.resume().catch(() => {})
+    const baseTime = ctx.currentTime + 0.004
+    for (const note of notes) {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = "sine"
+      const startAt = baseTime + note.startOffsetSec
+      const endAt = startAt + note.durationSec
+      osc.frequency.setValueAtTime(note.freqHz, startAt)
+      gain.gain.setValueAtTime(0.0001, startAt)
+      gain.gain.linearRampToValueAtTime(note.peakGain, startAt + 0.006)
+      gain.gain.exponentialRampToValueAtTime(0.0001, endAt)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.onended = () => {
+        try {
+          osc.disconnect()
+          gain.disconnect()
+        } catch {
+          // ignore disconnect errors
+        }
+      }
+      osc.start(startAt)
+      osc.stop(endAt + 0.01)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Linear-interpolation downsampler from browser AudioContext rate (typically 44.1/48kHz)
  * to 16kHz mono float samples for crisp, low-overhead STT WAV encoding.
@@ -669,8 +740,14 @@ export class SentenceSpeechPlayer {
     }
   }
 
+  playFeedbackCue(cue: VoiceFeedbackCue): boolean {
+    const ctx = this.ensureAudioContext()
+    if (!ctx) return false
+    return scheduleVoiceFeedbackCue(ctx, cue)
+  }
+
   /**
-   * Appends a pre-synthesized local Blob (such as a cached backchannel filler)
+   * Appends a pre-synthesized local Blob (such as a cached status prompt)
    * onto the active streaming playback queue so subsequent streamed sentences
    * start immediately after it without an extra stop/start gap.
    */

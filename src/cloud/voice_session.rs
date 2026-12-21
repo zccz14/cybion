@@ -5,9 +5,10 @@
 //! 2. Talk continuously over that Thread via `GET /events`, `POST /utterance`,
 //!    and `POST /interrupt`.
 //!
-//! Speech-to-text, the parallel filler decision model, backchannel filler audio
-//! caching, real-time sentence splitting, ordered concurrent TTS synthesis, and
-//! barge-in cancellation are completely encapsulated inside Cybion.
+//! Speech-to-text, cached tool-working status audio, real-time sentence
+//! splitting, ordered concurrent TTS synthesis, and barge-in cancellation are
+//! completely encapsulated inside Cybion. Instant utterance-received feedback is
+//! synthesized locally on the client (<20ms Web Audio chime).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -110,6 +111,7 @@ struct ThreadSessionState {
     active_turn: Option<ActiveTurnPipeline>,
     last_working_filler_at: Option<Instant>,
     filler_cursor: u64,
+    tts_profile: Option<(String, String)>,
 }
 
 impl Default for ThreadSessionState {
@@ -119,6 +121,7 @@ impl Default for ThreadSessionState {
             active_turn: None,
             last_working_filler_at: None,
             filler_cursor: 0,
+            tts_profile: None,
         }
     }
 }
@@ -248,6 +251,27 @@ impl ThreadVoiceHub {
             .get(&key)
             .map(|entry| entry.language.clone())
             .unwrap_or_else(|| "zh".to_owned())
+    }
+
+    fn set_tts_profile(&self, user_id: &str, thread_id: &str, tts_model: &str, tts_voice: &str) {
+        let model = tts_model.trim();
+        let voice = tts_voice.trim();
+        let key = (user_id.to_owned(), thread_id.to_owned());
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = sessions.entry(key).or_default();
+        if model.is_empty() || voice.is_empty() {
+            entry.tts_profile = None;
+        } else {
+            entry.tts_profile = Some((model.to_owned(), voice.to_owned()));
+        }
+    }
+
+    fn tts_profile_for(&self, user_id: &str, thread_id: &str) -> Option<(String, String)> {
+        let key = (user_id.to_owned(), thread_id.to_owned());
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .get(&key)
+            .and_then(|entry| entry.tts_profile.clone())
     }
 
     fn next_filler_phrase(
@@ -526,36 +550,16 @@ fn normalize_voice_language(raw: Option<&str>) -> String {
 fn filler_phrases(language: &str, bucket: &str) -> Option<&'static [&'static str]> {
     let is_en = language.eq_ignore_ascii_case("en");
     match (is_en, bucket) {
-        (false, "ack_neutral") => Some(&["嗯，收到。", "明白。"]),
-        (false, "check_lookup") => Some(&["好的，我查一下。", "稍等，我看一眼。"]),
-        (false, "think_analyze") => Some(&["嗯，我想一下。", "我分析一下。"]),
-        (false, "execute_action") => Some(&["好的，我来处理。", "收到，这就办。"]),
         (false, "working") => Some(&["正在处理，稍等一下。", "还在跑，马上就好。"]),
-        (true, "ack_neutral") => Some(&["Got it.", "Understood."]),
-        (true, "check_lookup") => Some(&["Let me check.", "One sec, looking that up."]),
-        (true, "think_analyze") => Some(&["Let me think.", "Let me look into that."]),
-        (true, "execute_action") => Some(&["On it.", "Sure, handling that now."]),
         (true, "working") => Some(&["Working on it.", "Almost there."]),
         _ => None,
     }
 }
 
-fn warm_filler_phrases(language: &str) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for bucket in [
-        "ack_neutral",
-        "check_lookup",
-        "think_analyze",
-        "execute_action",
-        "working",
-    ] {
-        if let Some(phrases) = filler_phrases(language, bucket)
-            && let Some(first) = phrases.first()
-        {
-            out.push(*first);
-        }
-    }
-    out
+pub(super) fn warm_filler_phrases(language: &str) -> Vec<&'static str> {
+    filler_phrases(language, "working")
+        .map(|phrases| phrases.to_vec())
+        .unwrap_or_default()
 }
 
 fn filler_cache_key(
@@ -699,89 +703,59 @@ fn spawn_sentence_synthesis(
     });
 }
 
-fn enqueue_filler_for_turn(
+/// Enqueues a pre-warmed status filler strictly from the in-memory cache so a
+/// cold miss NEVER calls live TTS or head-of-line blocks the formal answer.
+fn enqueue_cached_filler_for_turn(
     state: &AppState,
     user: &User,
     thread_id: &str,
     tx: &mpsc::UnboundedSender<PipelineCommand>,
-    cancel: Arc<AtomicBool>,
-    bucket: &'static str,
-) {
+    cancel: &Arc<AtomicBool>,
+    bucket: &str,
+) -> bool {
+    if cancel.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some((tts_model, tts_voice)) = state.voice.sessions.tts_profile_for(&user.id, thread_id)
+    else {
+        return false;
+    };
     let Some(phrase) = state
         .voice
         .sessions
         .next_filler_phrase(&user.id, thread_id, bucket)
     else {
-        return;
+        return false;
     };
     let language = state.voice.sessions.language_for(&user.id, thread_id);
-    let state_clone = state.clone();
-    let user_clone = user.clone();
-    let phrase_owned = phrase.to_owned();
-    let (oneshot_tx, oneshot_rx) = oneshot::channel();
-    if tx
-        .send(PipelineCommand::PendingAudio {
-            text: phrase_owned.clone(),
-            rx: oneshot_rx,
-            is_filler: true,
-            filler_bucket: bucket,
-        })
-        .is_err()
-    {
-        return;
-    }
-    tokio::spawn(async move {
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some((upstream, tts_model, tts_voice)) =
-            load_tts_profile(&state_clone, &user_clone).await
-        else {
-            let _ = oneshot_tx.send(None);
-            return;
-        };
-        let cache_key = filler_cache_key(
-            &user_clone.id,
-            &tts_model,
-            &tts_voice,
-            &language,
-            &phrase_owned,
-        );
-        if let Some(hit) = state_clone.voice.sessions.get_cached_filler(&cache_key) {
-            let _ = oneshot_tx.send(Some((hit.audio_base64, hit.media_type)));
-            return;
-        }
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-        let synthesized = synthesize_speech_base64(
-            &state_clone,
-            &upstream,
-            &tts_model,
-            &tts_voice,
-            &phrase_owned,
-        )
-        .await;
-        if let Some((ref b64, ref mime)) = synthesized {
-            state_clone.voice.sessions.put_cached_filler(
-                cache_key,
-                CachedAudio {
-                    audio_base64: b64.clone(),
-                    media_type: mime.clone(),
-                },
-            );
-        }
-        if !cancel.load(Ordering::SeqCst) {
-            let _ = oneshot_tx.send(synthesized);
-        }
-    });
+    let cache_key = filler_cache_key(&user.id, &tts_model, &tts_voice, &language, phrase);
+    let Some(hit) = state.voice.sessions.get_cached_filler(&cache_key) else {
+        return false;
+    };
+    tx.send(PipelineCommand::ReadyAudio {
+        text: phrase.to_owned(),
+        audio_base64: Some(hit.audio_base64),
+        media_type: Some(hit.media_type),
+        is_filler: true,
+    })
+    .is_ok()
 }
 
-fn spawn_filler_warmup(state: AppState, user: User, language: String, cancel: Arc<AtomicBool>) {
+fn spawn_filler_warmup(
+    state: AppState,
+    user: User,
+    thread_id: String,
+    language: String,
+    cancel: Arc<AtomicBool>,
+) {
     tokio::spawn(async move {
         let Some((upstream, tts_model, tts_voice)) = load_tts_profile(&state, &user).await else {
             return;
         };
+        state
+            .voice
+            .sessions
+            .set_tts_profile(&user.id, &thread_id, &tts_model, &tts_voice);
         for phrase in warm_filler_phrases(&language) {
             if cancel.load(Ordering::SeqCst) {
                 break;
@@ -834,11 +808,18 @@ pub(super) async fn thread_events(
         .voice
         .sessions
         .subscribe(&identity.user.id, &thread_id, &language);
+    state.voice.sessions.set_tts_profile(
+        &identity.user.id,
+        &thread_id,
+        &settings.tts_model,
+        &settings.tts_voice,
+    );
     let warm_cancel = Arc::new(AtomicBool::new(false));
     if settings.ready {
         spawn_filler_warmup(
             state.clone(),
             identity.user.clone(),
+            thread_id.clone(),
             language,
             Arc::clone(&warm_cancel),
         );
@@ -998,9 +979,13 @@ pub(super) async fn thread_utterance(
         .to_owned();
 
     let utterance_started_at = Instant::now();
-    let filler_model = settings.filler_decision_model.trim().to_owned();
-    let mut parallel_filler_task: Option<tokio::task::JoinHandle<voice::FillerDecisionRun>> = None;
     let mut stt_ms: Option<u64> = None;
+    state.voice.sessions.set_tts_profile(
+        &identity.user.id,
+        &thread.id,
+        &settings.tts_model,
+        &settings.tts_voice,
+    );
 
     let (transcript, audio_ref, media_type) = if let Some(bytes) = audio_bytes {
         if effective_stt.is_empty() {
@@ -1010,26 +995,6 @@ pub(super) async fn thread_utterance(
         }
         let audio_byte_len = bytes.len();
         let reference = objects::put(&state.data_dir, &bytes)?;
-
-        if !was_interrupting
-            && !filler_model.is_empty()
-            && voice::decision_model_supports_audio(&filler_model)
-        {
-            let decision_state = voice::build_audio_decision_state(&bytes, &audio_media_type);
-            let state_clone = state.clone();
-            let upstream_clone = upstream.clone();
-            let model_clone = filler_model.clone();
-            parallel_filler_task = Some(tokio::spawn(async move {
-                voice::decide_voice_filler_measured(
-                    &state_clone,
-                    &upstream_clone,
-                    &model_clone,
-                    decision_state,
-                    Duration::from_secs(8),
-                )
-                .await
-            }));
-        }
 
         let stt_started = Instant::now();
         let (text, _req_id) = match transcribe_audio(
@@ -1068,12 +1033,6 @@ pub(super) async fn thread_utterance(
                     elapsed,
                     0,
                 );
-                voice::abort_parallel_filler_task(
-                    &state.voice.metrics,
-                    parallel_filler_task.take(),
-                    "session",
-                    &filler_model,
-                );
                 return Ok(Json(ThreadUtteranceView {
                     accepted: false,
                     resumed_playback: was_interrupting,
@@ -1093,12 +1052,6 @@ pub(super) async fn thread_utterance(
                     audio_byte_len,
                     elapsed,
                     0,
-                );
-                voice::abort_parallel_filler_task(
-                    &state.voice.metrics,
-                    parallel_filler_task.take(),
-                    "session",
-                    &filler_model,
                 );
                 return Err(err);
             }
@@ -1120,12 +1073,6 @@ pub(super) async fn thread_utterance(
     };
 
     if voice::is_empty_or_asr_hallucination(&transcript) {
-        voice::abort_parallel_filler_task(
-            &state.voice.metrics,
-            parallel_filler_task.take(),
-            "session",
-            &filler_model,
-        );
         return Ok(Json(ThreadUtteranceView {
             accepted: false,
             resumed_playback: was_interrupting,
@@ -1137,12 +1084,6 @@ pub(super) async fn thread_utterance(
     }
 
     if was_interrupting && voice::is_backchannel_continuation(&transcript) {
-        voice::abort_parallel_filler_task(
-            &state.voice.metrics,
-            parallel_filler_task.take(),
-            "session",
-            &filler_model,
-        );
         return Ok(Json(ThreadUtteranceView {
             accepted: false,
             resumed_playback: true,
@@ -1193,78 +1134,13 @@ pub(super) async fn thread_utterance(
         voice::build_voice_input_payload(&transcript, audio_ref.as_deref(), media_type.as_deref())?;
 
     let enqueued_at = Instant::now();
-    let (req_res, filler_bucket) = if let Some(handle) = parallel_filler_task.take() {
-        let req_res = enqueue_request(
-            state.clone(),
-            identity.user.clone(),
-            thread.id.clone(),
-            payload,
-        )
-        .await;
-        let run = voice::collect_parallel_filler_run(handle).await;
-        voice::record_filler_run(
-            &state.voice.metrics,
-            "session",
-            "audio_parallel",
-            &filler_model,
-            &run,
-        );
-        (req_res, run.bucket)
-    } else if !was_interrupting && !filler_model.is_empty() {
-        let (req_res, run) = tokio::join!(
-            enqueue_request(
-                state.clone(),
-                identity.user.clone(),
-                thread.id.clone(),
-                payload,
-            ),
-            voice::decide_voice_filler_measured(
-                &state,
-                &upstream,
-                &filler_model,
-                json!(transcript),
-                Duration::from_millis(1500),
-            )
-        );
-        voice::record_filler_run(
-            &state.voice.metrics,
-            "session",
-            "text_sync",
-            &filler_model,
-            &run,
-        );
-        (req_res, run.bucket)
-    } else {
-        let branch = if was_interrupting {
-            "skipped_interrupting"
-        } else {
-            "skipped_disabled"
-        };
-        state
-            .voice
-            .metrics
-            .record_filler_decision(super::voice_metrics::FillerDecisionRecord {
-                surface: "session",
-                branch,
-                outcome: "skipped",
-                bucket: "none",
-                model: &filler_model,
-                raw_choice: None,
-                confidence: None,
-                http_status: None,
-                latency_ms: None,
-                invoked: false,
-            });
-        let req_res = enqueue_request(
-            state.clone(),
-            identity.user.clone(),
-            thread.id.clone(),
-            payload,
-        )
-        .await;
-        (req_res, "none")
-    };
-    let req = req_res?;
+    let req = enqueue_request(
+        state.clone(),
+        identity.user.clone(),
+        thread.id.clone(),
+        payload,
+    )
+    .await?;
     let turn_id = req.record_idx.to_string();
     state.voice.metrics.record_turn_enqueued(
         &identity.user.id,
@@ -1274,7 +1150,7 @@ pub(super) async fn thread_utterance(
         utterance_started_at,
         enqueued_at,
         stt_ms,
-        filler_bucket,
+        "none",
     );
 
     if state
@@ -1282,7 +1158,7 @@ pub(super) async fn thread_utterance(
         .sessions
         .has_subscribers(&identity.user.id, &thread.id)
     {
-        let (tx, cancel) = state.voice.sessions.start_or_get_turn(
+        let (_tx, _cancel) = state.voice.sessions.start_or_get_turn(
             Arc::clone(&state.voice),
             &identity.user.id,
             &thread.id,
@@ -1294,24 +1170,6 @@ pub(super) async fn thread_utterance(
             &thread.id,
             make_state_event(&thread.id, Some(turn_id.clone()), "thinking"),
         );
-        if filler_bucket != "none" {
-            enqueue_filler_for_turn(
-                &state,
-                &identity.user,
-                &thread.id,
-                &tx,
-                cancel,
-                filler_bucket,
-            );
-        } else {
-            state.voice.metrics.record_filler_playback(
-                "session",
-                "decision_none",
-                "none",
-                Some(&turn_id),
-                None,
-            );
-        }
     }
 
     Ok(Json(ThreadUtteranceView {
@@ -1408,7 +1266,7 @@ pub(super) fn push_tool_working(state: &AppState, user: &User, thread_id: &str, 
         .sessions
         .allow_working_filler(&user.id, thread_id)
     {
-        enqueue_filler_for_turn(state, user, thread_id, &tx, cancel, "working");
+        enqueue_cached_filler_for_turn(state, user, thread_id, &tx, &cancel, "working");
     }
 }
 

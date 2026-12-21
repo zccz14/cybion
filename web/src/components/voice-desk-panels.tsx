@@ -28,7 +28,6 @@ import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@zccz14/cybion-components/internal"
 import type { FillerProgress } from "@/lib/voice-fillers"
 import {
-  DEFAULT_FILLER_DECISION_MODEL,
   filterVoiceOptions,
   voiceCopy,
   type DeskMeterState,
@@ -42,10 +41,7 @@ export type VoiceSettingsDraft = {
   tts_model: string
   tts_voice: string
   wake_words: string[]
-  filler_decision_model: string
 }
-
-const DECISION_OFF_SENTINEL = "__decision_off__"
 
 function meterBarHeights(state: DeskMeterState, levels: readonly number[]): number[] {
   const count = 32
@@ -454,14 +450,11 @@ function VoiceSearchSelect({
 
 export type VoiceConfigCatalogProps = {
   ttsModels: readonly string[]
-  decisionModels: readonly string[]
   voices: readonly VoiceOption[]
   voicesModel: string
   loadingTts: boolean
-  loadingDecision: boolean
   loadingVoices: boolean
   ttsError?: string | null
-  decisionError?: string | null
   voicesError?: string | null
   fillersEnabled?: boolean
   onFillersEnabledChange?: (enabled: boolean) => void
@@ -529,13 +522,10 @@ function VoiceConfigFields({
   draft,
   onChange,
   ttsModels,
-  decisionModels,
   voices,
   loadingTts,
-  loadingDecision,
   loadingVoices,
   ttsError,
-  decisionError,
   voicesError,
   fillersEnabled,
   onFillersEnabledChange,
@@ -563,15 +553,7 @@ function VoiceConfigFields({
     () => voices.map((voice) => ({ value: voice.id, label: voice.name, note: voice.note })),
     [voices],
   )
-  const decisionOptions = useMemo<SelectableVoiceOption[]>(() => {
-    const merged = decisionModels.includes(DEFAULT_FILLER_DECISION_MODEL)
-      ? [...decisionModels]
-      : [DEFAULT_FILLER_DECISION_MODEL, ...decisionModels]
-    return [
-      { value: DECISION_OFF_SENTINEL, label: t.fillerDecisionOff },
-      ...merged.map((model) => ({ value: model, label: model })),
-    ]
-  }, [decisionModels, t.fillerDecisionOff])
+
 
   return (
     <div className="grid gap-4">
@@ -707,30 +689,7 @@ function VoiceConfigFields({
             </div>
           )}
 
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <Label htmlFor="voice-filler-decision-select">{t.fillerDecisionModel}</Label>
-            <VoiceSearchSelect
-              id="voice-filler-decision-select"
-              ariaLabel={t.fillerDecisionModel}
-              value={draft.filler_decision_model || DECISION_OFF_SENTINEL}
-              options={decisionOptions}
-              placeholder={t.fillerDecisionOff}
-              searchPlaceholder={t.searchModelPlaceholder}
-              emptyHint={t.noModelsAvailable}
-              loadingLabel={t.loadingModels}
-              loading={loadingDecision}
-              error={decisionError ? `${t.catalogLoadFailed}: ${decisionError}` : null}
-              customLabelTemplate={t.useCustomValue}
-              searchEmptyLabel={t.searchEmpty}
-              onChange={(value) =>
-                onChange({
-                  ...draft,
-                  filler_decision_model: value === DECISION_OFF_SENTINEL ? "" : value,
-                })
-              }
-            />
-            <p className="text-xs text-muted-foreground">{t.fillerDecisionModelHint}</p>
-          </div>
+
         </div>
       </div>
     </div>
@@ -764,7 +723,6 @@ export function VoiceSetupCard(props: VoiceConfigCatalogProps & {
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
     wake_words: settings.wake_words,
-    filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
   useEffect(() => {
@@ -862,7 +820,6 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
     wake_words: settings.wake_words,
-    filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
   useEffect(() => {
@@ -871,8 +828,7 @@ export function VoiceSettingsDialog(props: VoiceConfigCatalogProps & {
         tts_model: settings.tts_model,
         tts_voice: settings.tts_voice,
         wake_words: settings.wake_words,
-        filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
-      })
+          })
     }
     wasOpenRef.current = open
   }, [open, settings])
@@ -950,7 +906,6 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
     tts_model: settings.tts_model,
     tts_voice: settings.tts_voice,
     wake_words: settings.wake_words,
-    filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
   })
 
   useEffect(() => {
@@ -959,8 +914,7 @@ export function VoiceSettingsPanel(props: VoiceConfigCatalogProps & {
         tts_model: settings.tts_model,
         tts_voice: settings.tts_voice,
         wake_words: settings.wake_words,
-        filler_decision_model: settings.filler_decision_model ?? DEFAULT_FILLER_DECISION_MODEL,
-      })
+          })
     }
     wasActiveRef.current = active
   }, [active, settings])

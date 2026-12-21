@@ -13,7 +13,6 @@ async function stubVoiceApi(page: Page, ready = true) {
     presence_mode: "solo",
     wake_words: ["Cybion", "赛比翁"],
     master_thread_id: ready ? "th-master-1" : null,
-    filler_decision_model: "gemini-decision-1",
     norm_configured: true,
     ready,
     updated_at: 1,
@@ -159,9 +158,10 @@ test("settings dialog shows voice preset summary, filtered searchable TTS/decisi
   const dialog = page.getByRole("dialog", { name: "语音配置" })
   await expect(dialog).toBeVisible()
 
-  // Only tts and decision catalogs are fetched (STT and chat models live in the built-in voice preset)
-  await expect.poll(() => modelQueries).toEqual(expect.arrayContaining(["tts", "decision"]))
-  expect(modelQueries).not.toContain("sst")
+  // Only the tts catalog is fetched (STT and chat live in the built-in voice preset; cloud decision models are removed)
+  await expect.poll(() => modelQueries).toEqual(["tts"])
+  expect(modelQueries).not.toContain("decision")
+  expect(modelQueries).not.toContain("stt")
   expect(modelQueries).not.toContain("chat")
 
   // Voice preset summary card shows effective model, effort, STT, and direct link to /presets?edit=voice
@@ -187,13 +187,8 @@ test("settings dialog shows voice preset summary, filtered searchable TTS/decisi
 
   await expect(dialog.locator("#voice-voice-select")).toContainText("Rachel")
 
-  // Verify filler decision model defaults to gemini-decision-1 and can be switched
-  const decisionTrigger = dialog.locator("#voice-filler-decision-select")
-  await expect(decisionTrigger).toContainText("gemini-decision-1")
-  await decisionTrigger.click()
-  const decisionListbox = page.getByRole("listbox", { name: "垫音决策模型" })
-  await expect(decisionListbox).toContainText("jev-1.14")
-  await decisionListbox.getByRole("option", { name: /jev-1\.14/ }).click()
+  // Cloud filler decision selector is removed in favor of sub-20ms local Web Audio cues
+  await expect(dialog.locator("#voice-filler-decision-select")).toHaveCount(0)
 
   await dialog.getByRole("button", { name: "保存并启用" }).click()
   await expect(dialog).toBeHidden()
@@ -201,8 +196,8 @@ test("settings dialog shows voice preset summary, filtered searchable TTS/decisi
   expect(payload).toMatchObject({
     tts_model: "eleven_v3",
     tts_voice: "rachel",
-    filler_decision_model: "jev-1.14",
   })
+  expect(payload).not.toHaveProperty("filler_decision_model")
   expect(payload).not.toHaveProperty("stt_model")
   expect(payload).not.toHaveProperty("router_model")
   expect(payload).not.toHaveProperty("router_reasoning_effort")

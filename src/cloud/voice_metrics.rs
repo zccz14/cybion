@@ -213,6 +213,7 @@ pub(super) struct VoiceMetrics {
     revision: AtomicU64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(super) struct FillerDecisionRecord<'a> {
     pub(super) surface: &'static str,
@@ -267,6 +268,7 @@ impl VoiceMetrics {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub(super) fn record_filler_decision(&self, rec: FillerDecisionRecord<'_>) {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());

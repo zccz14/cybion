@@ -17,11 +17,11 @@ import {
   SentenceSpeechPlayer,
   VoiceCaptureEngine,
   type InterruptedPlaybackContext,
+  type VoiceFeedbackCue,
   type VoiceSegmentMeta,
 } from "@/lib/voice-audio"
 import {
   allFillerEntries,
-  fillerCategoryForBucket,
   pickCachedFiller,
   readFillersEnabled,
   warmVoiceFillers,
@@ -135,7 +135,7 @@ export function useVoiceDeskRuntime(
   const [unreadCount, setUnreadCount] = useState(0)
 
   const [micActive, setMicActive] = useState(false)
-  const [muted, setMuted] = useState(false)
+  const [muted, setMutedState] = useState(false)
   const [outputMuted, setOutputMutedState] = useState<boolean>(() => readOutputMuted())
   const [processing, setProcessing] = useState(false)
   const [speaking, setSpeaking] = useState(false)
@@ -172,6 +172,8 @@ export function useVoiceDeskRuntime(
   const briefingCooldownUntilRef = useRef<number>(0)
   const lastFillerByCategoryRef = useRef<Record<string, string | null>>({})
   const lastFillerAtRef = useRef<number>(0)
+  const lastTurnAckCueAtRef = useRef<number>(0)
+  const micActiveRef = useRef<boolean>(false)
   const fillersEnabledRef = useRef<boolean>(fillersEnabled)
   const outputMutedRef = useRef<boolean>(outputMuted)
   const repliedTurnIdsRef = useRef<Set<string>>(new Set())
@@ -241,6 +243,32 @@ export function useVoiceDeskRuntime(
     setMasterToolStatus(null)
   }, [])
 
+  const playFeedbackCue = useCallback(
+    (cue: VoiceFeedbackCue, options?: { minGapMs?: number }): boolean => {
+      if (!fillersEnabledRef.current || outputMutedRef.current) return false
+      if (cue === "turn_ack" && options?.minGapMs) {
+        const nowMs = Date.now()
+        if (nowMs - lastTurnAckCueAtRef.current < options.minGapMs) return false
+        lastTurnAckCueAtRef.current = nowMs
+      }
+      return ensurePlayer().playFeedbackCue(cue)
+    },
+    [ensurePlayer],
+  )
+
+  const setMuted = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setMutedState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next
+        if (resolved !== prev && micActiveRef.current) {
+          playFeedbackCue(resolved ? "mic_mute" : "mic_unmute")
+        }
+        return resolved
+      })
+    },
+    [playFeedbackCue],
+  )
+
   const setFillersEnabled = useCallback((enabled: boolean) => {
     setFillersEnabledState(enabled)
     fillersEnabledRef.current = enabled
@@ -296,13 +324,6 @@ export function useVoiceDeskRuntime(
     staleTime: 5 * 60_000,
     retry: false,
   })
-  const decisionCatalog = useQuery({
-    queryKey: ["voice-models", "decision", sessionId],
-    queryFn: ({ signal }) => request<UpstreamCatalog>("/api/integrations/upstreams/models?kind=decision", { signal }),
-    enabled: catalogNeeded,
-    staleTime: 5 * 60_000,
-    retry: false,
-  })
   const voicesCatalog = useQuery({
     queryKey: ["voice-voices", activeTtsModel, sessionId],
     queryFn: ({ signal }) =>
@@ -316,20 +337,19 @@ export function useVoiceDeskRuntime(
   })
 
   const ttsModels = useMemo(() => flattenCatalog(ttsCatalog.data), [ttsCatalog.data])
-  const decisionModels = useMemo(() => flattenCatalog(decisionCatalog.data), [decisionCatalog.data])
   const ttsError = catalogErrorMessage(ttsCatalog.data, ttsCatalog.error)
-  const decisionError = catalogErrorMessage(decisionCatalog.data, decisionCatalog.error)
   const voices = voicesCatalog.data?.voices ?? []
   const voicesModel = voicesCatalog.data?.model ?? ""
   const voicesError = voicesCatalog.error ? errorMessage(voicesCatalog.error) : null
 
   useEffect(() => {
+    micActiveRef.current = micActive
     speakingRef.current = speaking
     processingRef.current = processing
     hotWindowRef.current = hotWindowUntil
     settingsRef.current = settings
     modalOpenRef.current = modalOpen
-  }, [speaking, processing, hotWindowUntil, settings, modalOpen])
+  }, [micActive, speaking, processing, hotWindowUntil, settings, modalOpen])
 
   useEffect(() => {
     if (typeof window === "undefined") return
@@ -540,7 +560,6 @@ export function useVoiceDeskRuntime(
       pendingInterruptRef.current = null
       playerRef.current?.discardSuspended()
 
-      let chimeJustPlayed = false
       if (settingsRef.current?.presence_mode === "shared") {
         const nowMs = Date.now()
         const wasHot = hotWindowRef.current > nowMs
@@ -555,7 +574,6 @@ export function useVoiceDeskRuntime(
           let chimeStatus: "played" | "muted" | "failed" = "muted"
           if (!outputMutedRef.current) {
             const ok = ensurePlayer().playWakeChime()
-            chimeJustPlayed = ok
             chimeStatus = ok ? "played" : "failed"
           }
           emitTelemetry([
@@ -587,100 +605,6 @@ export function useVoiceDeskRuntime(
         suppressedTurnIdsRef.current.delete(turnKey)
         setMasterRunning(Boolean(result.streaming))
         setMasterToolStatus(null)
-
-        const fillerCategory = fillerCategoryForBucket(result.filler_bucket)
-        if (!fillerCategory) {
-          emitTelemetry([
-            {
-              kind: "filler_playback",
-              outcome: "decision_none",
-              bucket: "none",
-              turn_id: turnKey,
-            },
-          ])
-        } else if (!result.streaming || repliedTurnIdsRef.current.has(turnKey)) {
-          emitTelemetry([
-            {
-              kind: "filler_playback",
-              outcome: "preempted_by_reply",
-              bucket: fillerCategory,
-              turn_id: turnKey,
-            },
-          ])
-        } else if (userSpeakingRef.current) {
-          emitTelemetry([
-            {
-              kind: "filler_playback",
-              outcome: "dropped_user_speaking",
-              bucket: fillerCategory,
-              turn_id: turnKey,
-            },
-          ])
-        } else if (speakingRef.current) {
-          emitTelemetry([
-            {
-              kind: "filler_playback",
-              outcome: "dropped_already_speaking",
-              bucket: fillerCategory,
-              turn_id: turnKey,
-            },
-          ])
-        } else if (chimeJustPlayed) {
-          clearPendingChimeFillerTimer()
-          const delayMs = 160
-          pendingChimeFillerTimerRef.current = window.setTimeout(() => {
-            pendingChimeFillerTimerRef.current = null
-            if (repliedTurnIdsRef.current.has(turnKey)) {
-              emitTelemetry([
-                {
-                  kind: "filler_playback",
-                  outcome: "preempted_by_reply",
-                  bucket: fillerCategory,
-                  turn_id: turnKey,
-                  delay_ms: delayMs,
-                },
-              ])
-              return
-            }
-            if (userSpeakingRef.current) {
-              emitTelemetry([
-                {
-                  kind: "filler_playback",
-                  outcome: "dropped_user_speaking",
-                  bucket: fillerCategory,
-                  turn_id: turnKey,
-                  delay_ms: delayMs,
-                },
-              ])
-              return
-            }
-            if (speakingRef.current) {
-              emitTelemetry([
-                {
-                  kind: "filler_playback",
-                  outcome: "dropped_already_speaking",
-                  bucket: fillerCategory,
-                  turn_id: turnKey,
-                  delay_ms: delayMs,
-                },
-              ])
-              return
-            }
-            playCachedFiller(fillerCategory, {
-              minGapMs: 3_000,
-              turnId: turnKey,
-              reportTelemetry: true,
-              delayMs,
-            })
-          }, delayMs)
-        } else {
-          playCachedFiller(fillerCategory, {
-            minGapMs: 3_000,
-            turnId: turnKey,
-            reportTelemetry: true,
-          })
-        }
-
         if (result.sentences.length > 0 && !result.streaming) {
           void speakNow(result.sentences)
         }
@@ -1015,6 +939,7 @@ export function useVoiceDeskRuntime(
       captureRef.current = null
       setMicActive(false)
       setLevels([])
+      playFeedbackCue("call_end")
       return
     }
     ensurePlayer().unlock()
@@ -1042,6 +967,7 @@ export function useVoiceDeskRuntime(
       onBargeInConfirm: () => {
         suppressActiveMasterTurn()
         notifyServerInterrupt()
+        playFeedbackCue("interrupt")
       },
       onSpeechAbort: () => {
         userSpeakingRef.current = false
@@ -1065,6 +991,12 @@ export function useVoiceDeskRuntime(
             audio_bytes: blob.size,
           },
         ])
+        const effectivePresence = settingsRef.current?.presence_mode ?? "solo"
+        const inHotWindow = Date.now() < hotWindowRef.current
+        const wasInterrupting = Boolean(meta?.wasInterrupting || pendingInterruptRef.current)
+        if (!wasInterrupting && (effectivePresence === "solo" || inHotWindow) && (meta?.voicedMs ?? 400) >= 300) {
+          playFeedbackCue("turn_ack", { minGapMs: 1_500 })
+        }
         void submitUtterance({ audio: blob, meta })
       },
       onError: (msg) => setErrorBanner(msg),
@@ -1080,6 +1012,7 @@ export function useVoiceDeskRuntime(
       ensurePlayer().unlock()
       captureRef.current = engine
       setMicActive(true)
+      playFeedbackCue("call_start")
     } catch (error) {
       const msg =
         error instanceof Error && error.message === "UNSUPPORTED_MEDIA_RECORDER"
@@ -1087,7 +1020,7 @@ export function useVoiceDeskRuntime(
           : t.micDenied
       setErrorBanner(msg)
     }
-  }, [clearPendingChimeFillerTimer, emitTelemetry, ensurePlayer, maybeReportQuickFalseWakeCancel, micActive, muted, notifyServerInterrupt, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
+  }, [clearPendingChimeFillerTimer, emitTelemetry, ensurePlayer, maybeReportQuickFalseWakeCancel, micActive, muted, notifyServerInterrupt, playFeedbackCue, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
 
   const handleSkipSpeech = useCallback(() => {
     maybeReportQuickFalseWakeCancel()
@@ -1097,7 +1030,8 @@ export function useVoiceDeskRuntime(
     notifyServerInterrupt()
     playerRef.current?.stop()
     setSpeaking(false)
-  }, [clearPendingChimeFillerTimer, maybeReportQuickFalseWakeCancel, notifyServerInterrupt, suppressActiveMasterTurn])
+    playFeedbackCue("interrupt")
+  }, [clearPendingChimeFillerTimer, maybeReportQuickFalseWakeCancel, notifyServerInterrupt, playFeedbackCue, suppressActiveMasterTurn])
 
   const shortcutsActive = !globalMode || modalOpen
 
@@ -1138,7 +1072,7 @@ export function useVoiceDeskRuntime(
     return () => {
       window.removeEventListener("keydown", onKeyDown)
     }
-  }, [globalMode, handleSkipSpeech, modalTab, setOutputMuted, settingsOpen, shortcutsActive, toggleMic])
+  }, [globalMode, handleSkipSpeech, modalTab, setMuted, setOutputMuted, settingsOpen, shortcutsActive, toggleMic])
 
   const handleSaveSettings = useCallback(
     (draft: VoiceSettingsDraft) => {
@@ -1146,7 +1080,6 @@ export function useVoiceDeskRuntime(
         tts_model: draft.tts_model,
         tts_voice: draft.tts_voice,
         wake_words: draft.wake_words,
-        filler_decision_model: draft.filler_decision_model,
       })
     },
     [saveSettingsMutation],
@@ -1227,11 +1160,8 @@ export function useVoiceDeskRuntime(
     setFillersEnabled,
     fillerProgress,
     ttsModels,
-    decisionModels,
     ttsLoading: ttsCatalog.isLoading || ttsCatalog.isFetching,
-    decisionLoading: decisionCatalog.isLoading || decisionCatalog.isFetching,
     ttsError,
-    decisionError,
     voices,
     voicesModel,
     voicesLoading: voicesCatalog.isLoading || voicesCatalog.isFetching,
