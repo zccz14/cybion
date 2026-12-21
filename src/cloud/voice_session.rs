@@ -91,6 +91,7 @@ enum PipelineCommand {
         text: String,
         rx: oneshot::Receiver<Option<(String, String)>>,
         is_filler: bool,
+        filler_bucket: &'static str,
     },
     Finish {
         done: ThreadVoiceEvent,
@@ -390,15 +391,39 @@ impl ThreadVoiceHub {
                         text,
                         rx: audio_rx,
                         is_filler,
+                        filler_bucket,
                     } => {
                         let synthesized = audio_rx.await.ok().flatten();
                         if cancel_worker.load(Ordering::SeqCst) {
+                            if is_filler {
+                                hub.metrics.record_filler_playback(
+                                    "session",
+                                    "session_cancelled",
+                                    filler_bucket,
+                                    Some(&turn_owned),
+                                    None,
+                                );
+                            }
                             break;
                         }
                         let (audio_base64, media_type) = match synthesized {
                             Some((b64, mime)) => (Some(b64), Some(mime)),
                             None => (None, None),
                         };
+                        if is_filler {
+                            let outcome = if audio_base64.is_some() {
+                                "session_sent_sse"
+                            } else {
+                                "session_tts_failed"
+                            };
+                            hub.metrics.record_filler_playback(
+                                "session",
+                                outcome,
+                                filler_bucket,
+                                Some(&turn_owned),
+                                None,
+                            );
+                        }
                         seq += 1;
                         if !is_filler {
                             hub.sessions.publish(
@@ -649,6 +674,7 @@ fn spawn_sentence_synthesis(
             text: sentence.clone(),
             rx: oneshot_rx,
             is_filler,
+            filler_bucket: "none",
         })
         .is_err()
     {
@@ -679,7 +705,7 @@ fn enqueue_filler_for_turn(
     thread_id: &str,
     tx: &mpsc::UnboundedSender<PipelineCommand>,
     cancel: Arc<AtomicBool>,
-    bucket: &str,
+    bucket: &'static str,
 ) {
     let Some(phrase) = state
         .voice
@@ -698,6 +724,7 @@ fn enqueue_filler_for_turn(
             text: phrase_owned.clone(),
             rx: oneshot_rx,
             is_filler: true,
+            filler_bucket: bucket,
         })
         .is_err()
     {
@@ -970,8 +997,10 @@ pub(super) async fn thread_utterance(
         .unwrap_or(settings.effective_stt_model.as_str())
         .to_owned();
 
+    let utterance_started_at = Instant::now();
     let filler_model = settings.filler_decision_model.trim().to_owned();
-    let mut parallel_filler_task: Option<tokio::task::JoinHandle<&'static str>> = None;
+    let mut parallel_filler_task: Option<tokio::task::JoinHandle<voice::FillerDecisionRun>> = None;
+    let mut stt_ms: Option<u64> = None;
 
     let (transcript, audio_ref, media_type) = if let Some(bytes) = audio_bytes {
         if effective_stt.is_empty() {
@@ -979,6 +1008,7 @@ pub(super) async fn thread_utterance(
                 "speech-to-text model must be configured in the voice Thread preset first",
             ));
         }
+        let audio_byte_len = bytes.len();
         let reference = objects::put(&state.data_dir, &bytes)?;
 
         if !was_interrupting
@@ -990,7 +1020,7 @@ pub(super) async fn thread_utterance(
             let upstream_clone = upstream.clone();
             let model_clone = filler_model.clone();
             parallel_filler_task = Some(tokio::spawn(async move {
-                voice::decide_voice_filler(
+                voice::decide_voice_filler_measured(
                     &state_clone,
                     &upstream_clone,
                     &model_clone,
@@ -1001,6 +1031,7 @@ pub(super) async fn thread_utterance(
             }));
         }
 
+        let stt_started = Instant::now();
         let (text, _req_id) = match transcribe_audio(
             &state,
             &upstream,
@@ -1012,11 +1043,37 @@ pub(super) async fn thread_utterance(
         )
         .await
         {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                let elapsed = stt_started.elapsed().as_millis() as u64;
+                stt_ms = Some(elapsed);
+                state.voice.metrics.record_stt(
+                    "session",
+                    "ok",
+                    "solo",
+                    &effective_stt,
+                    audio_byte_len,
+                    elapsed,
+                    pair.0.chars().count(),
+                );
+                pair
+            }
             Err(err) if voice::is_no_speech_asr_error(&err.message) => {
-                if let Some(handle) = parallel_filler_task.take() {
-                    handle.abort();
-                }
+                let elapsed = stt_started.elapsed().as_millis() as u64;
+                state.voice.metrics.record_stt(
+                    "session",
+                    "no_speech",
+                    "solo",
+                    &effective_stt,
+                    audio_byte_len,
+                    elapsed,
+                    0,
+                );
+                voice::abort_parallel_filler_task(
+                    &state.voice.metrics,
+                    parallel_filler_task.take(),
+                    "session",
+                    &filler_model,
+                );
                 return Ok(Json(ThreadUtteranceView {
                     accepted: false,
                     resumed_playback: was_interrupting,
@@ -1027,9 +1084,22 @@ pub(super) async fn thread_utterance(
                 }));
             }
             Err(err) => {
-                if let Some(handle) = parallel_filler_task.take() {
-                    handle.abort();
-                }
+                let elapsed = stt_started.elapsed().as_millis() as u64;
+                state.voice.metrics.record_stt(
+                    "session",
+                    "error",
+                    "solo",
+                    &effective_stt,
+                    audio_byte_len,
+                    elapsed,
+                    0,
+                );
+                voice::abort_parallel_filler_task(
+                    &state.voice.metrics,
+                    parallel_filler_task.take(),
+                    "session",
+                    &filler_model,
+                );
                 return Err(err);
             }
         };
@@ -1050,9 +1120,12 @@ pub(super) async fn thread_utterance(
     };
 
     if voice::is_empty_or_asr_hallucination(&transcript) {
-        if let Some(handle) = parallel_filler_task.take() {
-            handle.abort();
-        }
+        voice::abort_parallel_filler_task(
+            &state.voice.metrics,
+            parallel_filler_task.take(),
+            "session",
+            &filler_model,
+        );
         return Ok(Json(ThreadUtteranceView {
             accepted: false,
             resumed_playback: was_interrupting,
@@ -1064,9 +1137,12 @@ pub(super) async fn thread_utterance(
     }
 
     if was_interrupting && voice::is_backchannel_continuation(&transcript) {
-        if let Some(handle) = parallel_filler_task.take() {
-            handle.abort();
-        }
+        voice::abort_parallel_filler_task(
+            &state.voice.metrics,
+            parallel_filler_task.take(),
+            "session",
+            &filler_model,
+        );
         return Ok(Json(ThreadUtteranceView {
             accepted: false,
             resumed_playback: true,
@@ -1116,6 +1192,7 @@ pub(super) async fn thread_utterance(
     let payload =
         voice::build_voice_input_payload(&transcript, audio_ref.as_deref(), media_type.as_deref())?;
 
+    let enqueued_at = Instant::now();
     let (req_res, filler_bucket) = if let Some(handle) = parallel_filler_task.take() {
         let req_res = enqueue_request(
             state.clone(),
@@ -1124,17 +1201,24 @@ pub(super) async fn thread_utterance(
             payload,
         )
         .await;
-        let bucket = voice::collect_parallel_filler_bucket(handle).await;
-        (req_res, bucket)
+        let run = voice::collect_parallel_filler_run(handle).await;
+        voice::record_filler_run(
+            &state.voice.metrics,
+            "session",
+            "audio_parallel",
+            &filler_model,
+            &run,
+        );
+        (req_res, run.bucket)
     } else if !was_interrupting && !filler_model.is_empty() {
-        let (req_res, bucket) = tokio::join!(
+        let (req_res, run) = tokio::join!(
             enqueue_request(
                 state.clone(),
                 identity.user.clone(),
                 thread.id.clone(),
                 payload,
             ),
-            voice::decide_voice_filler(
+            voice::decide_voice_filler_measured(
                 &state,
                 &upstream,
                 &filler_model,
@@ -1142,8 +1226,35 @@ pub(super) async fn thread_utterance(
                 Duration::from_millis(1500),
             )
         );
-        (req_res, bucket)
+        voice::record_filler_run(
+            &state.voice.metrics,
+            "session",
+            "text_sync",
+            &filler_model,
+            &run,
+        );
+        (req_res, run.bucket)
     } else {
+        let branch = if was_interrupting {
+            "skipped_interrupting"
+        } else {
+            "skipped_disabled"
+        };
+        state
+            .voice
+            .metrics
+            .record_filler_decision(super::voice_metrics::FillerDecisionRecord {
+                surface: "session",
+                branch,
+                outcome: "skipped",
+                bucket: "none",
+                model: &filler_model,
+                raw_choice: None,
+                confidence: None,
+                http_status: None,
+                latency_ms: None,
+                invoked: false,
+            });
         let req_res = enqueue_request(
             state.clone(),
             identity.user.clone(),
@@ -1155,6 +1266,16 @@ pub(super) async fn thread_utterance(
     };
     let req = req_res?;
     let turn_id = req.record_idx.to_string();
+    state.voice.metrics.record_turn_enqueued(
+        &identity.user.id,
+        &thread.id,
+        req.record_idx,
+        "session",
+        utterance_started_at,
+        enqueued_at,
+        stt_ms,
+        filler_bucket,
+    );
 
     if state
         .voice
@@ -1181,6 +1302,14 @@ pub(super) async fn thread_utterance(
                 &tx,
                 cancel,
                 filler_bucket,
+            );
+        } else {
+            state.voice.metrics.record_filler_playback(
+                "session",
+                "decision_none",
+                "none",
+                Some(&turn_id),
+                None,
             );
         }
     }

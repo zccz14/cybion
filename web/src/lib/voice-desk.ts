@@ -98,6 +98,116 @@ export type BriefingQueueItem = {
 }
 
 export const HOT_WINDOW_MS = 45_000
+export const HOT_WINDOW_REFRESH_PROBE_KEY = "cybion:voice-hot-window-probe"
+
+export type WakeWindowState = "cold" | "hot" | "solo"
+
+export type FillerPlaybackOutcome =
+  | "played"
+  | "preempted_by_reply"
+  | "interrupted_by_user"
+  | "dropped_cache_miss"
+  | "dropped_disabled"
+  | "dropped_muted"
+  | "dropped_cooldown"
+  | "dropped_user_speaking"
+  | "dropped_already_speaking"
+  | "dropped_autoplay_blocked"
+  | "decision_none"
+
+export type WakeFunnelStage =
+  | "cold_speech_start"
+  | "cold_speech_abort"
+  | "cold_segment_emitted"
+  | "hot_speech_start"
+  | "hot_speech_abort"
+  | "hot_segment_emitted"
+  | "solo_speech_start"
+  | "solo_speech_abort"
+  | "solo_segment_emitted"
+  | "queue_dropped"
+  | "wake_false_positive_cancel"
+
+export type HotWindowAction =
+  | "opened"
+  | "extended"
+  | "expired"
+  | "cleared_refresh"
+  | "cleared_mode_switch"
+  | "cleared_hangup"
+
+export type ChimeStatus = "played" | "muted" | "failed" | "none"
+
+export type VoiceTelemetryEvent =
+  | {
+      kind: "filler_playback"
+      outcome: FillerPlaybackOutcome
+      bucket: string
+      turn_id?: string
+      delay_ms?: number
+    }
+  | {
+      kind: "wake_funnel"
+      presence_mode: PresenceMode
+      window_state: WakeWindowState
+      stage: WakeFunnelStage
+      voiced_ms?: number
+      audio_bytes?: number
+    }
+  | {
+      kind: "hot_window"
+      action: HotWindowAction
+      chime_status?: ChimeStatus
+      remaining_ms?: number
+    }
+
+export function classifyWakeWindowState(
+  presenceMode: PresenceMode,
+  hotWindowUntil: number,
+  nowMs: number,
+): WakeWindowState {
+  if (presenceMode !== "shared") return "solo"
+  return hotWindowUntil > nowMs ? "hot" : "cold"
+}
+
+/**
+ * Probes sessionStorage on mount to detect whether a page refresh wiped an
+ * active hot window (without restoring it, preserving current semantics).
+ */
+export function detectHotWindowRefreshClear(
+  storage: Pick<Storage, "getItem" | "removeItem"> | null | undefined,
+  nowMs: number,
+): number | null {
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(HOT_WINDOW_REFRESH_PROBE_KEY)
+    storage.removeItem(HOT_WINDOW_REFRESH_PROBE_KEY)
+    if (!raw) return null
+    const until = Number(raw)
+    if (Number.isFinite(until) && until > nowMs) {
+      return Math.round(until - nowMs)
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null
+}
+
+export function writeHotWindowRefreshProbe(
+  storage: Pick<Storage, "setItem" | "removeItem"> | null | undefined,
+  untilMs: number,
+): void {
+  if (!storage) return
+  try {
+    if (untilMs > 0) {
+      storage.setItem(HOT_WINDOW_REFRESH_PROBE_KEY, String(untilMs))
+    } else {
+      storage.removeItem(HOT_WINDOW_REFRESH_PROBE_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const PRIORITY_WEIGHT: Record<VoicePriority, number> = { P0: 0, P1: 1, P2: 2 }
 
