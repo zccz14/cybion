@@ -47,7 +47,6 @@ import {
   type VoiceThreadSummary,
 } from "@/lib/voice-desk"
 
-const ALWAYS_ON_STORAGE_KEY = "cybion:voice-always-on"
 const OUTPUT_MUTED_STORAGE_KEY = "cybion:voice-output-muted"
 
 type UpstreamCatalog = {
@@ -67,22 +66,6 @@ export type VoiceDeskProps = {
   ) => Promise<Blob>
   getBearer: () => Promise<string>
   disableLiveStream?: boolean
-}
-
-function readAlwaysOn(): boolean {
-  try {
-    return window.localStorage.getItem(ALWAYS_ON_STORAGE_KEY) === "1"
-  } catch {
-    return false
-  }
-}
-
-function writeAlwaysOn(enabled: boolean): void {
-  try {
-    window.localStorage.setItem(ALWAYS_ON_STORAGE_KEY, enabled ? "1" : "0")
-  } catch {
-    // ignore storage failures
-  }
 }
 
 function readOutputMuted(): boolean {
@@ -143,7 +126,6 @@ export function useVoiceDeskRuntime(
 
   const [modalOpen, setModalOpenState] = useState(false)
   const [modalTab, setModalTab] = useState<VoiceDeskModalTab>("control")
-  const [alwaysOn, setAlwaysOnState] = useState<boolean>(() => (globalMode ? readAlwaysOn() : true))
   const [unreadCount, setUnreadCount] = useState(0)
 
   const [micActive, setMicActive] = useState(false)
@@ -247,21 +229,10 @@ export function useVoiceDeskRuntime(
     setUnreadCount(0)
   }, [ensurePlayer])
 
-  const setAlwaysOn = useCallback(
-    (enabled: boolean) => {
-      setAlwaysOnState(enabled)
-      if (globalMode) writeAlwaysOn(enabled)
-    },
-    [globalMode],
-  )
-
-  const isLiveInterested = !globalMode || alwaysOn || micActive || modalOpen
-
   const stateQuery = useQuery({
     queryKey: ["voice-desk-state", sessionId],
     queryFn: ({ signal }) => request<VoiceDeskState>("/api/voice/state", { signal }),
-    enabled: isLiveInterested,
-    refetchInterval: isLiveInterested ? 8_000 : false,
+    refetchInterval: 8_000,
   })
 
   const settings = stateQuery.data?.settings ?? null
@@ -622,7 +593,7 @@ export function useVoiceDeskRuntime(
     [enqueueStreamSentence, globalMode, playCachedFiller, queryClient, sessionId],
   )
 
-  const streamShouldConnect = !disableLiveStream && isLiveInterested
+  const streamShouldConnect = !disableLiveStream
 
   useEffect(() => {
     if (!streamShouldConnect) {
@@ -668,7 +639,7 @@ export function useVoiceDeskRuntime(
 
   useEffect(() => {
     const total = allFillerEntries(language).length
-    if (disableLiveStream || !isLiveInterested || !fillersEnabled || !fillerReady || outputMuted) {
+    if (disableLiveStream || !fillersEnabled || !fillerReady || outputMuted) {
       setFillerProgress((prev) => ({
         ready: fillersEnabled ? prev.ready : 0,
         total,
@@ -685,7 +656,7 @@ export function useVoiceDeskRuntime(
       controller.signal,
     )
     return () => controller.abort()
-  }, [disableLiveStream, fillerReady, fillerTtsModel, fillerTtsVoice, fillersEnabled, isLiveInterested, language, outputMuted, requestSpeechBlob])
+  }, [disableLiveStream, fillerReady, fillerTtsModel, fillerTtsVoice, fillersEnabled, language, outputMuted, requestSpeechBlob])
 
   useEffect(() => {
     if (briefingQueue.length === 0) return
@@ -730,7 +701,6 @@ export function useVoiceDeskRuntime(
   }, [muted, presenceMode, speaking])
 
   useEffect(() => {
-    if (!isLiveInterested) return
     const handleGesture = () => {
       const player = ensurePlayer()
       if (player.needsUnlock()) {
@@ -745,7 +715,7 @@ export function useVoiceDeskRuntime(
       window.removeEventListener("touchstart", handleGesture, true)
       window.removeEventListener("keydown", handleGesture, true)
     }
-  }, [ensurePlayer, isLiveInterested])
+  }, [ensurePlayer])
 
   useEffect(() => {
     return () => {
@@ -928,8 +898,6 @@ export function useVoiceDeskRuntime(
     openModal,
     modalTab,
     setModalTab,
-    alwaysOn,
-    setAlwaysOn,
     unreadCount,
     micActive,
     muted,

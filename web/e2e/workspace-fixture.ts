@@ -100,6 +100,26 @@ export async function stubWorkspace(page: Page, options: {
       requests.push(path + url.search)
       if (!["GET", "HEAD"].includes(request.method())) writes.push({ path, body: request.postDataJSON() ?? {} })
       if (path === "/api/me") return json({ user_id: profile.user_id, hosted: true, is_admin: options.admin ?? false })
+      if (path === "/api/voice/state") {
+        return json({
+          settings: {
+            effective_stt_model: "",
+            tts_model: "",
+            tts_voice: "",
+            effective_router_model: defaults.model,
+            router_reasoning_effort: defaults.reasoning_effort,
+            presence_mode: "solo",
+            wake_words: ["Cybion", "赛比翁"],
+            master_thread_id: null,
+            filler_decision_model: "gemini-decision-1",
+            norm_configured: options.normConfigured !== false,
+            ready: false,
+            updated_at: now,
+          },
+          master_thread: null,
+        })
+      }
+      if (path === "/api/voice/events") return route.fulfill({ contentType: "text/event-stream", body: "", headers })
       if (path === "/api/thread-presets") return json(presets)
       if (path === "/api/thread-presets/default" && request.method() === "GET") return json(presets[0])
       if (path === "/api/thread-presets/default" && request.method() === "PUT") {

@@ -279,8 +279,10 @@ test("global Voice Desk enforces minimalist walkie-talkie architecture, idle eco
   assert.doesNotMatch(runtime, /\/api\/voice\/dispatch/)
   assert.doesNotMatch(runtime, /focusThreadId/)
 
-  // Idle economy invariant: global SSE only connects when alwaysOn, micActive, or modalOpen
-  assert.match(runtime, /const isLiveInterested = !globalMode \|\| alwaysOn \|\| micActive \|\| modalOpen/)
+  // Always-online invariant: global Voice Desk stays live without an extra always-on switch
+  assert.doesNotMatch(runtime, /ALWAYS_ON_STORAGE_KEY|alwaysOn/)
+  assert.doesNotMatch(desk, /voice-always-on-toggle/)
+  assert.match(runtime, /const streamShouldConnect = !disableLiveStream/)
   assert.match(runtime, /const shortcutsActive = !globalMode \|\| modalOpen/)
   assert.doesNotMatch(runtime, /router_reasoning_effort: draft/)
   assert.doesNotMatch(runtime, /input_mode/)
