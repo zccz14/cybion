@@ -147,7 +147,12 @@ export function VoiceLevelMeter({
           {outputMuted && (
             <Badge
               variant="outline"
-              className="h-4 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium tracking-normal text-amber-600 normal-case dark:text-amber-400"
+              className={cn(
+                "h-4 px-1.5 text-[10px] font-medium tracking-normal normal-case",
+                state === "idle"
+                  ? "border-border/70 bg-muted/45 text-muted-foreground"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+              )}
               data-slot="voice-output-muted-badge"
             >
               {t.outputMutedBadge}

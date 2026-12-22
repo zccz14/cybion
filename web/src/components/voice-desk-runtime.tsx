@@ -53,8 +53,6 @@ import {
   type WakeFunnelStage,
 } from "@/lib/voice-desk"
 
-const OUTPUT_MUTED_STORAGE_KEY = "cybion:voice-output-muted"
-
 type UpstreamCatalog = {
   upstreams: { name: string; models: string[]; error: string | null }[]
 }
@@ -72,22 +70,6 @@ export type VoiceDeskProps = {
   ) => Promise<Blob>
   getBearer: () => Promise<string>
   disableLiveStream?: boolean
-}
-
-function readOutputMuted(): boolean {
-  try {
-    return window.localStorage.getItem(OUTPUT_MUTED_STORAGE_KEY) === "1"
-  } catch {
-    return false
-  }
-}
-
-function writeOutputMuted(muted: boolean): void {
-  try {
-    window.localStorage.setItem(OUTPUT_MUTED_STORAGE_KEY, muted ? "1" : "0")
-  } catch {
-    // ignore storage failures
-  }
 }
 
 function flattenCatalog(data: UpstreamCatalog | undefined): string[] {
@@ -134,7 +116,7 @@ export function useVoiceDeskRuntime(
   const [modalTab, setModalTab] = useState<VoiceDeskModalTab>("control")
 
   const [micActive, setMicActive] = useState(false)
-  const [outputMuted, setOutputMutedState] = useState<boolean>(() => readOutputMuted())
+  const [outputMuted, setOutputMutedState] = useState(true)
   const [processing, setProcessing] = useState(false)
   const [speaking, setSpeaking] = useState(false)
   const [sseConnected, setSseConnected] = useState(false)
@@ -265,7 +247,6 @@ export function useVoiceDeskRuntime(
     setOutputMutedState((prev) => {
       const resolved = typeof next === "function" ? next(prev) : next
       outputMutedRef.current = resolved
-      writeOutputMuted(resolved)
       if (resolved) {
         pendingInterruptRef.current = null
         playerRef.current?.stop()

@@ -137,21 +137,31 @@ test("simplified Voice Desk renders 2 symmetric mic & speaker keys without separ
   await expect(page.locator('[data-slot="voice-thread-board"]')).toHaveCount(0)
   await expect(page.locator('[data-slot="voice-desk"] input[type="text"], [data-slot="voice-desk"] textarea')).toHaveCount(0)
 
-  // Toggle speaker on/off via button and shortcut S; state persists across reload
+  // Both mic and speaker default to off on fresh page entry and require manual activation
+  const micBtn = page.locator('[data-slot="voice-mic-toggle"]')
   const speakerBtn = page.locator('[data-slot="voice-output-mute-toggle"]')
-  await expect(speakerBtn).toHaveAttribute("aria-pressed", "true")
-  await expect(speakerBtn).toHaveAttribute("data-state", "on")
-  await speakerBtn.click()
+  await expect(micBtn).toHaveAttribute("aria-pressed", "false")
+  await expect(micBtn).toHaveAttribute("data-state", "off")
   await expect(speakerBtn).toHaveAttribute("aria-pressed", "false")
   await expect(speakerBtn).toHaveAttribute("data-state", "off")
   await expect(page.locator('[data-slot="voice-output-muted-badge"]')).toBeVisible()
 
+  // Toggle speaker on via button, verify reload resets back to off, and verify shortcut S toggles on/off
+  await speakerBtn.click()
+  await expect(speakerBtn).toHaveAttribute("aria-pressed", "true")
+  await expect(speakerBtn).toHaveAttribute("data-state", "on")
+  await expect(page.locator('[data-slot="voice-output-muted-badge"]')).toHaveCount(0)
+
   await page.reload()
+  await expect(page.locator('[data-slot="voice-mic-toggle"]')).toHaveAttribute("aria-pressed", "false")
   await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "false")
   await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("data-state", "off")
   await page.keyboard.press("s")
   await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "true")
   await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("data-state", "on")
+  await page.keyboard.press("s")
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "false")
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("data-state", "off")
 })
 
 test("settings dialog shows voice preset summary, filtered searchable TTS/decision pickers, and auto-selects matching voice", async ({ page }) => {
@@ -209,7 +219,7 @@ test("settings dialog shows voice preset summary, filtered searchable TTS/decisi
   expect(payload).not.toHaveProperty("input_mode")
 })
 
-test("global Voice Desk replaces hosted header pill, opens modal, persists output mute without firing TTS, and jumps cleanly to master thread", async ({ page }) => {
+test("global Voice Desk starts with mic and speaker off by default, supports one-click header toggles, keeps state across SPA routes, and jumps cleanly to master thread", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubWorkspace(page, { language: "zh", theme: "light" })
   const { savedPayloads, getMasterResetCount, getSpeakRequests } = await stubVoiceApi(page, true)
@@ -291,12 +301,15 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await expect(headerTrigger).not.toContainText("语音在线")
   await expect(headerMic).toHaveAttribute("data-state", "off")
   await expect(headerMic).toHaveAttribute("aria-pressed", "false")
-  await expect(headerSpeaker).toHaveAttribute("data-state", "on")
-  await expect(headerSpeaker).toHaveAttribute("aria-pressed", "true")
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
+  await expect(headerSpeaker).toHaveAttribute("aria-pressed", "false")
   await expect(page.locator('[data-slot="voice-header-unread"]')).toHaveCount(0)
   await expect(page.getByText("托管工作区")).toHaveCount(0)
   await expect(page.locator('a[href="#/voice"]')).toHaveCount(0)
   await expect.poll(() => sseRequests).toBeGreaterThanOrEqual(1)
+  // Default speaker-off state fires zero background TTS warm-up requests
+  await page.waitForTimeout(150)
+  expect(getSpeakRequests()).toBe(0)
 
   // One-click microphone toggle directly in AppHeader starts & stops listening without opening the modal
   await headerMic.click()
@@ -308,7 +321,10 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await expect(headerMic).toHaveAttribute("aria-pressed", "false")
   await expect(headerTrigger).toContainText("语音总控")
 
-  // One-click speaker toggle directly in AppHeader mutes and unmutes immediately
+  // One-click speaker toggle directly in AppHeader turns speaker on and off immediately
+  await headerSpeaker.click()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "on")
+  await expect(headerSpeaker).toHaveAttribute("aria-pressed", "true")
   await headerSpeaker.click()
   await expect(headerSpeaker).toHaveAttribute("data-state", "off")
   await expect(headerSpeaker).toHaveAttribute("aria-pressed", "false")
@@ -322,6 +338,7 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await expect(modal).toBeVisible()
   await expect(modal.locator('[data-slot="voice-master-thread-bar"]')).toContainText("语音总控")
   await expect(modal.locator("input, textarea")).toHaveCount(0)
+  await expect(modal.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("data-state", "on")
 
   // Mute speaker inside modal and verify header speaker reflects off state and no further TTS requests fire
   await modal.locator('[data-slot="voice-output-mute-toggle"]').click()
@@ -482,10 +499,10 @@ test("Voice Settings 2-column grid truncates long TTS & voice names without over
 })
 
 
-test("header speaker highlights while broadcasting SSE briefing and never renders an unread badge", async ({ page }) => {
+test("header speaker stays silent by default until manually turned on, then highlights while broadcasting SSE briefing", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubWorkspace(page, { language: "zh", theme: "light" })
-  await stubVoiceApi(page, true)
+  const { getSpeakRequests } = await stubVoiceApi(page, true)
 
   // Mock AudioContext decodeAudioData + BufferSource so playback stays active long enough to observe speaking highlight
   await page.addInitScript(() => {
@@ -546,15 +563,15 @@ test("header speaker highlights while broadcasting SSE briefing and never render
     ;(window as unknown as { AudioContext: unknown }).AudioContext = PlayingAudioContext
   })
 
-  let sentBriefing = false
+  let sseAttempt = 0
   await page.route("**/api/voice/events", async (route) => {
-    if (sentBriefing) {
+    sseAttempt += 1
+    if (sseAttempt > 2) {
       return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" })
     }
-    sentBriefing = true
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    await new Promise((resolve) => setTimeout(resolve, 150))
     const payload = JSON.stringify({
-      id: "ev-briefing-1",
+      id: `ev-briefing-${sseAttempt}`,
       event_type: "briefing",
       priority: "P1",
       thread_id: "th-bg-1",
@@ -576,10 +593,19 @@ test("header speaker highlights while broadcasting SSE briefing and never render
   // Never renders any legacy unread badge
   await expect(page.locator('[data-slot="voice-header-unread"]')).toHaveCount(0)
 
-  // Header speaker highlights prominently as speaking while the briefing plays
+  // On fresh load speaker is off by default; initial briefing stays silent with zero TTS calls
   const headerSpeaker = page.locator('[data-slot="voice-header-speaker"]')
   const headerTrigger = page.locator('[data-slot="voice-header-trigger"]')
-  await expect(headerSpeaker).toHaveAttribute("data-state", "speaking")
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
+  await expect.poll(() => sseAttempt).toBeGreaterThanOrEqual(1)
+  await page.waitForTimeout(250)
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
+  expect(getSpeakRequests()).toBe(0)
+
+  // Manually turning on speaker allows the next SSE briefing to play and highlight the speaker
+  await headerSpeaker.click()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "on")
+  await expect(headerSpeaker).toHaveAttribute("data-state", "speaking", { timeout: 8000 })
   await expect(headerTrigger).toContainText("播报中")
 
   // Clicking header speaker immediately silences playback and flips to off
