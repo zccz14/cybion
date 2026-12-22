@@ -132,10 +132,8 @@ export function useVoiceDeskRuntime(
 
   const [modalOpen, setModalOpenState] = useState(false)
   const [modalTab, setModalTab] = useState<VoiceDeskModalTab>("control")
-  const [unreadCount, setUnreadCount] = useState(0)
 
   const [micActive, setMicActive] = useState(false)
-  const [muted, setMutedState] = useState(false)
   const [outputMuted, setOutputMutedState] = useState<boolean>(() => readOutputMuted())
   const [processing, setProcessing] = useState(false)
   const [speaking, setSpeaking] = useState(false)
@@ -174,6 +172,7 @@ export function useVoiceDeskRuntime(
   const lastFillerAtRef = useRef<number>(0)
   const lastTurnAckCueAtRef = useRef<number>(0)
   const micActiveRef = useRef<boolean>(false)
+  const micStartingRef = useRef<boolean>(false)
   const fillersEnabledRef = useRef<boolean>(fillersEnabled)
   const outputMutedRef = useRef<boolean>(outputMuted)
   const repliedTurnIdsRef = useRef<Set<string>>(new Set())
@@ -256,19 +255,6 @@ export function useVoiceDeskRuntime(
     [ensurePlayer],
   )
 
-  const setMuted = useCallback(
-    (next: boolean | ((prev: boolean) => boolean)) => {
-      setMutedState((prev) => {
-        const resolved = typeof next === "function" ? next(prev) : next
-        if (resolved !== prev && micActiveRef.current) {
-          playFeedbackCue(resolved ? "mic_mute" : "mic_unmute")
-        }
-        return resolved
-      })
-    },
-    [playFeedbackCue],
-  )
-
   const setFillersEnabled = useCallback((enabled: boolean) => {
     setFillersEnabledState(enabled)
     fillersEnabledRef.current = enabled
@@ -284,22 +270,22 @@ export function useVoiceDeskRuntime(
         pendingInterruptRef.current = null
         playerRef.current?.stop()
         setSpeaking(false)
+      } else {
+        ensurePlayer().unlock()
       }
       return resolved
     })
-  }, [])
+  }, [ensurePlayer])
 
   const setModalOpen = useCallback((open: boolean) => {
     if (open) ensurePlayer().unlock()
     setModalOpenState(open)
-    if (open) setUnreadCount(0)
   }, [ensurePlayer])
 
   const openModal = useCallback((tab: VoiceDeskModalTab = "control") => {
     ensurePlayer().unlock()
     setModalTab(tab)
     setModalOpenState(true)
-    setUnreadCount(0)
   }, [ensurePlayer])
 
   const stateQuery = useQuery({
@@ -760,12 +746,9 @@ export function useVoiceDeskRuntime(
           createdAt: event.created_at * 1000,
         }),
       )
-      if (globalMode && !modalOpenRef.current) {
-        setUnreadCount((count) => Math.min(99, count + 1))
-      }
       void queryClient.invalidateQueries({ queryKey: ["voice-desk-state", sessionId] })
     },
-    [enqueueStreamSentence, globalMode, playCachedFiller, queryClient, sessionId],
+    [enqueueStreamSentence, playCachedFiller, queryClient, sessionId],
   )
 
   const streamShouldConnect = !disableLiveStream
@@ -885,12 +868,12 @@ export function useVoiceDeskRuntime(
 
   useEffect(() => {
     captureRef.current?.setOptions({
-      muted,
+      muted: false,
       vadEnabled: true,
       presenceMode,
       playbackActive: speaking,
     })
-  }, [muted, presenceMode, speaking])
+  }, [presenceMode, speaking])
 
   useEffect(() => {
     const handleGesture = () => {
@@ -942,6 +925,12 @@ export function useVoiceDeskRuntime(
       playFeedbackCue("call_end")
       return
     }
+    if (micStartingRef.current) return
+    if (settingsRef.current && !settingsRef.current.ready) {
+      if (globalMode) openModal("settings")
+      return
+    }
+    micStartingRef.current = true
     ensurePlayer().unlock()
     setErrorBanner(null)
     const funnelStage = (suffix: "speech_start" | "speech_abort" | "segment_emitted") => {
@@ -1002,7 +991,7 @@ export function useVoiceDeskRuntime(
       onError: (msg) => setErrorBanner(msg),
     })
     engine.setOptions({
-      muted,
+      muted: false,
       vadEnabled: true,
       presenceMode,
       playbackActive: speaking,
@@ -1019,8 +1008,13 @@ export function useVoiceDeskRuntime(
           ? t.micUnsupported
           : t.micDenied
       setErrorBanner(msg)
+      if (globalMode && !modalOpenRef.current) {
+        openModal("control")
+      }
+    } finally {
+      micStartingRef.current = false
     }
-  }, [clearPendingChimeFillerTimer, emitTelemetry, ensurePlayer, maybeReportQuickFalseWakeCancel, micActive, muted, notifyServerInterrupt, playFeedbackCue, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
+  }, [clearPendingChimeFillerTimer, emitTelemetry, ensurePlayer, globalMode, maybeReportQuickFalseWakeCancel, micActive, notifyServerInterrupt, openModal, playFeedbackCue, presenceMode, speaking, submitUtterance, suppressActiveMasterTurn, t.micDenied, t.micUnsupported])
 
   const handleSkipSpeech = useCallback(() => {
     maybeReportQuickFalseWakeCancel()
@@ -1057,7 +1051,9 @@ export function useVoiceDeskRuntime(
         }
       } else if (event.key.toLowerCase() === "m" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault()
-        setMuted((prev) => !prev)
+        if (settingsRef.current?.ready) {
+          void toggleMic()
+        }
       } else if (event.key.toLowerCase() === "s" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault()
         setOutputMuted((prev) => !prev)
@@ -1072,7 +1068,7 @@ export function useVoiceDeskRuntime(
     return () => {
       window.removeEventListener("keydown", onKeyDown)
     }
-  }, [globalMode, handleSkipSpeech, modalTab, setMuted, setOutputMuted, settingsOpen, shortcutsActive, toggleMic])
+  }, [globalMode, handleSkipSpeech, modalTab, setOutputMuted, settingsOpen, shortcutsActive, toggleMic])
 
   const handleSaveSettings = useCallback(
     (draft: VoiceSettingsDraft) => {
@@ -1111,21 +1107,15 @@ export function useVoiceDeskRuntime(
   )
 
   const hotWindowSeconds = Math.max(0, Math.ceil((hotWindowUntil - nowTick) / 1000))
-  const meterState: DeskMeterState = !micActive
-    ? speaking
-      ? "speaking"
-      : processing || masterRunning
-        ? "processing"
-        : "idle"
-    : muted
-      ? "muted"
-      : speaking
-        ? "speaking"
-        : processing || masterRunning
-          ? "processing"
-          : presenceMode === "shared" && hotWindowSeconds > 0
-            ? "hot_window"
-            : "listening"
+  const meterState: DeskMeterState = speaking
+    ? "speaking"
+    : processing || masterRunning
+      ? "processing"
+      : !micActive
+        ? "idle"
+        : presenceMode === "shared" && hotWindowSeconds > 0
+          ? "hot_window"
+          : "listening"
 
   return {
     language,
@@ -1139,10 +1129,7 @@ export function useVoiceDeskRuntime(
     openModal,
     modalTab,
     setModalTab,
-    unreadCount,
     micActive,
-    muted,
-    setMuted,
     outputMuted,
     setOutputMuted,
     processing,

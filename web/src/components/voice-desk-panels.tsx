@@ -57,9 +57,7 @@ function meterBarHeights(state: DeskMeterState, levels: readonly number[]): numb
   for (let i = 0; i < count; i += 1) {
     const distance = Math.abs(i - (count - 1) / 2) / ((count - 1) / 2)
     const bell = Math.cos((distance * Math.PI) / 2)
-    if (state === "muted") {
-      out.push(8)
-    } else if (state === "idle") {
+    if (state === "idle") {
       out.push(10 + Math.round(bell * bell * 22))
     } else if (state === "hot_window") {
       out.push(16 + Math.round(bell * 36))
@@ -99,11 +97,9 @@ export function VoiceLevelMeter({
         ? t.stateProcessing
         : state === "speaking"
           ? t.stateSpeaking
-          : state === "muted"
-            ? t.stateMuted
-            : state === "hot_window"
-              ? t.hotWindowSeconds.replace("{seconds}", String(hotWindowSeconds))
-              : t.stateIdle
+          : state === "hot_window"
+            ? t.hotWindowSeconds.replace("{seconds}", String(hotWindowSeconds))
+            : t.stateIdle
 
   const isActive = state === "listening" || state === "speaking" || state === "hot_window"
   const dotClass =
@@ -111,11 +107,9 @@ export function VoiceLevelMeter({
       ? "bg-emerald-500"
       : state === "processing"
         ? "bg-foreground animate-pulse"
-        : state === "muted"
-          ? "bg-amber-500"
-          : state === "hot_window"
-            ? "bg-foreground"
-            : "bg-muted-foreground/45"
+        : state === "hot_window"
+          ? "bg-foreground"
+          : "bg-muted-foreground/45"
 
   return (
     <div
@@ -187,9 +181,7 @@ export function VoiceLevelMeter({
               style={waveStyle}
               className={cn(
                 "w-[3px] rounded-full transition-[height,opacity,background-color] duration-150",
-                state === "muted"
-                  ? "bg-muted-foreground/25"
-                  : state === "listening" || state === "speaking"
+                state === "listening" || state === "speaking"
                     ? distance < 0.45
                       ? "bg-foreground"
                       : "bg-foreground/65"

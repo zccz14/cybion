@@ -320,9 +320,16 @@ test("global Voice Desk enforces minimalist walkie-talkie architecture, idle eco
 
   assert.match(panels, /voice-preset-summary/)
   assert.match(panels, /\/presets\?edit=voice/)
+  // Simplified 2-channel hardware model: Mic (opening mic = starting call) & Speaker
+  assert.match(desk, /voice-header-mic/)
+  assert.match(desk, /voice-header-speaker/)
   assert.match(desk, /voice-output-mute-toggle/)
-  assert.match(desk, /voice-mute-toggle/)
   assert.match(desk, /voice-mic-toggle/)
+  assert.doesNotMatch(desk, /voice-mute-toggle/)
+  assert.doesNotMatch(desk, /PhoneIcon|PhoneOffIcon/)
+  assert.doesNotMatch(desk, /voice-header-unread/)
+  assert.doesNotMatch(runtime, /unreadCount|setUnreadCount/)
+  assert.doesNotMatch(desk, /headerOnline/)
   assert.match(panels, /export function VoiceSettingsPanel/)
 })
 

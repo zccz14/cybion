@@ -119,34 +119,39 @@ async function stubVoiceApi(page: Page, ready = true) {
   }
 }
 
-test("phone-call Voice Desk renders 3 symmetric keys without PTT toggle, chat log, or text input", async ({ page }) => {
+test("simplified Voice Desk renders 2 symmetric mic & speaker keys without separate call button, PTT toggle, chat log, or text input", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await stubVoiceApi(page, true)
   await page.goto("/e2e/voice-desk.html")
 
   await expect(page.locator('[data-slot="voice-level-meter"]')).toBeVisible()
-  await expect(page.locator('[data-slot="voice-mute-toggle"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-mic-toggle"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-master-thread-bar"]')).toBeVisible()
   await expect(page.locator('[data-slot="voice-master-open"]')).toBeVisible()
 
-  // PTT switch and legacy boards must be completely absent
+  // Separate mute-mic button, call/hang-up button, PTT switch, and legacy boards must be absent
+  await expect(page.locator('[data-slot="voice-mute-toggle"]')).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /接通通话|挂断通话/ })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "按住对讲" })).toHaveCount(0)
   await expect(page.locator('[data-slot="voice-thread-board"]')).toHaveCount(0)
   await expect(page.locator('[data-slot="voice-desk"] input[type="text"], [data-slot="voice-desk"] textarea')).toHaveCount(0)
 
-  // Toggle assistant output mute via button and shortcut S; state persists across reload
-  const outputMuteBtn = page.locator('[data-slot="voice-output-mute-toggle"]')
-  await expect(outputMuteBtn).toHaveAttribute("aria-pressed", "false")
-  await outputMuteBtn.click()
-  await expect(outputMuteBtn).toHaveAttribute("aria-pressed", "true")
+  // Toggle speaker on/off via button and shortcut S; state persists across reload
+  const speakerBtn = page.locator('[data-slot="voice-output-mute-toggle"]')
+  await expect(speakerBtn).toHaveAttribute("aria-pressed", "true")
+  await expect(speakerBtn).toHaveAttribute("data-state", "on")
+  await speakerBtn.click()
+  await expect(speakerBtn).toHaveAttribute("aria-pressed", "false")
+  await expect(speakerBtn).toHaveAttribute("data-state", "off")
   await expect(page.locator('[data-slot="voice-output-muted-badge"]')).toBeVisible()
 
   await page.reload()
-  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "true")
-  await page.keyboard.press("s")
   await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "false")
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("data-state", "off")
+  await page.keyboard.press("s")
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator('[data-slot="voice-output-mute-toggle"]')).toHaveAttribute("data-state", "on")
 })
 
 test("settings dialog shows voice preset summary, filtered searchable TTS/decision pickers, and auto-selects matching voice", async ({ page }) => {
@@ -219,16 +224,97 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
     })
   })
 
+  // Stub microphone capture so one-click header mic toggle works deterministically in headless Chromium
+  await page.addInitScript(() => {
+    const fakeTrack = { stop: () => {}, kind: "audio", enabled: true }
+    const fakeStream = { getTracks: () => [fakeTrack], getAudioTracks: () => [fakeTrack] }
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => fakeStream },
+    })
+    class FakeAudioContext {
+      state = "running"
+      sampleRate = 48000
+      currentTime = 0
+      destination = {}
+      resume() { return Promise.resolve() }
+      close() { return Promise.resolve() }
+      createMediaStreamSource() { return { connect: () => {}, disconnect: () => {} } }
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          frequencyBinCount: 128,
+          smoothingTimeConstant: 0.7,
+          getByteFrequencyData: (arr: Uint8Array) => arr.fill(0),
+          getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+          connect: () => {},
+          disconnect: () => {},
+        }
+      }
+      createGain() {
+        return {
+          gain: { value: 1, setValueAtTime: () => {}, linearRampToValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
+          connect: () => {},
+          disconnect: () => {},
+        }
+      }
+      createOscillator() {
+        return {
+          type: "sine",
+          frequency: { value: 440, setValueAtTime: () => {} },
+          connect: () => {},
+          start: () => {},
+          stop: () => {},
+          disconnect: () => {},
+        }
+      }
+    }
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext
+    class FakeMediaRecorder {
+      state = "inactive"
+      static isTypeSupported() { return true }
+      start() { this.state = "recording" }
+      stop() { this.state = "inactive" }
+    }
+    ;(window as unknown as { MediaRecorder: unknown }).MediaRecorder = FakeMediaRecorder
+  })
+
   await page.goto("/#/threads")
 
-  // Header shows Voice Desk trigger instead of the static Hosted pill, sidebar has no /voice link,
-  // and SSE connects immediately without needing a manual always-on toggle.
+  // Header shows Voice Desk trigger + one-click Mic & Speaker toggles instead of the static Hosted pill
+  // or misleading "语音在线" label, with zero unread badge.
   const headerTrigger = page.locator('[data-slot="voice-header-trigger"]')
+  const headerMic = page.locator('[data-slot="voice-header-mic"]')
+  const headerSpeaker = page.locator('[data-slot="voice-header-speaker"]')
   await expect(headerTrigger).toBeVisible()
-  await expect(headerTrigger).toContainText(/语音总控|语音在线/)
+  await expect(headerTrigger).toContainText("语音总控")
+  await expect(headerTrigger).not.toContainText("语音在线")
+  await expect(headerMic).toHaveAttribute("data-state", "off")
+  await expect(headerMic).toHaveAttribute("aria-pressed", "false")
+  await expect(headerSpeaker).toHaveAttribute("data-state", "on")
+  await expect(headerSpeaker).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator('[data-slot="voice-header-unread"]')).toHaveCount(0)
   await expect(page.getByText("托管工作区")).toHaveCount(0)
   await expect(page.locator('a[href="#/voice"]')).toHaveCount(0)
   await expect.poll(() => sseRequests).toBeGreaterThanOrEqual(1)
+
+  // One-click microphone toggle directly in AppHeader starts & stops listening without opening the modal
+  await headerMic.click()
+  await expect(headerMic).toHaveAttribute("data-state", "on")
+  await expect(headerMic).toHaveAttribute("aria-pressed", "true")
+  await expect(headerTrigger).toContainText("聆听中")
+  await headerMic.click()
+  await expect(headerMic).toHaveAttribute("data-state", "off")
+  await expect(headerMic).toHaveAttribute("aria-pressed", "false")
+  await expect(headerTrigger).toContainText("语音总控")
+
+  // One-click speaker toggle directly in AppHeader mutes and unmutes immediately
+  await headerSpeaker.click()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
+  await expect(headerSpeaker).toHaveAttribute("aria-pressed", "false")
+  await headerSpeaker.click()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "on")
+  await expect(headerSpeaker).toHaveAttribute("aria-pressed", "true")
 
   // Open global modal from header
   await headerTrigger.click()
@@ -237,10 +323,10 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await expect(modal.locator('[data-slot="voice-master-thread-bar"]')).toContainText("语音总控")
   await expect(modal.locator("input, textarea")).toHaveCount(0)
 
-  // Mute assistant output and verify header shows muted icon and no further TTS requests fire
+  // Mute speaker inside modal and verify header speaker reflects off state and no further TTS requests fire
   await modal.locator('[data-slot="voice-output-mute-toggle"]').click()
   await expect(modal.locator('[data-slot="voice-output-muted-badge"]')).toBeVisible()
-  await expect(page.locator('[data-slot="voice-header-output-muted-icon"]')).toBeVisible()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
   const speakCountAfterMute = getSpeakRequests()
   await page.waitForTimeout(150)
   expect(getSpeakRequests()).toBe(speakCountAfterMute)
@@ -274,10 +360,10 @@ test("global Voice Desk replaces hosted header pill, opens modal, persists outpu
   await expect(modal).toBeHidden()
   await page.goto("/#/notes")
   await expect(headerTrigger).toBeVisible()
-  await expect(page.locator('[data-slot="voice-header-output-muted-icon"]')).toBeVisible()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
   await page.goto("/#/configuration")
   await expect(headerTrigger).toBeVisible()
-  await expect(page.locator('[data-slot="voice-header-output-muted-icon"]')).toBeVisible()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
 
   await headerTrigger.click()
   await expect(modal).toBeVisible()
@@ -393,4 +479,111 @@ test("Voice Settings 2-column grid truncates long TTS & voice names without over
   expect(ttsBox.x + ttsBox.width).toBeLessThanOrEqual(voiceBox.x - 4)
   expect(voiceBox.x + voiceBox.width).toBeLessThanOrEqual(modalBox.x + modalBox.width)
   expect(testVoiceBox.x + testVoiceBox.width).toBeLessThanOrEqual(modalBox.x + modalBox.width)
+})
+
+
+test("header speaker highlights while broadcasting SSE briefing and never renders an unread badge", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await stubWorkspace(page, { language: "zh", theme: "light" })
+  await stubVoiceApi(page, true)
+
+  // Mock AudioContext decodeAudioData + BufferSource so playback stays active long enough to observe speaking highlight
+  await page.addInitScript(() => {
+    class PlayingAudioContext {
+      state = "running"
+      sampleRate = 48000
+      currentTime = 0
+      destination = {}
+      resume() { return Promise.resolve() }
+      close() { return Promise.resolve() }
+      decodeAudioData() {
+        return Promise.resolve({ duration: 1.5, numberOfChannels: 1, sampleRate: 16000, length: 24000 })
+      }
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => {},
+            cancelScheduledValues: () => {},
+            linearRampToValueAtTime: () => {},
+            exponentialRampToValueAtTime: () => {},
+          },
+          connect: () => {},
+          disconnect: () => {},
+        }
+      }
+      createOscillator() {
+        return {
+          type: "sine",
+          frequency: { value: 440, setValueAtTime: () => {} },
+          connect: () => {},
+          start: () => {},
+          stop: () => {},
+          disconnect: () => {},
+        }
+      }
+      createBufferSource() {
+        let onendedCb: (() => void) | null = null
+        let timer: number | null = null
+        return {
+          buffer: null,
+          get onended() { return onendedCb },
+          set onended(cb: (() => void) | null) { onendedCb = cb },
+          connect: () => {},
+          disconnect: () => {},
+          start: () => {
+            timer = window.setTimeout(() => { onendedCb?.() }, 1200)
+          },
+          stop: () => {
+            if (timer !== null) {
+              window.clearTimeout(timer)
+              timer = null
+            }
+          },
+        }
+      }
+    }
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = PlayingAudioContext
+  })
+
+  let sentBriefing = false
+  await page.route("**/api/voice/events", async (route) => {
+    if (sentBriefing) {
+      return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" })
+    }
+    sentBriefing = true
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const payload = JSON.stringify({
+      id: "ev-briefing-1",
+      event_type: "briefing",
+      priority: "P1",
+      thread_id: "th-bg-1",
+      thread_title: "后台巡检",
+      blocked: false,
+      summary: "后台任务已完成。",
+      sentences: ["后台任务已完成。"],
+      created_at: Math.floor(Date.now() / 1000),
+    })
+    return route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: `event: briefing\ndata: ${payload}\n\n`,
+    })
+  })
+
+  await page.goto("/#/threads")
+
+  // Never renders any legacy unread badge
+  await expect(page.locator('[data-slot="voice-header-unread"]')).toHaveCount(0)
+
+  // Header speaker highlights prominently as speaking while the briefing plays
+  const headerSpeaker = page.locator('[data-slot="voice-header-speaker"]')
+  const headerTrigger = page.locator('[data-slot="voice-header-trigger"]')
+  await expect(headerSpeaker).toHaveAttribute("data-state", "speaking")
+  await expect(headerTrigger).toContainText("播报中")
+
+  // Clicking header speaker immediately silences playback and flips to off
+  await headerSpeaker.click()
+  await expect(headerSpeaker).toHaveAttribute("data-state", "off")
+  await expect(headerTrigger).toContainText("语音总控")
 })

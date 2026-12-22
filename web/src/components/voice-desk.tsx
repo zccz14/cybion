@@ -3,18 +3,16 @@ import { Link } from "react-router-dom"
 import {
   AlertCircleIcon,
   ArrowUpRightIcon,
+  AudioLinesIcon,
   MessageSquareIcon,
   MicIcon,
   MicOffIcon,
-  PhoneIcon,
-  PhoneOffIcon,
   RotateCcwIcon,
   Settings2Icon,
   Volume2Icon,
   VolumeXIcon,
 } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -61,57 +59,59 @@ export function VoiceDeskHeaderControl() {
     settings,
     meterState,
     micActive,
-    muted,
     outputMuted,
     speaking,
     processing,
-    sseConnected,
-    unreadCount,
+    masterRunning,
     openModal,
-    setMuted,
+    toggleMic,
     setOutputMuted,
   } = runtime
 
   const needsSetup = settings !== null && !settings.ready
-  const isLive = micActive || speaking || processing || sseConnected
-  const isActiveAudio = speaking || (micActive && !muted)
+  const speakerOn = !outputMuted
+  const speakerActive = speakerOn && speaking
+  const thinking = processing || masterRunning
+  const isActiveAudio = micActive || speakerActive
 
-  const statusText = speaking
-    ? t.stateSpeaking
-    : processing
-      ? t.stateProcessing
-      : micActive
-        ? muted
-          ? t.stateMuted
-          : meterState === "hot_window"
+  const statusText = needsSetup
+    ? t.headerSetup
+    : speakerActive
+      ? t.stateSpeaking
+      : thinking
+        ? t.stateProcessing
+        : micActive
+          ? meterState === "hot_window"
             ? t.stateHotWindow
             : t.stateListening
-        : needsSetup
-          ? t.headerSetup
-          : sseConnected
-            ? t.headerOnline
-            : t.headerIdle
+          : t.headerIdle
 
-  const dotClass = isActiveAudio
-    ? "bg-emerald-500"
-    : processing
-      ? "bg-foreground animate-pulse"
-      : muted && micActive
-        ? "bg-amber-500"
-        : sseConnected
-          ? "bg-emerald-500"
-          : "bg-muted-foreground/45"
+  const dotClass = needsSetup
+    ? "bg-amber-500"
+    : isActiveAudio
+      ? "bg-emerald-500"
+      : thinking
+        ? "bg-foreground animate-pulse"
+        : "bg-muted-foreground/45"
 
   return (
-    <div className="flex items-center gap-1" data-slot="voice-header-control">
+    <div
+      className={cn(
+        "inline-flex h-8 items-center rounded-full border transition-colors",
+        isActiveAudio
+          ? "border-emerald-500/35 bg-accent/60 shadow-xs"
+          : "border-border/80 bg-background/80",
+      )}
+      data-slot="voice-header-control"
+    >
       <button
         type="button"
         onClick={() => openModal(needsSetup ? "settings" : "control")}
         className={cn(
-          "inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          isLive
-            ? "border-foreground/25 bg-accent/80 text-foreground shadow-xs hover:bg-accent"
-            : "border-border/80 bg-background/80 text-muted-foreground hover:border-foreground/20 hover:bg-accent/50 hover:text-foreground",
+          "inline-flex h-full items-center gap-1.5 rounded-l-full pl-2.5 pr-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          isActiveAudio || thinking
+            ? "text-foreground hover:bg-accent/50"
+            : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
         )}
         data-slot="voice-header-trigger"
         aria-label={t.title}
@@ -122,62 +122,74 @@ export function VoiceDeskHeaderControl() {
           )}
           <span className={cn("relative size-1.5 rounded-full", dotClass)} />
         </span>
-        {micActive && muted ? (
-          <MicOffIcon className="size-3.5 shrink-0" />
-        ) : (
-          <MicIcon className="size-3.5 shrink-0" />
-        )}
-        <span className="max-w-[7.5rem] truncate">{statusText}</span>
-        {outputMuted && (
-          <VolumeXIcon
-            className="size-3 shrink-0 text-amber-500"
-            aria-label={t.outputMutedBadge}
-            data-slot="voice-header-output-muted-icon"
-          />
-        )}
-        {unreadCount > 0 && (
-          <Badge
-            variant="default"
-            className="h-4 min-w-4 px-1 font-mono text-[10px] leading-none tabular-nums"
-            data-slot="voice-header-unread"
-          >
-            {unreadCount}
-          </Badge>
-        )}
+        {!needsSetup && <AudioLinesIcon className="size-3.5 shrink-0 sm:hidden" />}
+        <span className={cn("max-w-[6.5rem] truncate", !needsSetup && "hidden sm:inline")}>{statusText}</span>
       </button>
 
-      {micActive && (
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          className="size-7 rounded-full"
-          onClick={() => setMuted((prev) => !prev)}
-          aria-label={muted ? t.unmuteMic : t.muteMic}
-          data-slot="voice-header-mute"
-        >
-          {muted ? <MicOffIcon className="size-3.5 text-amber-500" /> : <MicIcon className="size-3.5" />}
-        </Button>
-      )}
+      <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-border/70" />
 
-      {(micActive || speaking || outputMuted) && (
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          className="size-7 rounded-full"
-          onClick={() => setOutputMuted((prev) => !prev)}
-          aria-label={outputMuted ? t.unmuteOutput : t.muteOutput}
-          aria-pressed={outputMuted}
-          data-slot="voice-header-output-mute"
-        >
-          {outputMuted ? (
-            <VolumeXIcon className="size-3.5 text-amber-500" />
-          ) : (
-            <Volume2Icon className="size-3.5" />
-          )}
-        </Button>
-      )}
+      <button
+        type="button"
+        onClick={() => {
+          if (needsSetup) {
+            openModal("settings")
+            return
+          }
+          void toggleMic()
+        }}
+        aria-label={micActive ? t.turnOffMic : t.turnOnMic}
+        aria-pressed={micActive}
+        title={micActive ? t.turnOffMic : t.turnOnMic}
+        data-slot="voice-header-mic"
+        data-state={micActive ? "on" : "off"}
+        className={cn(
+          "relative inline-flex h-full w-8 items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          micActive
+            ? "bg-emerald-500/20 text-emerald-600 ring-1 ring-inset ring-emerald-500/40 hover:bg-emerald-500/30 dark:text-emerald-400"
+            : "text-muted-foreground/65 hover:bg-accent/60 hover:text-foreground",
+        )}
+      >
+        {micActive ? <MicIcon className="size-3.5" /> : <MicOffIcon className="size-3.5" />}
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setOutputMuted((prev) => !prev)}
+        aria-label={speakerOn ? t.turnOffSpeaker : t.turnOnSpeaker}
+        aria-pressed={speakerOn}
+        title={
+          outputMuted
+            ? t.turnOnSpeaker
+            : speakerActive
+              ? t.speakerSpeakingHint
+              : t.turnOffSpeaker
+        }
+        data-slot="voice-header-speaker"
+        data-state={outputMuted ? "off" : speakerActive ? "speaking" : "on"}
+        className={cn(
+          "relative inline-flex h-full w-8 items-center justify-center rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          outputMuted
+            ? "bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+            : speakerActive
+              ? "bg-emerald-500/20 text-emerald-600 ring-1 ring-inset ring-emerald-500/45 hover:bg-emerald-500/30 dark:text-emerald-400"
+              : "text-foreground hover:bg-accent/60",
+        )}
+      >
+        {speakerActive && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1.5 right-1.5 flex size-1.5 items-center justify-center"
+          >
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500/75" />
+            <span className="relative size-1 rounded-full bg-emerald-500" />
+          </span>
+        )}
+        {outputMuted ? (
+          <VolumeXIcon className="size-3.5" />
+        ) : (
+          <Volume2Icon className={cn("size-3.5", speakerActive && "animate-pulse")} />
+        )}
+      </button>
     </div>
   )
 }
@@ -390,8 +402,6 @@ function VoiceDeskControlBody({
     masterThread,
     presenceMode,
     micActive,
-    muted,
-    setMuted,
     outputMuted,
     setOutputMuted,
     speaking,
@@ -458,8 +468,8 @@ function VoiceDeskControlBody({
       : t.masterThreadThinking
     : null
 
-  const primaryLabel = micActive ? t.endCall : t.startCall
-  const showLiveHalo = (micActive && !muted) || speaking
+  const speakerOn = !outputMuted
+  const speakerActive = speakerOn && speaking
 
   return (
     <div className={cn("flex flex-col gap-5", inModal && "min-h-full justify-between")} data-slot="voice-desk">
@@ -513,105 +523,119 @@ function VoiceDeskControlBody({
           outputMuted={outputMuted}
         />
 
-        {/* Phone-call 3-key symmetric control deck: Mute Mic · Call / Hang up · Mute Output */}
-        <div className="flex flex-col items-center gap-3">
-          <div className="flex items-center justify-center gap-6">
-            {/* Left button: Mute microphone (闭麦) */}
-            <div className="flex flex-col items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setMuted((prev) => !prev)}
-                aria-label={muted ? t.unmuteMic : t.muteMic}
-                aria-pressed={muted}
-                title={muted ? t.unmuteMic : t.muteMic}
-                data-slot="voice-mute-toggle"
-                className={cn(
-                  "inline-flex size-12 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  muted
-                    ? "border-amber-500/45 bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                    : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
-                )}
-              >
-                {muted ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
-              </button>
-              <span className="text-[11px] text-muted-foreground">
-                {muted ? t.unmuteMic : t.muteMic}
-              </span>
-            </div>
-
-            {/* Center hero button: Start call / Hang up (接通 / 挂断) */}
-            <div className="flex flex-col items-center gap-1.5">
+        {/* Simplified 2-key symmetric control deck: Microphone · Speaker */}
+        <div className="flex flex-col items-center gap-3.5">
+          <div className="flex items-center justify-center gap-10">
+            {/* Microphone toggle: opening mic starts the voice call */}
+            <div className="flex flex-col items-center gap-2">
               <div className="relative flex items-center justify-center">
-                {showLiveHalo && (
+                {micActive && (
                   <span
                     aria-hidden="true"
                     style={{ animation: "voice-ring-breathe 2.4s ease-in-out infinite" }}
-                    className="pointer-events-none absolute -inset-2 rounded-full border border-foreground/30"
+                    className="pointer-events-none absolute -inset-2 rounded-full border border-emerald-500/40"
                   />
                 )}
                 <button
                   type="button"
                   onClick={() => void toggleMic()}
-                  aria-label={primaryLabel}
+                  aria-label={micActive ? t.turnOffMic : t.turnOnMic}
+                  aria-pressed={micActive}
+                  title={micActive ? t.turnOffMic : t.turnOnMic}
                   data-slot="voice-mic-toggle"
+                  data-state={micActive ? "on" : "off"}
                   className={cn(
-                    "relative inline-flex size-[4.5rem] items-center justify-center rounded-full shadow-md transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                    "relative inline-flex size-16 items-center justify-center rounded-full border shadow-sm transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
                     micActive
-                      ? "bg-destructive text-white hover:bg-destructive/90"
-                      : "bg-foreground text-background hover:bg-foreground/90",
+                      ? "border-emerald-500/50 bg-emerald-600 text-white shadow-md hover:bg-emerald-600/90 dark:bg-emerald-500 dark:text-zinc-950"
+                      : "border-border/80 bg-background/80 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
                   )}
                 >
-                  {micActive ? <PhoneOffIcon className="size-6" /> : <PhoneIcon className="size-6" />}
+                  {micActive ? <MicIcon className="size-6" /> : <MicOffIcon className="size-6" />}
                 </button>
               </div>
-              <span className="text-xs font-medium tracking-tight text-foreground">
-                {primaryLabel}
+              <span
+                className={cn(
+                  "text-xs font-medium tracking-tight",
+                  micActive ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground",
+                )}
+              >
+                {micActive ? t.micOn : t.micOff}
               </span>
             </div>
 
-            {/* Right button: Mute assistant voice output (静音助手输出) */}
-            <div className="flex flex-col items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setOutputMuted((prev) => !prev)}
-                aria-label={outputMuted ? t.unmuteOutput : t.muteOutput}
-                aria-pressed={outputMuted}
-                title={outputMuted ? t.unmuteOutput : t.muteOutput}
-                data-slot="voice-output-mute-toggle"
+            {/* Speaker toggle: highlights prominently while broadcasting */}
+            <div className="flex flex-col items-center gap-2">
+              <div className="relative flex items-center justify-center">
+                {speakerActive && (
+                  <span
+                    aria-hidden="true"
+                    style={{ animation: "voice-ring-breathe 1.8s ease-in-out infinite" }}
+                    className="pointer-events-none absolute -inset-2 rounded-full border border-emerald-500/45"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOutputMuted((prev) => !prev)}
+                  aria-label={speakerOn ? t.turnOffSpeaker : t.turnOnSpeaker}
+                  aria-pressed={speakerOn}
+                  title={
+                    outputMuted
+                      ? t.turnOnSpeaker
+                      : speakerActive
+                        ? t.speakerSpeakingHint
+                        : t.turnOffSpeaker
+                  }
+                  data-slot="voice-output-mute-toggle"
+                  data-state={outputMuted ? "off" : speakerActive ? "speaking" : "on"}
+                  className={cn(
+                    "relative inline-flex size-16 items-center justify-center rounded-full border shadow-sm transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                    outputMuted
+                      ? "border-amber-500/45 bg-amber-500/12 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                      : speakerActive
+                        ? "border-emerald-500/55 bg-emerald-500/20 text-emerald-600 shadow-md hover:bg-emerald-500/25 dark:text-emerald-400"
+                        : "border-foreground/25 bg-foreground/[0.06] text-foreground hover:border-foreground/40 hover:bg-foreground/[0.1]",
+                  )}
+                >
+                  {outputMuted ? (
+                    <VolumeXIcon className="size-6" />
+                  ) : (
+                    <Volume2Icon className={cn("size-6", speakerActive && "animate-pulse")} />
+                  )}
+                </button>
+              </div>
+              <span
                 className={cn(
-                  "inline-flex size-12 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "text-xs font-medium tracking-tight",
                   outputMuted
-                    ? "border-amber-500/45 bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                    : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                    ? "text-amber-600 dark:text-amber-400"
+                    : speakerActive
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-foreground",
                 )}
               >
-                {outputMuted ? <VolumeXIcon className="size-4" /> : <Volume2Icon className="size-4" />}
-              </button>
-              <span className="text-[11px] text-muted-foreground">
-                {outputMuted ? t.outputMutedBadge : t.shortcutMuteOutput}
+                {outputMuted ? t.speakerOff : speakerActive ? t.speakerSpeaking : t.speakerOn}
               </span>
             </div>
           </div>
 
           {/* Crisp keycap shortcut row */}
-          <div className="hidden flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/80 sm:flex">
-            <span className="inline-flex items-center gap-1">
-              <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
-                Space
-              </kbd>
-              <span>{t.shortcutCall}</span>
-            </span>
+          <div className="hidden flex-wrap items-center justify-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/80 sm:flex">
             <span className="inline-flex items-center gap-1">
               <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
                 M
               </kbd>
-              <span>{t.shortcutMuteMic}</span>
+              <span>/</span>
+              <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
+                Space
+              </kbd>
+              <span>{t.shortcutMic}</span>
             </span>
             <span className="inline-flex items-center gap-1">
               <kbd className="rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground/80">
                 S
               </kbd>
-              <span>{t.shortcutMuteOutput}</span>
+              <span>{t.shortcutSpeaker}</span>
             </span>
           </div>
         </div>
