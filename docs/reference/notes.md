@@ -49,9 +49,14 @@ The tail also carries the Thread's spend line and, when the kernel hands an
 unfinished turn back, the continuation nudge — see
 [The request tail](context.md#what-the-tail-says). A Thread with nothing open
 still reads its own spend; the notes block is simply absent from that message.
-Only the range's own tail replays; a tail left behind by an earlier attempt stays
-as evidence. Compaction and title requests build their own input without it. The
-tail is the last item, so the replayed prefix keeps its warm cache.
+Delivered `user`-role tails stay in place on subsequent turns (append-only) so
+prompt-caching upstreams that only checkpoint the end of the final message keep
+hitting the previous turn's prefix, while orphan tails from failed retries stay
+as evidence. To avoid repeating stale snapshots across long tool loops, the full
+`Sticky notes (n)` block is emitted when the open set first enters the window,
+changes, follows a compaction checkpoint, or accompanies a continuation nudge;
+steady intermediate turns carry only a one-line `Open notes: n.` heartbeat.
+Compaction and title requests build their own input without a new tail.
 
 ## Tools
 

@@ -118,33 +118,206 @@ fn compiling_the_same_range_twice_reproduces_the_same_items() {
 }
 
 #[test]
-fn an_older_tail_is_evidence_and_never_replays() {
+fn delivered_tails_stay_append_only_while_orphan_and_legacy_tails_never_replay() {
     let connection = tail_connection();
     let directory = tempfile::tempdir().unwrap();
     record(&connection, "input", json!({"role":"user","content":"go"}));
+
+    // A legacy pre-role (`developer`) tail before an assistant output must
+    // never re-enter historical replay and bust single-system-slot caches.
+    record(
+        &connection,
+        "activity",
+        json!({"type":"request_tail","text":"[spend] legacy developer tail","spend":null}),
+    );
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"legacy"}]}),
+    );
+
+    // An orphan tail from an aborted turn followed directly by a new user input
+    // (no assistant response) stays evidence only.
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"aborted"}),
+    );
     note(&connection, "n1", "完成交付");
-    let stale = request_tail::append(&connection, "th", None)
+    let _aborted = request_tail::append(&connection, "th", None)
         .unwrap()
         .unwrap();
-    note(&connection, "n2", "再检查一遍");
+
+    // New user input + a failed attempt tail superseded by a successful retry
+    // tail: only the final delivered tail before `response_output` replays.
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"retry"}),
+    );
+    let _failed_attempt = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let delivered = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let turn_1 = compile_thread_context(&connection, directory.path(), "th", delivered).unwrap();
+
     let answer = record(
         &connection,
         "response_output",
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}),
     );
-    let tail = request_tail::append(&connection, "th", None)
+    note(&connection, "n2", "再检查一遍");
+    let tail_2 = request_tail::append(&connection, "th", None)
         .unwrap()
         .unwrap();
-    assert!(stale < answer && answer < tail);
+    assert!(delivered < answer && answer < tail_2);
 
-    let compiled = compile_thread_context(&connection, directory.path(), "th", tail).unwrap();
-    let replayed = notes_lines(&compiled.items);
-    assert_eq!(replayed.len(), 1);
-    assert!(replayed[0].contains("再检查一遍"));
+    let turn_2 = compile_thread_context(&connection, directory.path(), "th", tail_2).unwrap();
+    // Turn 2 must keep Turn 1's compiled prefix byte-for-byte intact so
+    // end-of-message prompt caches hit on every step.
+    assert_eq!(&turn_2.items[..turn_1.items.len()], &turn_1.items[..]);
+    assert!(
+        !turn_2
+            .items
+            .iter()
+            .any(|item| item["content"].as_str() == Some("[spend] legacy developer tail")),
+        "legacy developer tail must not replay in history"
+    );
+    // Delivered turn-1 tail + turn-2 tail (after note n2 was added) both carry
+    // full notes blocks, while aborted & failed-retry orphan tails were dropped.
+    let replayed = notes_lines(&turn_2.items);
+    assert_eq!(replayed.len(), 2);
+    assert!(replayed[0].contains("完成交付"));
+    assert!(!replayed[0].contains("再检查一遍"));
+    assert!(replayed[1].contains("再检查一遍"));
+}
 
-    // A range that ends before the newest freeze carries no tail item at all.
-    let older = compile_thread_context(&connection, directory.path(), "th", answer).unwrap();
-    assert!(notes_lines(&older.items).is_empty());
+#[test]
+fn bplus_notes_cadence_uses_compact_heartbeat_on_steady_turns_and_expands_on_change_compaction_and_nudge()
+ {
+    let connection = tail_connection();
+    let directory = tempfile::tempdir().unwrap();
+    record(
+        &connection,
+        "input",
+        json!({"role":"user","content":"start"}),
+    );
+    note(&connection, "n1", "step one");
+    note(&connection, "n2", "step two");
+
+    // Failed attempt before any response_output: retry must STILL get full notes.
+    let _failed = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let t1 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let c1 = compile_thread_context(&connection, directory.path(), "th", t1).unwrap();
+    let t1_text = tail_text(&c1.items);
+    assert!(t1_text.contains("Sticky notes (2):"), "{t1_text}");
+    assert!(
+        t1_text.contains("step one") && t1_text.contains("step two"),
+        "{t1_text}"
+    );
+
+    // Turn 1 produces output; Turn 2 has unchanged notes and no nudge -> compact heartbeat.
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"function_call","call_id":"c1","name":"bash","arguments":"{}"}),
+    );
+    record(
+        &connection,
+        "tool_output",
+        json!({"type":"function_call_output","call_id":"c1","output":"ok"}),
+    );
+    let t2 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let c2 = compile_thread_context(&connection, directory.path(), "th", t2).unwrap();
+    // Exact prefix match against Turn 1.
+    assert_eq!(&c2.items[..c1.items.len()], &c1.items[..]);
+    let t2_text = tail_text(&c2.items);
+    assert!(!t2_text.contains("Sticky notes"), "{t2_text}");
+    assert!(t2_text.contains("Open notes: 2."), "{t2_text}");
+    assert_eq!(notes_lines(&c2.items).len(), 1);
+
+    // Turn 2 produces output, note n1 is crossed out -> Turn 3 expands full remaining notes.
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"function_call","call_id":"c2","name":"cross_out_notes","arguments":"{}"}),
+    );
+    connection
+        .execute("UPDATE notes SET done_at=2 WHERE id='n1'", [])
+        .unwrap();
+    record(
+        &connection,
+        "tool_output",
+        json!({"type":"function_call_output","call_id":"c2","output":"ok"}),
+    );
+    let t3 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let c3 = compile_thread_context(&connection, directory.path(), "th", t3).unwrap();
+    assert_eq!(&c3.items[..c2.items.len()], &c2.items[..]);
+    let t3_text = tail_text(&c3.items);
+    assert!(t3_text.contains("Sticky notes (1):"), "{t3_text}");
+    assert!(
+        t3_text.contains("step two") && !t3_text.contains("step one"),
+        "{t3_text}"
+    );
+
+    // Turn 3 produces output; Turn 4 unchanged -> back to compact heartbeat.
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}),
+    );
+    let t4 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let c4 = compile_thread_context(&connection, directory.path(), "th", t4).unwrap();
+    assert_eq!(&c4.items[..c3.items.len()], &c3.items[..]);
+    let t4_text = tail_text(&c4.items);
+    assert!(!t4_text.contains("Sticky notes"), "{t4_text}");
+    assert!(t4_text.contains("Open notes: 1."), "{t4_text}");
+
+    // Continuation nudge ALWAYS expands full remaining notes even when unchanged.
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"all done"}]}),
+    );
+    let t5 = request_tail::append(&connection, "th", Some("[Runtime continuation]"))
+        .unwrap()
+        .unwrap();
+    let c5 = compile_thread_context(&connection, directory.path(), "th", t5).unwrap();
+    assert_eq!(&c5.items[..c4.items.len()], &c4.items[..]);
+    let t5_text = tail_text(&c5.items);
+    assert!(t5_text.contains("Sticky notes (1):"), "{t5_text}");
+    assert!(t5_text.contains("[Runtime continuation]"), "{t5_text}");
+
+    // Compaction checkpoint resets the replay window -> first tail after checkpoint expands full notes.
+    record(
+        &connection,
+        "response_output",
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"compacting"}]}),
+    );
+    record(
+        &connection,
+        "checkpoint",
+        json!({"role":"developer","content":"Compacted summary"}),
+    );
+    let t6 = request_tail::append(&connection, "th", None)
+        .unwrap()
+        .unwrap();
+    let c6 = compile_thread_context(&connection, directory.path(), "th", t6).unwrap();
+    let t6_text = tail_text(&c6.items);
+    assert!(t6_text.contains("Sticky notes (1):"), "{t6_text}");
+    assert!(t6_text.contains("step two"), "{t6_text}");
 }
 
 #[test]
