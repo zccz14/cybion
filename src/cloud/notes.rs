@@ -286,13 +286,11 @@ pub(super) fn tear_thread(connection: &Connection, thread_id: &str) -> Result<i6
     Ok(connection.execute("DELETE FROM notes WHERE thread_id=?", [thread_id])? as i64)
 }
 
-/// The model-facing block injected before every inference request: the open
-/// notes of this Thread. No compaction or title request carries it, and a
-/// Thread with nothing open gets no block at all.
-pub(super) fn injection_block(
+/// Open notes of this Thread in deterministic display order.
+pub(super) fn open_notes(
     connection: &Connection,
     thread_id: &str,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Vec<(String, String)>, ApiError> {
     let mut statement = connection.prepare(
         "SELECT id,text FROM notes WHERE done_at IS NULL AND thread_id=? ORDER BY created_at,id",
     )?;
@@ -301,15 +299,32 @@ pub(super) fn injection_block(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if notes.is_empty() {
-        return Ok(None);
-    }
+    Ok(notes)
+}
+
+/// Renders an open-note list into the model-facing sticky-notes block.
+pub(super) fn format_injection_block(notes: &[(String, String)]) -> String {
     let mut block = format!("{INJECTION_HEADER} ({}):\n", notes.len());
     for (id, text) in notes {
         block.push_str(&format!("[{id}] {text}\n"));
     }
     block.push_str(INJECTION_RULES);
-    Ok(Some(block))
+    block
+}
+
+/// The model-facing block for the open notes of this Thread. No compaction or
+/// title request carries it, and a Thread with nothing open gets no block at
+/// all.
+#[cfg(test)]
+pub(super) fn injection_block(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let notes = open_notes(connection, thread_id)?;
+    if notes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format_injection_block(&notes)))
 }
 
 /// Whether the notes continuation loop runs at all. Read on the turn's own

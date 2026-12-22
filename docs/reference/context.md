@@ -69,9 +69,13 @@ Three properties follow, and each one is enforced rather than assumed:
 - **The compile is a pure function of the range.** The compiler reads records and
   nothing else; the notes table is read on the write side, once, before the
   record exists. Compiling the same range twice produces the same items.
-- **Only the range's own tail replays.** `request_tail::at` returns the record at
-  `idx_tail` and never an earlier one: a tail left behind by a failed attempt is
-  evidence, and the newer freeze supersedes it.
+- **Delivered tails stay append-only; orphan tails stay evidence.** Each
+  `user`-role tail that preceded an assistant `response_output` remains in place
+  on subsequent turns, keeping the compiled prefix byte-for-byte append-only so
+  prompt-caching upstreams that only checkpoint the final message hit the
+  previous turn's cache. Orphan tails left behind by failed retries or aborted
+  turns (with no `response_output` after them) and pre-role legacy `developer`
+  tails never replay into history.
 - **The estimator and the compiler cannot disagree.** Both read a range through
   `replay_rows`, so what enters the model context is decided in exactly one
   place.
@@ -97,7 +101,11 @@ the `developer` role they carry.
 
 Three parts, in this order, in one `user` message:
 
-1. the open notes, when the Thread has any (`Sticky notes (n)` and the rules);
+1. the open notes, when the Thread has any: the full `Sticky notes (n)` block
+   when the open set first enters the replay window, changes, survives a
+   compaction checkpoint, or accompanies a continuation nudge; steady
+   intermediate turns omit the repeated block and append a compact
+   `Open notes: n.` heartbeat to the spend line;
 2. one spend line, computed on the spot from the Thread's own audits (one
    aggregate, on the index the UI already uses) plus one row for its newest
    finished inference. It is recomputed rather than kept: cost settles

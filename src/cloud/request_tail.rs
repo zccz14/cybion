@@ -8,10 +8,16 @@
 //! a pure function of its record range: the compiler reads records and nothing
 //! else, and replaying the same range twice produces the same items.
 //!
-//! INVARIANT: one tail record is written per inference attempt, and only the
-//! record named by `idx_tail` replays. A tail left behind by a failed attempt
-//! stays in history as evidence and never reaches the model, because the newer
-//! freeze supersedes it.
+//! INVARIANT: one tail record is written per inference attempt. A `user`-role
+//! tail that actually preceded a `response_output` stays in its place on
+//! subsequent turns (append-only) so prompt-caching upstreams that only
+//! checkpoint the final message keep hitting the previous turn's prefix; a tail
+//! left behind by a failed or aborted attempt (no `response_output` after it)
+//! stays in history as evidence and never reaches the model.
+//!
+//! Full open sticky notes are included when the open set first appears, changes,
+//! survives a compaction checkpoint, or accompanies a continuation nudge; steady
+//! intermediate turns carry only a one-line `Open notes: N.` heartbeat.
 //!
 //! The record carries the rendered text, not the inputs it was rendered from:
 //! the bytes the model read stay recoverable across renderer changes, the same
@@ -52,7 +58,7 @@ const QUIET_SECONDS: i64 = 3_600;
 /// stream timeouts or premature closes on the current unprogressed step.
 const STREAM_RETRY_SCAN_LIMIT: i64 = 16;
 
-fn is_tail(kind: &str, payload: &str) -> bool {
+pub(super) fn is_tail(kind: &str, payload: &str) -> bool {
     if kind != "activity" {
         return false;
     }
@@ -61,28 +67,77 @@ fn is_tail(kind: &str, payload: &str) -> bool {
         .is_some_and(|payload| matches!(payload.get("type").and_then(Value::as_str), Some(TYPE)))
 }
 
-/// The tail record this range ends at, when it ends at one. Never an earlier
-/// tail: the newest freeze supersedes every older one.
-pub(super) fn at(
+/// Whether a historical tail record (preceding an assistant output) replays
+/// into subsequent turns. Requires non-empty text and an explicit `user` role
+/// so pre-role legacy `developer` tails never re-enter single-system-slot
+/// upstreams and bust their prompt caches.
+pub(super) fn replays_in_history(payload: &str) -> bool {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .is_some_and(|payload| {
+            payload
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+                && payload.get("role").and_then(Value::as_str) == Some(TAIL_ROLE)
+        })
+}
+
+/// Whether the exact open-note id list has already been delivered in full
+/// inside the active replay window (since the latest checkpoint) with no
+/// intervening note change. Reading via `replay_rows` guarantees orphan tails
+/// from failed retries never suppress the full block on the next attempt.
+fn notes_shown_unchanged_in_window(
     connection: &Connection,
     thread_id: &str,
-    idx_tail: i64,
-) -> Result<Option<(i64, i64, String, String)>, ApiError> {
-    let row = connection
-        .query_row(
-            "SELECT id,created_at,kind,payload FROM history_records WHERE id=? AND thread_id=?",
-            params![idx_tail, thread_id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    Ok(row.filter(|(_, _, kind, payload)| is_tail(kind, payload)))
+    open_ids: &[String],
+) -> Result<bool, ApiError> {
+    let latest_response: Option<i64> = connection.query_row(
+        "SELECT MAX(id) FROM history_records
+         WHERE thread_id=? AND kind='response_output'",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    let Some(latest_response) = latest_response else {
+        return Ok(false);
+    };
+    let latest_checkpoint: Option<i64> = connection.query_row(
+        "SELECT MAX(id) FROM history_records
+         WHERE thread_id=? AND kind='checkpoint'",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    let idx_head = latest_checkpoint.unwrap_or(0);
+    if latest_response < idx_head {
+        return Ok(false);
+    }
+    let rows = replay_rows(connection, thread_id, idx_head, latest_response)?;
+    for (_, _, kind, payload) in rows.iter().rev() {
+        if !is_tail(kind, payload) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return Ok(false);
+        };
+        let Some(ids) = value
+            .get("open_note_ids")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<String>>>()
+            })
+        else {
+            return Ok(false);
+        };
+        if ids != open_ids {
+            return Ok(false);
+        }
+        if value.get("notes_full").and_then(Value::as_bool) == Some(true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What one Thread has spent so far, plus the context its last request read.
@@ -660,9 +715,15 @@ pub(super) fn append(
     thread_id: &str,
     nudge: Option<&str>,
 ) -> Result<Option<i64>, ApiError> {
+    let open_notes = notes::open_notes(connection, thread_id)?;
+    let open_note_ids: Vec<String> = open_notes.iter().map(|(id, _)| id.clone()).collect();
+    let show_full_notes = !open_notes.is_empty()
+        && (nudge.is_some()
+            || !notes_shown_unchanged_in_window(connection, thread_id, &open_note_ids)?);
+
     let mut text = String::new();
-    if let Some(block) = notes::injection_block(connection, thread_id)? {
-        text.push_str(&block);
+    if show_full_notes {
+        text.push_str(&notes::format_injection_block(&open_notes));
         text.push_str("\n\n");
     }
     let mut reported = Value::Null;
@@ -692,6 +753,12 @@ pub(super) fn append(
             "read_at": spend.read_at,
         });
     }
+    if !open_notes.is_empty() && !show_full_notes {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&format!("Open notes: {}.", open_notes.len()));
+    }
     if let Some(retry) = stream_retry(connection, thread_id) {
         if !text.is_empty() {
             text.push_str("\n\n");
@@ -710,7 +777,14 @@ pub(super) fn append(
         return Ok(None);
     }
     let role = TAIL_ROLE;
-    let payload = json!({ "type": TYPE, "text": text, "spend": reported, "role": role });
+    let payload = json!({
+        "type": TYPE,
+        "text": text,
+        "spend": reported,
+        "role": role,
+        "notes_full": show_full_notes,
+        "open_note_ids": open_note_ids,
+    });
     // A tail that cannot be written must not cost the request: the model simply
     // reads a request without it, exactly as before this feature existed.
     match persist_history_record(

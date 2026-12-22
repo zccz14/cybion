@@ -8859,9 +8859,14 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The records one request replays, in id order: the protocol records in the
-/// range, then the frozen request tail when the range ends at one. Both the
-/// compiler and the context estimator read a range through this function, so the
-/// two can never disagree about what enters the model context.
+/// range together with each delivered `user`-role `request_tail` that preceded
+/// an assistant output (dropping orphan tails left behind by failed or aborted
+/// attempts), plus the range's own trailing `request_tail` when the range ends
+/// at one. Keeping delivered tails in place keeps the replayed history strictly
+/// append-only so prompt-caching upstreams that only checkpoint the end of the
+/// final message match the previous turn's prefix. Both the compiler and the
+/// context estimator read a range through this function, so the two can never
+/// disagree about what enters the model context.
 fn replay_rows(
     connection: &Connection,
     thread_id: &str,
@@ -8870,10 +8875,10 @@ fn replay_rows(
 ) -> Result<Vec<(i64, i64, String, String)>, ApiError> {
     let mut statement = connection.prepare(&format!(
         "SELECT h.id,h.created_at,h.kind,h.payload FROM history_records h
-             WHERE h.thread_id=? AND h.id>=? AND h.id<=? AND {PROTOCOL_RECORDS}
+             WHERE h.thread_id=? AND h.id>=? AND h.id<=? AND {RANGE_TAIL_RECORDS}
              ORDER BY h.id"
     ))?;
-    let mut rows = statement
+    let raw = statement
         .query_map(params![thread_id, idx_head, idx_tail], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -8884,7 +8889,30 @@ fn replay_rows(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(statement);
-    if let Some(tail) = request_tail::at(connection, thread_id, idx_tail)?
+
+    let mut rows = Vec::with_capacity(raw.len());
+    let mut pending_tail: Option<(i64, i64, String, String)> = None;
+    for row in raw {
+        if request_tail::is_tail(&row.2, &row.3) {
+            pending_tail = Some(row);
+            continue;
+        }
+        if row.2 == "response_output" {
+            if let Some(tail) = pending_tail.take()
+                && request_tail::replays_in_history(&tail.3)
+            {
+                rows.push(tail);
+            }
+        } else {
+            // An earlier tail followed by a non-response record (a new user
+            // input after an aborted turn, a manual refresh before retry, or a
+            // checkpoint) was never answered and stays evidence only.
+            pending_tail = None;
+        }
+        rows.push(row);
+    }
+    if let Some(tail) = pending_tail
+        && tail.0 == idx_tail
         && request_tail::replays(&tail.3)
     {
         rows.push(tail);
