@@ -169,10 +169,10 @@ export function VoiceDeskHeaderControl() {
         className={cn(
           "relative inline-flex h-full w-8 items-center justify-center rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           outputMuted
-            ? "bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+            ? "text-muted-foreground/65 hover:bg-accent/60 hover:text-foreground"
             : speakerActive
               ? "bg-emerald-500/20 text-emerald-600 ring-1 ring-inset ring-emerald-500/45 hover:bg-emerald-500/30 dark:text-emerald-400"
-              : "text-foreground hover:bg-accent/60",
+              : "bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.14]",
         )}
       >
         {speakerActive && (
@@ -591,10 +591,10 @@ function VoiceDeskControlBody({
                   className={cn(
                     "relative inline-flex size-16 items-center justify-center rounded-full border shadow-sm transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
                     outputMuted
-                      ? "border-amber-500/45 bg-amber-500/12 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                      ? "border-border/80 bg-background/80 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
                       : speakerActive
-                        ? "border-emerald-500/55 bg-emerald-500/20 text-emerald-600 shadow-md hover:bg-emerald-500/25 dark:text-emerald-400"
-                        : "border-foreground/25 bg-foreground/[0.06] text-foreground hover:border-foreground/40 hover:bg-foreground/[0.1]",
+                        ? "border-emerald-500/50 bg-emerald-600 text-white shadow-md hover:bg-emerald-600/90 dark:bg-emerald-500 dark:text-zinc-950"
+                        : "border-foreground/80 bg-foreground text-background shadow-md hover:bg-foreground/90",
                   )}
                 >
                   {outputMuted ? (
@@ -608,7 +608,7 @@ function VoiceDeskControlBody({
                 className={cn(
                   "text-xs font-medium tracking-tight",
                   outputMuted
-                    ? "text-amber-600 dark:text-amber-400"
+                    ? "text-muted-foreground"
                     : speakerActive
                       ? "text-emerald-600 dark:text-emerald-400"
                       : "text-foreground",
