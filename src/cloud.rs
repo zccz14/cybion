@@ -189,7 +189,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 77;
+const USER_SCHEMA_VERSION: i64 = 78;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2193,6 +2193,10 @@ CREATE TABLE IF NOT EXISTS threads (
   -- Waiting on the user: its own axis, because `status` is written on every
   -- turn boundary and a blocked Thread must survive finalization.
   blocked INTEGER NOT NULL DEFAULT 0 CHECK(blocked IN (0,1)),
+  -- Unread notice on a root Thread: set when an inference turn settles
+  -- (completed or blocked) and cleared when the user opens, replies, archives,
+  -- or marks it read.
+  unread INTEGER NOT NULL DEFAULT 0 CHECK(unread IN (0,1)),
   status TEXT NOT NULL CHECK(status IN ('idle','running','failed')),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -2830,9 +2834,14 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     if version < 69 {
         migrate_search_model(&transaction)?;
     }
+    if version < 78 {
+        migrate_thread_unread(&transaction)?;
+    }
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS worker_calls_exe_pending ON worker_calls(created_at,id)
-         WHERE status IN ('queued','delivered') OR (cancel_requested_at IS NOT NULL AND cancel_notified_at IS NULL);",
+         WHERE status IN ('queued','delivered') OR (cancel_requested_at IS NOT NULL AND cancel_notified_at IS NULL);
+         CREATE INDEX IF NOT EXISTS threads_unread ON threads(updated_at DESC, id DESC)
+         WHERE unread=1 AND archived_at IS NULL AND parent_thread_id IS NULL;",
     )?;
     // Unconditional on purpose: this is the only place an upgrading database
     // runs `USER_SCHEMA`. `migrate_user_schema_through_53` executes it too, but
@@ -2982,6 +2991,22 @@ fn migrate_thread_blocked(transaction: &rusqlite::Transaction<'_>) -> Result<(),
     if !exists {
         transaction.execute_batch(
             "ALTER TABLE threads ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0 CHECK(blocked IN (0,1));",
+        )?;
+    }
+    Ok(())
+}
+
+/// Schema 78: Threads gain `unread` so finished or blocked root Threads can
+/// carry a server-synced unread notice across tabs and devices.
+fn migrate_thread_unread(transaction: &rusqlite::Transaction<'_>) -> Result<(), ApiError> {
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='unread')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        transaction.execute_batch(
+            "ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0 CHECK(unread IN (0,1));",
         )?;
     }
     Ok(())
@@ -3950,6 +3975,8 @@ struct ThreadView {
     search_model: String,
     /// When the thread was archived; `None` keeps it in the thread list.
     archived_at: Option<i64>,
+    /// Whether this Thread has an unread completion or block notice for the user.
+    unread: bool,
     /// Input tokens of the most recent inference request, for the context display.
     context_tokens: Option<i64>,
     status: String,
@@ -4433,6 +4460,10 @@ struct UpdateThreadInput {
     /// restores it. Omitted keeps the current state.
     #[serde(default)]
     archived: Option<bool>,
+    /// `true` marks the thread unread; `false` clears the unread notice.
+    /// Omitted keeps the current state.
+    #[serde(default)]
+    unread: Option<bool>,
 }
 
 fn deserialize_double_option_string<'de, D>(
@@ -4736,6 +4767,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
     let subtree_cost_usd_nanos: i64 = row.get(36)?;
     let subtree_cost_settled_requests: i64 = row.get(37)?;
     let workspace_control: bool = row.get::<_, i64>(38)? != 0;
+    let unread: bool = row.get::<_, i64>(39)? != 0;
     let search_model = raw_search_model
         .as_deref()
         .map(normalize_search_model)
@@ -4769,6 +4801,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadView> {
         initial_manual_ids: manual_loads::parse_initial_ids(initial_manual_ids.as_deref()),
         audio_transcription_model,
         archived_at: row.get(17)?,
+        unread,
         usage: build_thread_usage(
             input_tokens,
             output_tokens,
@@ -5788,7 +5821,8 @@ SELECT t.id,t.title,t.model,t.reasoning_effort,t.service_tier_fast,t.status,t.cr
        COALESCE(subtree_usage.input_tokens,0),COALESCE(subtree_usage.output_tokens,0),
        COALESCE(subtree_usage.cached_tokens,0),COALESCE(subtree_usage.missing_cache_requests,0),
        COALESCE(subtree_usage.cost_usd_nanos,0),COALESCE(subtree_usage.cost_settled_requests,0),
-       t.workspace_control
+       t.workspace_control,
+       t.unread
 FROM threads t
 LEFT JOIN history_records boundary ON boundary.id=(
   SELECT MAX(id) FROM (
@@ -6009,6 +6043,7 @@ async fn create_thread_for(
             audio_transcription_model,
             search_model,
             archived_at: None,
+            unread: false,
             context_tokens: None,
             status: "idle".to_owned(),
             display_status: "ready".to_owned(),
@@ -6060,6 +6095,8 @@ struct ThreadListFilter {
     archived: bool,
     /// `true` lists only Threads carrying an open issue: the blocked view.
     blocked: bool,
+    /// `true` lists only Threads carrying an unread completion/block notice.
+    unread: bool,
     /// Persisted execution status: `idle`, `running`, or `failed`.
     status: Option<String>,
     /// Creation origin: `web` or `api`.
@@ -6132,6 +6169,9 @@ async fn list_threads_for(
             // The blocked view lists Threads waiting on the user; archived ones
             // are excluded by the archived condition above.
             conditions.push("t.blocked=1");
+        }
+        if filter.unread {
+            conditions.push("t.unread=1");
         }
         if let Some(origin) = &filter.origin {
             conditions.push("t.created_by = ?");
@@ -6481,6 +6521,9 @@ struct ListThreadsQuery {
     /// `true` lists only Threads carrying an open issue.
     #[serde(default)]
     blocked: bool,
+    /// `true` lists only Threads carrying an unread completion/block notice.
+    #[serde(default)]
+    unread: bool,
     /// Persisted execution status filter: `idle`, `running`, or `failed`.
     status: Option<String>,
     /// Creation origin filter: `web` or `api`.
@@ -6550,6 +6593,7 @@ async fn list_threads(
     let filter = ThreadListFilter {
         archived: query.archived,
         blocked: query.blocked,
+        unread: query.unread,
         status: query
             .status
             .as_deref()
@@ -6726,23 +6770,30 @@ async fn update_thread(
         .as_deref()
         .map(manual_loads::initial_manual_ids)
         .transpose()?;
-    if title.is_none()
-        && model.is_none()
-        && reasoning_effort.is_none()
-        && input.service_tier_fast.is_none()
-        && context_budget.is_none()
-        && input.minimal_mode.is_none()
-        && input.workspace_control.is_none()
-        && image_generation_model.is_none()
-        && max_loaded_manuals.is_none()
-        && audio_transcription_model.is_none()
-        && search_model.is_none()
-        && budget_usd_nanos.is_none()
-        && initial_manual_ids.is_none()
-        && input.archived.is_none()
-    {
+    let content_changed = title.is_some()
+        || model.is_some()
+        || reasoning_effort.is_some()
+        || input.service_tier_fast.is_some()
+        || context_budget.is_some()
+        || input.minimal_mode.is_some()
+        || input.workspace_control.is_some()
+        || image_generation_model.is_some()
+        || max_loaded_manuals.is_some()
+        || audio_transcription_model.is_some()
+        || search_model.is_some()
+        || budget_usd_nanos.is_some()
+        || initial_manual_ids.is_some()
+        || input.archived.is_some();
+    if !content_changed && input.unread.is_none() {
         return Err(ApiError::bad_request("thread update is empty"));
     }
+    let unread_update: Option<i64> = if let Some(unread) = input.unread {
+        Some(i64::from(unread))
+    } else if input.archived == Some(true) {
+        Some(0)
+    } else {
+        None
+    };
     let updated_at = now();
     let stored_initial = initial_manual_ids
         .as_deref()
@@ -6758,7 +6809,7 @@ async fn update_thread(
             None => None,
         };
         let changed = transaction.execute(
-            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=COALESCE(?,context_budget_tokens),minimal_mode=COALESCE(?,minimal_mode),workspace_control=COALESCE(?,workspace_control),image_generation_model=COALESCE(?,image_generation_model),max_loaded_manuals=COALESCE(?,max_loaded_manuals),initial_manual_ids=COALESCE(?,initial_manual_ids),audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_model=COALESCE(?,search_model),budget_usd_nanos=COALESCE(?,budget_usd_nanos),archived_at=CASE WHEN ? THEN ? ELSE archived_at END,updated_at=? WHERE id=?",
+            "UPDATE threads SET title=COALESCE(?,title),model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort),service_tier_fast=COALESCE(?,service_tier_fast),context_budget_tokens=COALESCE(?,context_budget_tokens),minimal_mode=COALESCE(?,minimal_mode),workspace_control=COALESCE(?,workspace_control),image_generation_model=COALESCE(?,image_generation_model),max_loaded_manuals=COALESCE(?,max_loaded_manuals),initial_manual_ids=COALESCE(?,initial_manual_ids),audio_transcription_model=CASE WHEN ? THEN ? ELSE audio_transcription_model END,search_model=COALESCE(?,search_model),budget_usd_nanos=COALESCE(?,budget_usd_nanos),archived_at=CASE WHEN ? THEN ? ELSE archived_at END,unread=CASE WHEN ? THEN ? ELSE unread END,updated_at=CASE WHEN ? THEN ? ELSE updated_at END WHERE id=?",
             params![
                 title,
                 model,
@@ -6776,6 +6827,9 @@ async fn update_thread(
                 budget_usd_nanos,
                 input.archived.is_some(),
                 input.archived.map(|archived| archived.then_some(updated_at)),
+                unread_update.is_some(),
+                unread_update.unwrap_or(0),
+                content_changed,
                 updated_at,
                 id
             ],
@@ -8050,6 +8104,7 @@ async fn process_request(
                 initial_manual_ids: Vec::new(),
                 audio_transcription_model: None,
                 archived_at: None,
+                unread: false,
                 context_tokens: None,
                 status: "failed".to_owned(),
                 display_status: "failed".to_owned(),
@@ -8187,8 +8242,25 @@ async fn finalize_request_success(
             "UPDATE threads SET status='idle',updated_at=? WHERE id=? AND status='running'",
             params![now(), &thread_id],
         )?;
+        let settled = changed != 0 || previous == "idle";
+        let is_compact: bool = transaction.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM history_records
+                 WHERE id=? AND kind='activity' AND json_valid(payload)
+                   AND json_extract(payload,'$.type')='thread_control'
+                   AND json_extract(payload,'$.action')='compact'
+            )",
+            [record_idx],
+            |row| row.get(0),
+        )?;
+        if settled && !is_compact {
+            transaction.execute(
+                "UPDATE threads SET unread=1 WHERE id=? AND parent_thread_id IS NULL AND archived_at IS NULL",
+                [&thread_id],
+            )?;
+        }
         transaction.commit()?;
-        Ok(changed != 0 || previous == "idle")
+        Ok(settled)
     })
     .await?;
     if settled {
@@ -14582,6 +14654,7 @@ mod tests {
             max_loaded_manuals: None,
             audio_transcription_model: None,
             archived: Some(archived),
+            unread: None,
             initial_manual_ids: None,
         }
     }

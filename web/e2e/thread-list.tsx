@@ -24,7 +24,7 @@ const spent = (tokens: number, cache: number, usd: number): ThreadUsage => ({
 
 const threads: ThreadListItem[] = [
   { id: "worker", title: "修复 Worker 配对与导航", created_by: "api", external_ref: "bridge/task-7", display_status: "running", updated_at: now - 30, usage: spent(2_000_000, 0.932, 0.044), branches: 0 },
-  { id: "search", title: "Mobile thread list search", created_by: "web", external_ref: null, display_status: "completed", updated_at: now - 5 * 60, usage: spent(1_600_000, 0.932, 0.00895), branches: 3 },
+  { id: "search", title: "Mobile thread list search", created_by: "web", external_ref: null, display_status: "completed", updated_at: now - 5 * 60, usage: spent(1_600_000, 0.932, 0.00895), branches: 3, unread: true },
   { id: "remote", title: "检查远程服务器连接", created_by: "web", external_ref: null, display_status: "failed", updated_at: now - 3 * 3600, usage: spent(1_600_000, 0.922, 0.0436), branches: 0 },
 ]
 
@@ -40,7 +40,7 @@ const archivedSeed: ThreadListItem[] = [
 // The blocked view is its own server-side selection, so the fixture swaps in the
 // Threads that wait on the user and leaves every other view's rows untouched.
 const blockedSeed: ThreadListItem[] = [
-  { id: "blocked", title: "部署卡在缺少生产环境令牌", created_by: "web", external_ref: null, display_status: "blocked", updated_at: now - 10 * 60, usage: emptyThreadUsage, branches: 0 },
+  { id: "blocked", title: "部署卡在缺少生产环境令牌", created_by: "web", external_ref: null, display_status: "blocked", updated_at: now - 10 * 60, usage: emptyThreadUsage, branches: 0, unread: true },
 ]
 
 // A share is somebody else's Thread, so the fixture keeps its own seed: the owner is
@@ -55,6 +55,7 @@ const sharedSeed: SharedThread[] = [
 function fixtureMatches(thread: ThreadListItem, filters: ThreadListFilters) {
   if (filters.view === "mine" && thread.created_by !== "web") return false
   if (filters.view === "api" && thread.created_by !== "api") return false
+  if (filters.view === "unread" && !thread.unread) return false
   if (filters.view === "running" && thread.display_status !== "running" && thread.display_status !== "compacting") return false
   if (filters.view === "failed" && thread.display_status !== "failed") return false
   if (filters.view === "blocked" && thread.display_status !== "blocked") return false
@@ -84,8 +85,10 @@ function Fixture() {
   // recipient's index. Everything else — search, empty state, paging, row shape — is shared.
   const archivedView = filters.view === "archived"
   const blockedView = filters.view === "blocked"
+  const unreadView = filters.view === "unread"
   const sharedView = filters.view === "shared"
-  const all = archivedView ? archived : blockedView ? blockedSeed : paged ? [...threads, ...olderSeed] : threads
+  const all = archivedView ? archived : blockedView ? blockedSeed : unreadView ? [...threads, ...blockedSeed] : paged ? [...threads, ...olderSeed] : threads
+  const unreadCount = [...threads, ...blockedSeed].filter((thread) => thread.unread).length
   const matches = all.filter((thread) => fixtureMatches(thread, filters))
   const visible = archivedView ? matches : matches.slice(0, pageSize * pagesLoaded)
   const pagination = { hasMore: !archivedView && visible.length < matches.length, loadingMore: false, onLoadMore: () => setPagesLoaded((count) => count + 1) }
@@ -117,7 +120,7 @@ function Fixture() {
     }))
   return <main className="flex h-svh flex-col bg-background text-foreground">
     <header className="flex shrink-0 items-center gap-3 border-b p-3">
-      <CybionMark className="size-5" />
+      <CybionMark className="size-5" unreadCount={unreadCount} />
       <h1 className="mr-auto text-sm font-semibold">Cybion · Thread list</h1>
       <button onClick={() => setLanguage(language === "zh" ? "en" : "zh")}>Language</button>
       <button onClick={() => document.documentElement.classList.toggle("dark")}>Theme</button>
@@ -134,6 +137,7 @@ function Fixture() {
       pagination={sharedView ? { hasMore: false, loadingMore: false, onLoadMore: () => undefined } : pagination}
       onCreate={() => setCreated((value) => value + 1)}
       blockedThreads={blockedSeed.length}
+      unreadThreads={unreadCount}
       hiddenShares={sharedView ? { active: filters.hidden, onToggle: () => setFilters({ ...filters, hidden: !filters.hidden }) } : undefined}
     />
   </main>

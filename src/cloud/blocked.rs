@@ -21,7 +21,7 @@ struct BlockArguments {}
 /// Thread that is already blocked keeps the original state.
 pub(super) fn block(connection: &Connection, thread_id: &str) -> Result<bool, ApiError> {
     connection.execute(
-        "UPDATE threads SET blocked=1 WHERE id=? AND blocked=0",
+        "UPDATE threads SET blocked=1, unread=CASE WHEN parent_thread_id IS NULL AND archived_at IS NULL THEN 1 ELSE unread END WHERE id=? AND blocked=0",
         [thread_id],
     )?;
     Ok(connection.query_row(
@@ -66,7 +66,7 @@ pub(super) fn stop_for_budget(
     };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changed = transaction.execute(
-        "UPDATE threads SET blocked=1 WHERE id=? AND blocked=0",
+        "UPDATE threads SET blocked=1, unread=CASE WHEN parent_thread_id IS NULL AND archived_at IS NULL THEN 1 ELSE unread END WHERE id=? AND blocked=0",
         [thread_id],
     )?;
     if changed != 0 {
@@ -129,7 +129,7 @@ pub(super) fn clear_on_user_action(
     thread_id: &str,
 ) -> Result<(), ApiError> {
     connection.execute(
-        "UPDATE threads SET blocked=0 WHERE id=? AND blocked=1",
+        "UPDATE threads SET blocked=0, unread=0 WHERE id=? AND (blocked=1 OR unread=1)",
         [thread_id],
     )?;
     Ok(())

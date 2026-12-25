@@ -245,7 +245,7 @@ test("narrow screens render a dedicated searchable thread list instead of the si
   const hooks = readFileSync(new URL("../src/hooks/use-mobile.ts", import.meta.url), "utf8")
   assert.match(source, /function ThreadsHomePage\(/)
   assert.match(source, /function ThreadListPage\(/)
-  assert.match(source, /import \{ ThreadListPane \} from "@\/components\/thread-list"/)
+  assert.match(source, /import \{ ThreadListPane, useUnreadThreadCount \} from "@\/components\/thread-list"/)
   assert.equal(source.match(/\{desktop && <aside/g)?.length, 2)
   // The narrow page and both sidebars render the one self-fetching pane, so the list cannot
   // be re-implemented per surface in the shell.
@@ -262,7 +262,7 @@ test("archived and shared Threads are categories of the one list, not lists of t
   const controls = readFileSync(new URL("../src/components/thread-list-controls.tsx", import.meta.url), "utf8")
   // One control bar, one preset per view: archived and shared are chips like the rest,
   // so they inherit the URL, the search box and the shared paging.
-  assert.match(search, /THREAD_LIST_VIEWS = \["all", "mine", "api", "running", "failed", "blocked", "archived", "shared"\]/)
+  assert.match(search, /THREAD_LIST_VIEWS = \["all", "mine", "api", "unread", "running", "failed", "blocked", "archived", "shared"\]/)
   assert.match(search, /archived: \[\["archived", "true"\]\]/)
   assert.match(search, /export function sharedThreadsUrl\(hidden: boolean, cursor\?: string \| null\)/)
   assert.match(controls, /archived: "已归档"/)
@@ -271,7 +271,7 @@ test("archived and shared Threads are categories of the one list, not lists of t
   assert.match(controls, /emptyShared: "还没有人把 Thread 分享给你。"/)
   // The one row shape serves every category; the only difference is the action it carries.
   assert.match(list, /function ThreadRow\(\{ row, language \}/)
-  assert.match(list, /action: filters\.view === "archived" \? restoreAction\(thread\) : undefined/)
+  assert.match(list, /action: filters\.view === "archived"\s*\? restoreAction\(thread\)/)
   assert.match(list, /action: shareAction\(item\)/)
   assert.match(list, /archived: false/)
   assert.match(list, /restore: "恢复"/)

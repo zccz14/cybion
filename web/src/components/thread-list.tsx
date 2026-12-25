@@ -1,5 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArchiveRestoreIcon, EyeIcon, EyeOffIcon } from "lucide-react"
+import { ArchiveRestoreIcon, EyeOffIcon, MailOpenIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { LinkitUserInfo } from "linkit-react-components"
 import { ThreadLink } from "@/components/thread-status"
@@ -24,6 +24,7 @@ export type ThreadListItem = {
   usage: ThreadUsage
   subtree_usage?: ThreadUsage
   branches: number
+  unread?: boolean
 }
 
 type ThreadPage = { items: ThreadListItem[]; next_cursor: string | null; total: number }
@@ -41,16 +42,16 @@ export type ThreadListRow = {
   action?: { label: ThreadListAction; icon: ReactNode; pending: boolean; run: () => void }
 }
 
-type ThreadListAction = "restore" | "hide"
+type ThreadListAction = "restore" | "hide" | "markRead"
 
 /** The one toggle the shared category adds to the control bar. */
 export type ThreadListHiddenShares = { active: boolean; onToggle: () => void }
 
-type ThreadListCopyKey = "threads" | "archivedThreads" | "sharedThreads" | "restore" | "hide"
+type ThreadListCopyKey = "threads" | "archivedThreads" | "sharedThreads" | "restore" | "hide" | "markRead"
 
 const copy = {
-  en: { threads: "Threads", archivedThreads: "Archived", sharedThreads: "Shared with me", restore: "Restore", hide: "Hide from my list" },
-  zh: { threads: "对话线程", archivedThreads: "已归档", sharedThreads: "分享给我", restore: "恢复", hide: "从我的列表隐藏" },
+  en: { threads: "Threads", archivedThreads: "Archived", sharedThreads: "Shared with me", restore: "Restore", hide: "Hide from my list", markRead: "Mark as read" },
+  zh: { threads: "对话线程", archivedThreads: "已归档", sharedThreads: "分享给我", restore: "恢复", hide: "从我的列表隐藏", markRead: "标为已读" },
 } satisfies Record<"en" | "zh", Record<ThreadListCopyKey, string>>
 
 // One row, whatever listed it. An archived Thread and a shared one both keep the row
@@ -66,7 +67,7 @@ function ThreadRow({ row, language }: { row: ThreadListRow; language: "en" | "zh
   </div>
 }
 
-export function ThreadList({ rows, loading, language, filters, onFiltersChange, pagination, onCreate, blockedThreads, hiddenShares }: {
+export function ThreadList({ rows, loading, language, filters, onFiltersChange, pagination, onCreate, blockedThreads, unreadThreads, hiddenShares }: {
   rows: ThreadListRow[]
   loading: boolean
   language: "en" | "zh"
@@ -75,6 +76,7 @@ export function ThreadList({ rows, loading, language, filters, onFiltersChange, 
   pagination: ThreadListPagination
   onCreate: () => void
   blockedThreads?: number
+  unreadThreads?: number
   /** The hidden half of the shared category is one toggle away. */
   hiddenShares?: ThreadListHiddenShares
 }) {
@@ -83,7 +85,7 @@ export function ThreadList({ rows, loading, language, filters, onFiltersChange, 
   const label = filters.view === "archived" ? t.archivedThreads : shared ? t.sharedThreads : t.threads
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="shrink-0 border-b p-3">
-      <ThreadListControls filters={filters} language={language} onFiltersChange={onFiltersChange} onNewThread={onCreate} blockedThreads={blockedThreads} hiddenShares={hiddenShares} />
+      <ThreadListControls filters={filters} language={language} onFiltersChange={onFiltersChange} onNewThread={onCreate} blockedThreads={blockedThreads} unreadThreads={unreadThreads} hiddenShares={hiddenShares} />
     </div>
     <div className="min-h-0 flex-1 overflow-y-auto p-3">
       {loading
@@ -119,6 +121,20 @@ function useBlockedThreadCount({ sessionId, request, enabled }: { sessionId: str
     enabled,
   })
   return blocked.data?.total
+}
+
+// Polls even while the browser tab is in the background so the favicon red dot
+// and tab title count appear promptly when a root Thread completes or blocks.
+export function useUnreadThreadCount({ sessionId, request, enabled }: { sessionId: string | null | undefined; request: ThreadListRequest; enabled: boolean }) {
+  const unread = useQuery({
+    queryKey: ["threads", sessionId, "unread-count"],
+    queryFn: () => request<ThreadPage>("/api/threads?unread=true&limit=1"),
+    refetchInterval: threadListPollMs,
+    refetchIntervalInBackground: true,
+    staleTime: threadListPollMs,
+    enabled,
+  })
+  return unread.data?.total
 }
 
 function listRow(thread: ThreadListItem): ThreadListRow {
@@ -174,6 +190,13 @@ function useThreadList({ sessionId, request, filters }: { sessionId: string | nu
       void client.invalidateQueries({ queryKey: ["thread", thread.id] })
     },
   })
+  const markRead = useMutation({
+    mutationFn: (threadId: string) => request<{ id: string }>(`/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify({ unread: false }) }),
+    onSuccess: (thread) => {
+      void client.invalidateQueries({ queryKey: ["threads"] })
+      void client.invalidateQueries({ queryKey: ["thread", thread.id] })
+    },
+  })
   const visibility = useMutation({
     mutationFn: (item: SharedThread) => request<void>(`${sharedThreadApiPath(item.owner_user_id, item.id)}/visibility`, { method: "PATCH", body: JSON.stringify({ hidden: !filters.hidden }) }),
     onSuccess: () => {
@@ -186,6 +209,12 @@ function useThreadList({ sessionId, request, filters }: { sessionId: string | nu
     pending: restore.isPending && restore.variables === thread.id,
     run: () => restore.mutate(thread.id),
   })
+  const markReadAction = (thread: ThreadListItem): ThreadListRow["action"] => ({
+    label: "markRead",
+    icon: <MailOpenIcon aria-hidden="true" />,
+    pending: markRead.isPending && markRead.variables === thread.id,
+    run: () => markRead.mutate(thread.id),
+  })
   // A shared row carries the share's own one action: putting it aside or taking it back.
   const shareAction = (item: SharedThread): ThreadListRow["action"] => ({
     label: filters.hidden ? "restore" : "hide",
@@ -197,7 +226,14 @@ function useThreadList({ sessionId, request, filters }: { sessionId: string | nu
     ? mergeThreadPages(shares.data?.pages.map((page) => page.items) ?? [], (item) => `${item.owner_user_id}:${item.id}`)
       .map((item) => ({ ...sharedRow(item), action: shareAction(item) }))
     : mergeThreadPages(owned.data?.pages.map((page) => page.items) ?? [], (thread) => thread.id)
-      .map((thread) => ({ ...listRow(thread), action: filters.view === "archived" ? restoreAction(thread) : undefined }))
+      .map((thread) => ({
+        ...listRow(thread),
+        action: filters.view === "archived"
+          ? restoreAction(thread)
+          : filters.view === "unread" && thread.unread
+            ? markReadAction(thread)
+            : undefined,
+      }))
   return {
     rows,
     loading: (shared ? shares : owned).isLoading,
@@ -226,6 +262,7 @@ export function ThreadListPane({ layout = "page", sessionId, request, language, 
 }) {
   const list = useThreadList({ sessionId, request, filters })
   const blockedThreads = useBlockedThreadCount({ sessionId, request, enabled: !isSharedThreadListView(filters.view) })
+  const unreadThreads = useUnreadThreadCount({ sessionId, request, enabled: !isSharedThreadListView(filters.view) })
   const failure = Boolean(list.error) && <p className="px-3 py-2 text-xs text-destructive">{errorMessage(list.error)}</p>
   // Which half of the shared category is on screen. Hiding is one recipient's own
   // choice about somebody else's Thread, so it is a toggle inside that category rather
@@ -234,12 +271,12 @@ export function ThreadListPane({ layout = "page", sessionId, request, language, 
     ? { active: filters.hidden, onToggle: () => onFiltersChange({ ...filters, hidden: !filters.hidden }) }
     : undefined
   if (layout === "page") return <>
-    <ThreadList rows={list.rows} loading={list.loading} language={language} filters={filters} onFiltersChange={onFiltersChange} pagination={list.pagination} onCreate={onCreate} blockedThreads={blockedThreads} hiddenShares={hiddenShares} />
+    <ThreadList rows={list.rows} loading={list.loading} language={language} filters={filters} onFiltersChange={onFiltersChange} pagination={list.pagination} onCreate={onCreate} blockedThreads={blockedThreads} unreadThreads={unreadThreads} hiddenShares={hiddenShares} />
     {failure}
   </>
   return <>
     <div className="pb-2">
-      <ThreadListControls filters={filters} language={language} onFiltersChange={onFiltersChange} onNewThread={onCreate} blockedThreads={blockedThreads} hiddenShares={hiddenShares} />
+      <ThreadListControls filters={filters} language={language} onFiltersChange={onFiltersChange} onNewThread={onCreate} blockedThreads={blockedThreads} unreadThreads={unreadThreads} hiddenShares={hiddenShares} />
     </div>
     <nav className="flex max-h-44 flex-col gap-1 overflow-y-auto lg:max-h-[calc(100svh-12rem)]" aria-label={filters.view === "archived" ? copy[language].archivedThreads : copy[language].threads}>
       {list.loading && <div className="flex flex-col gap-2 px-2 py-1"><Skeleton className="h-9" /><Skeleton className="h-9" /><Skeleton className="h-9" /></div>}

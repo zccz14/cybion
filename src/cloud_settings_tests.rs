@@ -1086,6 +1086,7 @@ async fn minimal_mode_round_trips_at_both_configuration_levels() {
                 image_generation_model: None,
                 max_loaded_manuals: None,
                 archived: None,
+                unread: None,
                 initial_manual_ids: None,
             }),
         )
@@ -1153,6 +1154,7 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
                 image_generation_model: Some(value.clone()),
                 max_loaded_manuals: None,
                 archived: None,
+                unread: None,
                 initial_manual_ids: None,
             }),
         )
@@ -1179,6 +1181,7 @@ async fn image_generation_model_round_trips_at_both_configuration_levels() {
             image_generation_model: Some("not a model".to_owned()),
             max_loaded_manuals: None,
             archived: None,
+            unread: None,
             initial_manual_ids: None,
         }),
     )
@@ -1248,6 +1251,7 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
                 image_generation_model: None,
                 max_loaded_manuals: Some(value),
                 archived: None,
+                unread: None,
                 initial_manual_ids: None,
             }),
         )
@@ -1275,6 +1279,7 @@ async fn max_loaded_manuals_round_trips_at_both_configuration_levels() {
                 image_generation_model: None,
                 max_loaded_manuals: Some(cap),
                 archived: None,
+                unread: None,
                 initial_manual_ids: None,
             }),
         )

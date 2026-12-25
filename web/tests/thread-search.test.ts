@@ -15,6 +15,7 @@ test("the widest selection shows every active thread", () => {
 test("view chips map to the origin and status parameters", () => {
   assert.equal(threadListUrl({ view: "mine", q: "" }), "/api/threads?origin=web")
   assert.equal(threadListUrl({ view: "api", q: "" }), "/api/threads?origin=api")
+  assert.equal(threadListUrl({ view: "unread", q: "" }), "/api/threads?unread=true")
   assert.equal(threadListUrl({ view: "running", q: "" }), "/api/threads?status=running")
   assert.equal(threadListUrl({ view: "failed", q: "" }), "/api/threads?status=failed")
   assert.equal(threadListUrl({ view: "blocked", q: "" }), "/api/threads?blocked=true")
@@ -33,6 +34,7 @@ test("search text is trimmed, encoded, and combined with the view", () => {
   assert.equal(hasThreadListFilters({ view: "all", q: "  ", hidden: false }), false)
   assert.equal(hasThreadListFilters({ view: "mine", q: "", hidden: false }), true)
   assert.equal(hasThreadListFilters({ view: "failed", q: "", hidden: false }), true)
+  assert.equal(hasThreadListFilters({ view: "unread", q: "", hidden: false }), true)
   assert.equal(hasThreadListFilters({ view: "blocked", q: "", hidden: false }), true)
   assert.equal(hasThreadListFilters({ view: "all", q: "bridge", hidden: false }), true)
   // Hiding shares is a narrowing of the shared category, so it counts as a filter.

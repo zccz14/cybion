@@ -34,6 +34,8 @@ export type Thread = {
   /** The Manuals this Thread starts with. */
   initial_manual_ids: string[]
   archived_at: number | null
+  /** True when a root Thread settled (completed or blocked) and has not been read yet. */
+  unread?: boolean
   context_tokens: number | null
   usage: ThreadUsage
   /** Usage of this Thread and every Thread below it; equals `usage` for a leaf Thread. */
@@ -60,7 +62,7 @@ export type ThreadPatch = Partial<Pick<Thread,
   "title" | "model" | "reasoning_effort" | "service_tier_fast" |
   "context_budget_tokens" | "minimal_mode" | "image_generation_model" |
   "audio_transcription_model" | "search_model" | "max_loaded_manuals" |
-  "initial_manual_ids" | "budget_usd_nanos" | "workspace_control">> & { archived?: boolean }
+  "initial_manual_ids" | "budget_usd_nanos" | "workspace_control">> & { archived?: boolean; unread?: boolean }
 
 export type ThreadVoiceUtteranceResult = {
   accepted: boolean
