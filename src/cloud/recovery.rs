@@ -197,7 +197,7 @@ pub(super) async fn retry(
     };
     let id = thread.to_owned();
     let message = error.message.clone();
-    user_db(state,user,false,move |c|{
+    let should_retry = user_db(state,user,false,move |c|{
         let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if request_superseded(&tx,&id,input)? || load_thread(&tx,&id)?.status!="running" {return Err(ApiError::cancelled());}
         let failures:i64=tx.query_row("SELECT retry_count FROM threads WHERE id=?",[&id],|r|r.get(0))?;
@@ -210,7 +210,11 @@ pub(super) async fn retry(
             persist_history_record(&tx,HistoryRecordInsert{thread_id:&id,kind:"activity",payload:&json!({"role":"system","content":format!("Transient error; retry {failures}/{} scheduled: {message}",MAX_FAILURES-1),"next_retry_at":at}),created_at:now()})?;
         }
         tx.commit()?;Ok(failures<MAX_FAILURES)
-    }).await
+    }).await?;
+    if !should_retry {
+        state.notify_thread_settled(user, thread);
+    }
+    Ok(should_retry)
 }
 
 /// Settles every committed call a restart or a stale tail left unanswered.
@@ -232,6 +236,8 @@ pub(super) async fn settle_tools(
         let mut q=c.prepare("SELECT h.payload,h.created_at FROM history_records h WHERE h.thread_id=? AND h.id>? AND h.kind='response_output' AND json_extract(h.payload,'$.type') IN ('function_call','custom_tool_call','tool_search_call') AND NOT EXISTS(SELECT 1 FROM history_records o WHERE o.thread_id=h.thread_id AND o.id>h.id AND o.kind='tool_output' AND json_extract(o.payload,'$.call_id')=json_extract(h.payload,'$.call_id')) ORDER BY h.id")?;
         Ok(q.query_map(params![id,input],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
+    let mut deferred = Vec::new();
+    let mut workers = Vec::new();
     for (item, committed_at) in pending {
         state
             .set_phase(user, &thread.id, input, Phase::Kernel)
@@ -243,11 +249,55 @@ pub(super) async fn settle_tools(
             ResponseItem::from_value(serde_json::from_str(&item).map_err(ApiError::internal)?)
                 .map_err(ApiError::internal)?;
         match start_response_tool(state, user, thread, input, &item).await? {
-            Some(PendingToolCall::Worker {
+            Some(PendingToolCall::ControllerDeferred(call)) => deferred.push(call),
+            Some(
+                call @ (PendingToolCall::Worker { .. } | PendingToolCall::WorkerDelayed { .. }),
+            ) => {
+                workers.push((call, committed_at));
+            }
+            Some(PendingToolCall::Compact(_)) => checkpoint_requested = true,
+            Some(PendingToolCall::Answered(_)) | None => {}
+        }
+    }
+    if !deferred.is_empty() {
+        state
+            .set_phase(user, &thread.id, input, Phase::Kernel)
+            .await;
+        let results = futures_util::future::join_all(deferred.into_iter().map(|call| {
+            let mut cancel = cancellation.clone();
+            async move {
+                run_deferred_controller_tool(state, user, thread, input, call, &mut cancel).await
+            }
+        }))
+        .await;
+        let mut first_error = None;
+        for result in results {
+            if let Err(error) = result {
+                if error.is_cancelled() {
+                    return Err(error);
+                }
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    for (call, committed_at) in workers {
+        state
+            .set_phase(user, &thread.id, input, Phase::Kernel)
+            .await;
+        if *cancellation.borrow() {
+            return Err(ApiError::cancelled());
+        }
+        match call {
+            PendingToolCall::Worker {
                 id,
                 call_id,
                 output_type,
-            }) => {
+            } => {
                 state
                     .set_phase(user, &thread.id, input, Phase::Device)
                     .await;
@@ -264,14 +314,14 @@ pub(super) async fn settle_tools(
                     .await?;
                 }
             }
-            Some(PendingToolCall::WorkerDelayed {
+            PendingToolCall::WorkerDelayed {
                 worker_id,
                 name,
                 arguments,
                 call_id,
                 output_type,
                 seconds,
-            }) => {
+            } => {
                 wait_seconds(remaining_wait(committed_at, seconds, now()), cancellation).await?;
                 let id = match enqueue_worker_call(
                     state,
@@ -312,8 +362,7 @@ pub(super) async fn settle_tools(
                     .await?;
                 }
             }
-            Some(PendingToolCall::Compact(_)) => checkpoint_requested = true,
-            Some(PendingToolCall::Answered(_)) | None => {}
+            _ => {}
         }
     }
     Ok(checkpoint_requested)

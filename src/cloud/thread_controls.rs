@@ -210,6 +210,7 @@ pub(super) async fn cancel_for(
     if let Some(request) = active.remove(&request_key(user, &thread_id)) {
         let _ = request.cancellation.send(true);
     }
+    state.notify_thread_settled(user, &thread_id);
     Ok(thread)
 }
 

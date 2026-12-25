@@ -238,6 +238,17 @@ struct AppState {
     /// Behind a lock because an administrator can rotate the pair in place.
     thread_tokens: Arc<Mutex<thread_tokens::Issuer>>,
     voice: Arc<voice::DeskHub>,
+    /// Process-local notification whenever a Thread leaves `running` or sets
+    /// `blocked=1`, waking `wait_for_thread` callers without polling SQLite.
+    thread_events: tokio::sync::broadcast::Sender<(String, String)>,
+}
+
+impl AppState {
+    fn notify_thread_settled(&self, user: &User, thread_id: &str) {
+        let _ = self
+            .thread_events
+            .send((user.id.clone(), thread_id.to_owned()));
+    }
 }
 
 #[derive(Clone)]
@@ -515,6 +526,7 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
         sql_performance,
         thread_tokens,
         voice: Arc::new(voice::DeskHub::new()),
+        thread_events: tokio::sync::broadcast::channel(1024).0,
     };
     tracing::info!(%address, "Cybion Cloud listening");
     let listener = tokio::net::TcpListener::bind(address).await?;
@@ -8161,8 +8173,9 @@ async fn finalize_request_success(
     thread_id: &str,
     record_idx: i64,
 ) -> Result<bool, ApiError> {
+    let notify_id = thread_id.to_owned();
     let thread_id = thread_id.to_owned();
-    user_db(state, user, false, move |connection| {
+    let settled = user_db(state, user, false, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let latest_request = latest_request_record_id(&transaction, &thread_id)?;
         if latest_request != Some(record_idx) {
@@ -8177,7 +8190,11 @@ async fn finalize_request_success(
         transaction.commit()?;
         Ok(changed != 0 || previous == "idle")
     })
-    .await
+    .await?;
+    if settled {
+        state.notify_thread_settled(user, &notify_id);
+    }
+    Ok(settled)
 }
 
 async fn clear_current_request(state: &AppState, user: &User, thread_id: &str, record_idx: i64) {
@@ -8231,7 +8248,12 @@ async fn finalize_request_failure(
     })
     .await;
     match result {
-        Ok(current) => current,
+        Ok(current) => {
+            if current {
+                state.notify_thread_settled(user, &thread.id);
+            }
+            current
+        }
         Err(storage_error) => {
             tracing::warn!(error = %storage_error.message, "could not finalize a failed request");
             false
@@ -9508,6 +9530,7 @@ async fn request_agent(
             })
             .await
             .map_err(|error| (thread.clone(), Box::new(error)))?;
+            state.notify_thread_settled(user, &thread.id);
             return Ok((thread.clone(), stopped));
         }
         // Cloned rather than taken: the nudge belongs to the request that is
@@ -9989,7 +10012,7 @@ async fn persist_thread_checkpoint(
 ) -> Result<i64, ApiError> {
     let payload = json!({"role":"developer","content":summary});
     let thread_id = thread.id.clone();
-    user_db(state, user, false, move |connection| {
+    let (id, manual) = user_db(state, user, false, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if request_superseded(&transaction, &thread_id, source_record_idx)? {
             return Err(ApiError::cancelled());
@@ -10018,9 +10041,13 @@ async fn persist_thread_checkpoint(
         let manual:bool=transaction.query_row("SELECT kind='activity' AND json_extract(payload,'$.action')='compact' FROM history_records WHERE id=?",[source_record_idx],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false);
         if manual {transaction.execute("UPDATE threads SET status='idle',retry_count=0,next_retry_at=NULL,updated_at=? WHERE id=? AND status='running'",params![now(),&thread_id])?;}
         transaction.commit()?;
-        Ok(id)
+        Ok((id, manual))
     })
-    .await
+    .await?;
+    if manual {
+        state.notify_thread_settled(user, &thread.id);
+    }
+    Ok(id)
 }
 
 fn compacted_checkpoint_item(summary: &str) -> Value {
@@ -11100,20 +11127,29 @@ async fn save_response_state(
     });
     let finished =
         valid && spec.request_kind == "inference" && !has_calls && response.end_turn != Some(false);
+    let notify_user = spec.user.clone();
+    let notify_thread = spec.thread_id.clone();
     let spec = spec.clone();
     let (input_tokens, output_tokens, cached_tokens) = response_usage(&value);
-    user_db(state, &spec.user.clone(), false, move |connection| {
+    let settled = user_db(state, &spec.user.clone(), false, move |connection| {
         let tx=connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO response_states(audit_id,snapshot) VALUES(?,?) ON CONFLICT(audit_id) DO UPDATE SET snapshot=excluded.snapshot", params![audit_id, snapshot])?;
+        let mut became_idle = false;
         if valid {
             tx.execute("UPDATE reasoning_audits SET status='completed',finished_at=?,input_tokens=?,output_tokens=?,cached_tokens=? WHERE id=? AND status='in_flight'",params![now(),input_tokens,output_tokens,cached_tokens,audit_id])?;
             if let Some(input)=spec.input_record_id && !request_superseded(&tx,&spec.thread_id,input)? {
                 tx.execute("UPDATE threads SET retry_count=0,next_retry_at=NULL WHERE id=?",[&spec.thread_id])?;
-                if finished {tx.execute("UPDATE threads SET status='idle',updated_at=? WHERE id=? AND status='running'",params![now(),spec.thread_id])?;}
+                if finished {
+                    became_idle = tx.execute("UPDATE threads SET status='idle',updated_at=? WHERE id=? AND status='running'",params![now(),spec.thread_id])? != 0;
+                }
             }
         }
-        tx.commit()?;Ok(())
-    }).await
+        tx.commit()?;Ok(became_idle)
+    }).await?;
+    if settled {
+        state.notify_thread_settled(&notify_user, &notify_thread);
+    }
+    Ok(())
 }
 
 async fn consume_response_events(
@@ -11226,7 +11262,9 @@ async fn consume_response_events(
         && tool_calls.iter().any(|call| {
             matches!(
                 call,
-                PendingToolCall::Worker { .. } | PendingToolCall::WorkerDelayed { .. }
+                PendingToolCall::Worker { .. }
+                    | PendingToolCall::WorkerDelayed { .. }
+                    | PendingToolCall::ControllerDeferred(_)
             )
         })
         && error.is_context_overflow()
@@ -11710,6 +11748,14 @@ fn responses_tools_with_workspace(
     Value::Array(tools)
 }
 
+#[derive(Clone, Debug)]
+struct DeferredControllerCall {
+    call_id: String,
+    name: String,
+    input: String,
+    output_type: String,
+}
+
 enum PendingToolCall {
     Worker {
         id: String,
@@ -11724,6 +11770,10 @@ enum PendingToolCall {
         output_type: String,
         seconds: u64,
     },
+    /// Slow controller tools (`wait_for_thread` and `normai_*` network calls)
+    /// are deferred out of the SSE read loop and executed concurrently once the
+    /// upstream response stream completes and `reasoning_audits` settles.
+    ControllerDeferred(DeferredControllerCall),
     Answered(i64),
     /// `compact_context`: the call is answered and durable, and the loop owes
     /// the Thread a checkpoint before it derives the next request.
@@ -12359,80 +12409,14 @@ async fn start_response_tool(
         ),
         _ => return Ok(None),
     };
-    if name == "normai_web_search" {
-        let output = state
-            .kernel_tool(
-                user,
-                &thread.id,
-                input_id,
-                web_search_tool_output(state, user, thread, input),
-            )
-            .await;
-        let output = match output {
-            Ok(output) => output,
-            Err(error) if error.status.is_client_error() && !error.is_cancelled() => {
-                json!({ "error": error.message })
-            }
-            Err(error) => return Err(error),
-        };
-        let output = json!({
-            "type": output_type,
-            "call_id": call_id,
-            "output": serde_json::to_string(&output).map_err(ApiError::internal)?,
-        });
-        return Ok(Some(PendingToolCall::Answered(
-            append_tool_output_item(state, user, thread, input_id, &output).await?,
-        )));
-    }
-    if name == "normai_audio_transcription" {
-        let output = state
-            .kernel_tool(
-                user,
-                &thread.id,
-                input_id,
-                audio_transcription_tool_output(state, user, thread, input),
-            )
-            .await;
-        let output = match output {
-            Ok(output) => output,
-            Err(error) if error.status.is_client_error() && !error.is_cancelled() => {
-                json!({ "error": error.message })
-            }
-            Err(error) => return Err(error),
-        };
-        let output = json!({
-            "type": output_type,
-            "call_id": call_id,
-            "output": serde_json::to_string(&output).map_err(ApiError::internal)?,
-        });
-        return Ok(Some(PendingToolCall::Answered(
-            append_tool_output_item(state, user, thread, input_id, &output).await?,
-        )));
-    }
-    if name == "normai_image_generation" {
-        let generated = state
-            .kernel_tool(
-                user,
-                &thread.id,
-                input_id,
-                image_generation_tool_output(state, user, thread, input_id, input),
-            )
-            .await;
-        let (output, image) = match generated {
-            Ok(result) => result,
-            Err(error) if error.status.is_client_error() && !error.is_cancelled() => {
-                (json!({ "error": error.message }), None)
-            }
-            Err(error) => return Err(error),
-        };
-        let output = json!({
-            "type": output_type,
-            "call_id": call_id,
-            "output": serde_json::to_string(&output).map_err(ApiError::internal)?,
-        });
-        return Ok(Some(PendingToolCall::Answered(
-            append_image_generation_output(state, user, thread, input_id, &output, image.as_ref())
-                .await?,
+    if is_deferred_controller_tool(name) {
+        return Ok(Some(PendingToolCall::ControllerDeferred(
+            DeferredControllerCall {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+                output_type: output_type.to_owned(),
+            },
         )));
     }
     if name == "compact_context" {
@@ -12539,6 +12523,142 @@ async fn start_response_tool(
     }
 }
 
+fn is_deferred_controller_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "wait_for_thread"
+            | "normai_web_search"
+            | "normai_audio_transcription"
+            | "normai_image_generation"
+    )
+}
+
+async fn run_cancellable<T>(
+    cancellation: &mut watch::Receiver<bool>,
+    future: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    if *cancellation.borrow() {
+        return Err(ApiError::cancelled());
+    }
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            changed = cancellation.changed() => match changed {
+                Ok(()) if *cancellation.borrow() => return Err(ApiError::cancelled()),
+                Ok(()) => {}
+                Err(_) => return future.await,
+            },
+        }
+    }
+}
+
+async fn run_deferred_controller_tool(
+    state: &AppState,
+    user: &User,
+    thread: &ThreadView,
+    input_id: i64,
+    call: DeferredControllerCall,
+    cancellation: &mut watch::Receiver<bool>,
+) -> Result<i64, ApiError> {
+    if *cancellation.borrow() {
+        return Err(ApiError::cancelled());
+    }
+    if call.name == "normai_image_generation" {
+        let generated = run_cancellable(
+            cancellation,
+            state.kernel_tool(
+                user,
+                &thread.id,
+                input_id,
+                image_generation_tool_output(state, user, thread, input_id, &call.input),
+            ),
+        )
+        .await;
+        let (output, image) = match generated {
+            Ok(result) => result,
+            Err(error) if error.status.is_client_error() && !error.is_cancelled() => {
+                (json!({ "error": error.message }), None)
+            }
+            Err(error) => return Err(error),
+        };
+        let output = json!({
+            "type": call.output_type,
+            "call_id": call.call_id,
+            "output": serde_json::to_string(&output).map_err(ApiError::internal)?,
+        });
+        return append_image_generation_output(
+            state,
+            user,
+            thread,
+            input_id,
+            &output,
+            image.as_ref(),
+        )
+        .await;
+    }
+    let result = match call.name.as_str() {
+        "wait_for_thread" => {
+            state
+                .kernel_tool(
+                    user,
+                    &thread.id,
+                    input_id,
+                    subthreads::wait_tool_output(
+                        state,
+                        user,
+                        &thread.id,
+                        &call.input,
+                        cancellation,
+                    ),
+                )
+                .await
+        }
+        "normai_web_search" => {
+            run_cancellable(
+                cancellation,
+                state.kernel_tool(
+                    user,
+                    &thread.id,
+                    input_id,
+                    web_search_tool_output(state, user, thread, &call.input),
+                ),
+            )
+            .await
+        }
+        "normai_audio_transcription" => {
+            run_cancellable(
+                cancellation,
+                state.kernel_tool(
+                    user,
+                    &thread.id,
+                    input_id,
+                    audio_transcription_tool_output(state, user, thread, &call.input),
+                ),
+            )
+            .await
+        }
+        other => {
+            return Err(ApiError::internal(format!(
+                "unexpected deferred controller tool: {other}"
+            )));
+        }
+    };
+    let output = match result {
+        Ok(output) => output,
+        Err(error) if error.status.is_client_error() && !error.is_cancelled() => {
+            json!({ "error": error.message })
+        }
+        Err(error) => return Err(error),
+    };
+    let output = json!({
+        "type": call.output_type,
+        "call_id": call.call_id,
+        "output": serde_json::to_string(&output).map_err(ApiError::internal)?,
+    });
+    append_tool_output_item(state, user, thread, input_id, &output).await
+}
+
 /// Runs one of the Controller's own tools. `None` means the name belongs to a
 /// Worker, so the caller dispatches it to the device instead.
 async fn controller_tool_output(
@@ -12563,7 +12683,6 @@ async fn controller_tool_output(
         "create_thread" => subthreads::create_tool_output(state, user, thread_id, input).await,
         "cybion_list_thread_presets" => list_thread_presets_output(state, user).await,
         "list_thread_tree" => subthreads::list_tool_output(state, user, thread_id, input).await,
-        "wait_for_thread" => subthreads::wait_tool_output(state, user, thread_id, input).await,
         "control_thread" => subthreads::control_tool_output(state, user, thread_id, input).await,
         "list_workspace_threads" => {
             subthreads::list_workspace_tool_output(state, user, thread_id, input).await
@@ -13613,6 +13732,7 @@ mod tests {
                 stats: stats::Patrol::new(),
                 thread_tokens,
                 voice: Arc::new(voice::DeskHub::new()),
+                thread_events: tokio::sync::broadcast::channel(1024).0,
             },
         )
     }

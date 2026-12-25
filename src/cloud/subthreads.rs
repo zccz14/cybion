@@ -30,9 +30,10 @@ const MAX_TREE_NODES: usize = 50;
 /// Characters of a child's final message a parent may read. That message is the
 /// deliverable; anything longer belongs in a file, and the path is short.
 const MAX_ANSWER_CHARS: usize = 4000;
-const DEFAULT_WAIT_SECONDS: u64 = 60;
-const MAX_WAIT_SECONDS: u64 = 300;
-const WAIT_TICK: Duration = Duration::from_millis(250);
+const DEFAULT_WAIT_SECONDS: u64 = 300;
+const MAX_WAIT_SECONDS: u64 = 1800;
+const MAX_WAIT_THREADS: usize = 20;
+const WAIT_FALLBACK_TICK: Duration = Duration::from_secs(5);
 const DEFAULT_TREE_DEPTH: i64 = 1;
 const MAX_TREE_DEPTH: i64 = 3;
 
@@ -732,9 +733,52 @@ struct ListThreadTreeArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaitThreadArguments {
-    thread_id: String,
+    #[serde(default)]
+    thread_ids: Option<Vec<String>>,
+    // COMPATIBILITY: Threads started before v0.9.33 may still call
+    // `wait_for_thread` with the old single `thread_id` argument seen earlier
+    // in their context. Owner: cybion controller. Remove once no live Thread
+    // predates v0.9.33 (verify via zero `wait_for_thread` calls using
+    // `thread_id` in `history_records` over 30 days).
+    #[serde(default)]
+    thread_id: Option<String>,
     #[serde(default)]
     timeout_seconds: Option<u64>,
+}
+
+pub(super) fn clamp_wait_seconds(timeout_seconds: Option<u64>) -> u64 {
+    timeout_seconds
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .clamp(1, MAX_WAIT_SECONDS)
+}
+
+fn parse_wait_targets(arguments: &WaitThreadArguments) -> Result<Vec<String>, ApiError> {
+    let raw = match (&arguments.thread_ids, &arguments.thread_id) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "wait_for_thread accepts thread_ids, not both thread_ids and thread_id",
+            ));
+        }
+        (Some(ids), None) => ids.clone(),
+        (None, Some(id)) => vec![id.clone()],
+        (None, None) => {
+            return Err(ApiError::bad_request("wait_for_thread requires thread_ids"));
+        }
+    };
+    if raw.is_empty() || raw.len() > MAX_WAIT_THREADS {
+        return Err(ApiError::bad_request(format!(
+            "thread_ids must contain between 1 and {MAX_WAIT_THREADS} thread IDs"
+        )));
+    }
+    let mut targets = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::with_capacity(raw.len());
+    for id in raw {
+        let valid = super::thread_id(&id)?;
+        if seen.insert(valid.clone()) {
+            targets.push(valid);
+        }
+    }
+    Ok(targets)
 }
 
 #[derive(Deserialize)]
@@ -910,62 +954,123 @@ pub(super) async fn wait_tool_output(
     user: &User,
     thread_id: &str,
     input: &str,
+    cancellation: &mut watch::Receiver<bool>,
 ) -> Result<Value, ApiError> {
+    if *cancellation.borrow() {
+        return Err(ApiError::cancelled());
+    }
     let caller = thread_id.to_owned();
     let arguments: WaitThreadArguments = serde_json::from_str(input).map_err(|error| {
         ApiError::bad_request(format!("wait_for_thread arguments are invalid: {error}"))
     })?;
-    let target = super::thread_id(&arguments.thread_id)?;
-    let seconds = arguments
-        .timeout_seconds
-        .unwrap_or(DEFAULT_WAIT_SECONDS)
-        .clamp(1, MAX_WAIT_SECONDS);
+    let targets = parse_wait_targets(&arguments)?;
+    let seconds = clamp_wait_seconds(arguments.timeout_seconds);
     user_db(state, user, false, {
-        let target = target.clone();
-        move |connection| require_manageable(connection, &caller, &target).map(|_| ())
+        let targets = targets.clone();
+        move |connection| {
+            for target in &targets {
+                require_manageable(connection, &caller, target)?;
+            }
+            Ok(())
+        }
     })
     .await?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+
+    // Subscribe before the first DB probe so a settlement racing the probe is
+    // still delivered on `events` rather than waiting for the fallback tick.
+    let mut events = state.thread_events.subscribe();
+    let target_set: HashSet<String> = targets.iter().cloned().collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut fallback = tokio::time::interval(WAIT_FALLBACK_TICK);
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    fallback.tick().await;
+    let mut watch_cancel = true;
+    let mut events_open = true;
+
     loop {
-        let id = target.clone();
-        let (status, blocked, _) = user_db(state, user, false, move |connection| {
-            state_of(connection, &id)
+        if *cancellation.borrow() {
+            return Err(ApiError::cancelled());
+        }
+        let states = user_db(state, user, false, {
+            let targets = targets.clone();
+            move |connection| {
+                let mut rows = Vec::with_capacity(targets.len());
+                for id in &targets {
+                    let (status, blocked, _) = state_of(connection, id)?;
+                    rows.push((id.clone(), status, blocked));
+                }
+                Ok(rows)
+            }
         })
         .await?;
-        let settled = status != "running";
-        if settled || std::time::Instant::now() >= deadline {
-            let id = target.clone();
-            let settled_status = status.clone();
-            let (answer, clipped, empty) = user_db(state, user, false, move |connection| {
-                let (text, clipped) = answer(connection, &id)?;
-                let empty = if text.trim().is_empty() {
-                    Some(empty_answer(connection, &id, &settled_status, blocked)?)
-                } else {
-                    None
-                };
-                Ok((text, clipped, empty))
+        let any_ready = states
+            .iter()
+            .any(|(_, status, blocked)| status != "running" || *blocked);
+        if any_ready || tokio::time::Instant::now() >= deadline {
+            let timed_out = !any_ready;
+            let (settled, running) = user_db(state, user, false, move |connection| {
+                let mut settled = Vec::new();
+                let mut running = Vec::new();
+                for (id, status, blocked) in states {
+                    if status != "running" || blocked {
+                        let (text, clipped) = answer(connection, &id)?;
+                        let empty = if text.trim().is_empty() {
+                            Some(empty_answer(connection, &id, &status, blocked)?)
+                        } else {
+                            None
+                        };
+                        let spend = pool(connection, &id)?;
+                        let mut entry = json!({
+                            "thread_id": id,
+                            "status": status,
+                            "blocked": blocked,
+                            "spent_usd": spend.subtree_spent_usd,
+                            "answer": text,
+                            "answer_truncated": clipped,
+                        });
+                        // An empty answer is a fact about the turn, not a
+                        // delivery: name the stop that left it empty so the
+                        // parent does not have to guess.
+                        if let Some(empty) = empty {
+                            entry["empty_answer"] = empty;
+                        }
+                        settled.push(entry);
+                    } else {
+                        let summary = load_thread(connection, &id)?.running_summary;
+                        running.push(json!({
+                            "thread_id": id,
+                            "status": status,
+                            "running_summary": summary,
+                        }));
+                    }
+                }
+                Ok((settled, running))
             })
             .await?;
-            let id = target.clone();
-            let spend =
-                user_db(state, user, false, move |connection| pool(connection, &id)).await?;
-            let mut output = json!({
-                "thread_id": target,
+            return Ok(json!({
+                "timed_out": timed_out,
                 "settled": settled,
-                "status": status,
-                "blocked": blocked,
-                "spent_usd": spend.subtree_spent_usd,
-                "answer": answer,
-                "answer_truncated": clipped,
-            });
-            // An empty answer is a fact about the turn, not a delivery: name the
-            // stop that left it empty so the parent does not have to guess.
-            if let Some(empty) = empty {
-                output["empty_answer"] = empty;
-            }
-            return Ok(output);
+                "running": running,
+            }));
         }
-        tokio::time::sleep(WAIT_TICK).await;
+
+        loop {
+            tokio::select! {
+                changed = cancellation.changed(), if watch_cancel => match changed {
+                    Ok(()) if *cancellation.borrow() => return Err(ApiError::cancelled()),
+                    Ok(()) => {}
+                    Err(_) => watch_cancel = false,
+                },
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = fallback.tick() => break,
+                recv = events.recv(), if events_open => match recv {
+                    Ok((uid, tid)) if uid == user.id && target_set.contains(&tid) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
+                },
+            }
+        }
     }
 }
 

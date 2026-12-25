@@ -154,6 +154,7 @@ pub(super) async fn tool_output(
         block(connection, &thread)
     })
     .await?;
+    state.notify_thread_settled(user, thread_id);
     Ok(json!({
         "status": "blocked",
         "clear": "The user's next message clears this. Say in your answer what blocks them and what they must do.",
