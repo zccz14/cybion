@@ -1179,6 +1179,16 @@ function negotiateLanguage(languages: readonly string[]): Language | undefined {
   return undefined
 }
 
+function WorkspaceLogo({ sdk }: { sdk: AuthMiniApi }) {
+  const request = useApiRequest(sdk)
+  const unreadCount = useUnreadThreadCount({ sessionId: sdk.session.getState().sessionId, request, enabled: true }) ?? 0
+  useEffect(() => {
+    document.title = unreadCount > 0 ? `(${unreadCount}) Cybion` : "Cybion"
+    return () => { document.title = "Cybion" }
+  }, [unreadCount])
+  return <CybionMark className="size-6 shrink-0" unreadCount={unreadCount} />
+}
+
 function WorkspaceShell({
   sdk,
   userId,
@@ -1195,12 +1205,6 @@ function WorkspaceShell({
   const { language, t } = useUi()
   const location = useLocation()
   const navigate = useNavigate()
-  const request = useApiRequest(sdk)
-  const unreadCount = useUnreadThreadCount({ sessionId: sdk.session.getState().sessionId, request, enabled: true }) ?? 0
-  useEffect(() => {
-    document.title = unreadCount > 0 ? `(${unreadCount}) Cybion` : "Cybion"
-    return () => { document.title = "Cybion" }
-  }, [unreadCount])
   const routeTitle = pageTitle(location.pathname, t)
   // Work is the whole working surface: the Thread list (which carries its own
   // categories, sharing included), what a Thread can be made of, and the devices.
@@ -1260,7 +1264,7 @@ function WorkspaceShell({
     getBearer={() => accessToken(sdk)}
   >
   <AppLayout
-    logo={<CybionMark className="size-6 shrink-0" unreadCount={unreadCount} />}
+    logo={<WorkspaceLogo sdk={sdk} />}
     title="Cybion"
     nav={nav}
     pageTitle={routeTitle}
