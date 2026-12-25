@@ -51,6 +51,8 @@ import {
   KeyRoundIcon,
   LayersIcon,
   LogsIcon,
+  MailIcon,
+  MailOpenIcon,
   MessagesSquareIcon,
   MonitorIcon,
   PencilIcon,
@@ -123,7 +125,7 @@ import { MarkdownEditor } from "@/components/markdown-editor"
 import { DndContext, DragOverlay, MouseSensor, TouchSensor, closestCenter, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core"
 import { collectSubtreeIds, commonForestAncestorIds, manualAncestorIds, manualCurrentPlacement, manualPlacementFor, manualTreeIndex, flattenForest, trashedRoots, visibleManuals, type ManualDropZone } from "@/lib/manuals-tree"
 import { manualDraft, draftsMatch, shouldAutosave, type ManualDraft } from "@/lib/manual-drafts"
-import { ThreadListPane } from "@/components/thread-list"
+import { ThreadListPane, useUnreadThreadCount } from "@/components/thread-list"
 import { ThreadManualLoads } from "@/components/thread-manual-loads"
 import { ThreadBranch } from "@/components/thread-branch"
 import { ThreadNotes } from "@/components/thread-notes"
@@ -176,6 +178,7 @@ type Thread = ThreadSettings & {
   display_status: ThreadDisplayStatus
   running_summary: string | null
   archived_at: number | null
+  unread?: boolean
   context_tokens: number | null
   usage: ThreadUsage
   created_at: number
@@ -336,6 +339,8 @@ const copy = {
     deleteDescription: "This Thread’s history, reasoning audits and Worker calls will be removed. Copies already read into other Threads remain there.",
     archiveThread: "Archive",
     restoreThread: "Restore",
+    markUnread: "Mark as unread",
+    markRead: "Mark as read",
     archived: "Archived",
     apiOrigin: "API",
     apiOriginHint: "Created via the integration API",
@@ -635,6 +640,8 @@ const copy = {
     deleteDescription: "该 Thread 的历史、推理审计和 Worker 调用会被删除。其他 Thread 已读取的副本仍保留。",
     archiveThread: "归档",
     restoreThread: "恢复",
+    markUnread: "标为未读",
+    markRead: "标为已读",
     archived: "已归档",
     apiOrigin: "API",
     apiOriginHint: "由集成 API 创建",
@@ -1188,6 +1195,12 @@ function WorkspaceShell({
   const { language, t } = useUi()
   const location = useLocation()
   const navigate = useNavigate()
+  const request = useApiRequest(sdk)
+  const unreadCount = useUnreadThreadCount({ sessionId: sdk.session.getState().sessionId, request, enabled: true }) ?? 0
+  useEffect(() => {
+    document.title = unreadCount > 0 ? `(${unreadCount}) Cybion` : "Cybion"
+    return () => { document.title = "Cybion" }
+  }, [unreadCount])
   const routeTitle = pageTitle(location.pathname, t)
   // Work is the whole working surface: the Thread list (which carries its own
   // categories, sharing included), what a Thread can be made of, and the devices.
@@ -1247,7 +1260,7 @@ function WorkspaceShell({
     getBearer={() => accessToken(sdk)}
   >
   <AppLayout
-    logo={<CybionMark className="size-6 shrink-0" />}
+    logo={<CybionMark className="size-6 shrink-0" unreadCount={unreadCount} />}
     title="Cybion"
     nav={nav}
     pageTitle={routeTitle}
@@ -1546,8 +1559,53 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
       if (archived) navigate({ pathname: "/threads", search: location.search })
     },
   })
+  const suppressAutoReadRef = useRef(false)
+  const autoReadInFlightRef = useRef(false)
+  const prevUnreadRef = useRef(false)
+  const setUnread = useMutation({
+    mutationFn: (unread: boolean) => api<Thread>(sdk, `/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify({ unread }) }),
+    onSuccess: (updated) => {
+      setCurrent(updated)
+      client.setQueryData(["thread", threadId], updated)
+      void client.invalidateQueries({ queryKey: ["threads"] })
+      void client.invalidateQueries({ queryKey: ["thread", threadId] })
+    },
+    onSettled: () => {
+      autoReadInFlightRef.current = false
+    },
+  })
+  const setUnreadMutateRef = useRef(setUnread.mutate)
+  setUnreadMutateRef.current = setUnread.mutate
+  useEffect(() => {
+    const isUnread = Boolean(current?.unread)
+    if (prevUnreadRef.current && !isUnread) {
+      suppressAutoReadRef.current = false
+      autoReadInFlightRef.current = false
+    }
+    prevUnreadRef.current = isUnread
+  }, [current?.unread])
+  useEffect(() => {
+    if (!current || current.id !== threadId || !current.unread) return
+    const tryMarkRead = () => {
+      if (suppressAutoReadRef.current || autoReadInFlightRef.current) return
+      if (document.visibilityState !== "visible" || !document.hasFocus()) return
+      autoReadInFlightRef.current = true
+      setUnreadMutateRef.current(false)
+    }
+    tryMarkRead()
+    document.addEventListener("visibilitychange", tryMarkRead)
+    window.addEventListener("focus", tryMarkRead)
+    return () => {
+      document.removeEventListener("visibilitychange", tryMarkRead)
+      window.removeEventListener("focus", tryMarkRead)
+    }
+  }, [current, threadId])
   const backToThreads = () => navigate({ pathname: "/threads", search: location.search })
   const archived = (current?.archived_at ?? null) !== null
+  const isRootThread = current !== null && (current.parent_thread_id ?? null) === null
+  const unreadAction = current?.unread
+    ? { label: t("markRead"), icon: <MailOpenIcon className="size-4" />, next: false }
+    : { label: t("markUnread"), icon: <MailIcon className="size-4" />, next: true }
   const archiveAction = archived
     ? { label: t("restoreThread"), icon: <ArchiveRestoreIcon className="size-4" />, next: false }
     : { label: t("archiveThread"), icon: <ArchiveIcon className="size-4" />, next: true }
@@ -1570,6 +1628,11 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
           </Link>
           : undefined}
         headerActions={<>
+          {isRootThread && !archived && <Button variant="ghost" size="icon-sm" aria-label={unreadAction.label} title={unreadAction.label} disabled={setUnread.isPending} onClick={() => {
+            suppressAutoReadRef.current = unreadAction.next
+            autoReadInFlightRef.current = false
+            setUnread.mutate(unreadAction.next)
+          }}>{setUnread.isPending ? <Spinner /> : unreadAction.icon}</Button>}
           <ThreadSharingButton userId={userId} sessionId={sdk.session.getState().sessionId} threadId={threadId} language={language} request={(path, init) => api(sdk, path, init)} />
           <Button variant="ghost" size="icon-sm" aria-label={archiveAction.label} title={archiveAction.label} disabled={setArchived.isPending || current === null} onClick={() => setArchived.mutate(archiveAction.next)}>{setArchived.isPending ? <Spinner /> : archiveAction.icon}</Button>
           <Button variant="ghost" size="icon-sm" aria-label={t("delete")} onClick={() => setDeleteOpen(true)}><Trash2Icon /></Button>

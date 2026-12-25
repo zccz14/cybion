@@ -21,7 +21,7 @@ type ThreadSettingsFixture = {
 
 // signing key and intercepted HTTP. No production credentials or calls escape.
 export async function stubWorkspace(page: Page, options: {
-  language?: "zh" | "en"; theme?: "light" | "dark"; activeTotal?: number; webTotal?: number; archivedTotal?: number;
+  language?: "zh" | "en"; theme?: "light" | "dark"; activeTotal?: number; webTotal?: number; archivedTotal?: number; unreadTotal?: number; threadUnread?: boolean;
   countFails?: boolean; startFails?: boolean; normConfigured?: boolean;
   manuals?: { id: string; name: string; parent_id?: string | null; trashed_at?: number; locked?: boolean }[];
   /** Reads the shell as the root administrator, which reveals every nav group. */
@@ -66,7 +66,7 @@ export async function stubWorkspace(page: Page, options: {
       builtin: false,
     })),
   ]
-  const thread = { ...defaults, id: "created-thread", title: "Fixture conversation", status: "idle", display_status: "ready", usage: emptyThreadUsage, context_tokens: 0, archived_at: null, created_at: now, updated_at: now, created_by: "web", external_ref: null }
+  const thread = { ...defaults, id: "created-thread", title: "Fixture conversation", status: "idle", display_status: options.threadUnread ? "completed" : "ready", usage: emptyThreadUsage, context_tokens: 0, archived_at: null, unread: Boolean(options.threadUnread), parent_thread_id: null, created_at: now, updated_at: now, created_by: "web", external_ref: null }
   const notifications = { enabled: true, configured: true, bot_id: "fixture-bot", recipient_username: "onboarding", last_attempt_at: null, last_success_at: null, last_error: null, conversation_id: null, message_id: null }
   // Mirror the controller: every group keeps fractional-style keys in array order.
   const renumberManualSortKeys = () => {
@@ -139,12 +139,35 @@ export async function stubWorkspace(page: Page, options: {
       if (path === "/api/threads") {
         if (url.searchParams.get("limit") === "1" && options.countFails) return json({ error: "Fixture: count unavailable" }, 503)
         const archived = url.searchParams.has("archived")
-        const total = archived ? options.archivedTotal ?? 0 : url.searchParams.has("q") || url.searchParams.has("status") ? 0 : url.searchParams.get("origin") === "web" ? options.webTotal ?? options.activeTotal ?? 0 : options.activeTotal ?? 0
+        const unreadOnly = url.searchParams.has("unread")
+        const blockedOnly = url.searchParams.has("blocked")
+        const total = unreadOnly
+          ? (options.unreadTotal !== undefined ? options.unreadTotal : (thread.unread ? 1 : 0))
+          : blockedOnly
+            ? 0
+            : archived
+              ? options.archivedTotal ?? 0
+              : url.searchParams.has("q") || url.searchParams.has("status")
+                ? 0
+                : url.searchParams.get("origin") === "web"
+                  ? options.webTotal ?? options.activeTotal ?? 0
+                  : options.activeTotal ?? 0
         return json({ items: total ? [{ ...thread, archived_at: archived ? now : null }] : [], total, next_cursor: null })
       }
       if (path === "/api/threads/start" && options.startFails) return json({ error: "Fixture: model access denied" }, 403)
       if (path === "/api/threads/start") return json({ thread_id: thread.id, record_idx: 1, status: "accepted" })
-      if (path === `/api/threads/${thread.id}`) return json(thread)
+      if (path === `/api/threads/${thread.id}`) {
+        if (request.method() === "PATCH") {
+          const patch = (request.postDataJSON() ?? {}) as { unread?: boolean; archived?: boolean; title?: string }
+          if (typeof patch.unread === "boolean") thread.unread = patch.unread
+          if (typeof patch.archived === "boolean") {
+            thread.archived_at = patch.archived ? now : null
+            if (patch.archived) thread.unread = false
+          }
+          if (typeof patch.title === "string") thread.title = patch.title
+        }
+        return json(thread)
+      }
       if (path === `/api/threads/${thread.id}/history/window`) return json({ records: [], has_older: false })
       if (path === `/api/threads/${thread.id}/history/loaded`) return json({ head: null, tail: null, loaded: [] })
       if (path === `/api/threads/${thread.id}/response`) return json(null)

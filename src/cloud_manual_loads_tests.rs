@@ -796,6 +796,7 @@ async fn editing_the_initial_list_binds_what_it_gained_and_releases_what_it_lost
             initial_manual_ids: Some(vec![kept.to_owned(), added.to_owned()]),
             audio_transcription_model: None,
             archived: None,
+            unread: None,
         }),
     )
     .await
@@ -875,6 +876,7 @@ async fn clearing_the_initial_list_releases_bound_manuals() {
             initial_manual_ids: Some(Vec::new()),
             audio_transcription_model: None,
             archived: None,
+            unread: None,
         }),
     )
     .await
@@ -1223,6 +1225,7 @@ async fn editing_initial_manuals_or_body_before_first_input_delivers_clean_fresh
             initial_manual_ids: Some(vec![kept.to_owned(), added.to_owned()]),
             audio_transcription_model: None,
             archived: None,
+            unread: None,
         }),
     )
     .await

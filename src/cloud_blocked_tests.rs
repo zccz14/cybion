@@ -374,3 +374,228 @@ async fn a_thread_under_its_budget_and_one_without_a_budget_both_run() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn root_threads_mark_unread_on_completion_and_block_but_not_children_or_compaction() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "unread-transitions").unwrap();
+    let root = create_test_thread(&state, &user).await;
+    let compact_root = create_test_thread(&state, &user).await;
+    let child = create_thread_for(
+        &state,
+        &user,
+        serde_json::from_value(json!({ "title": "Child" })).unwrap(),
+        ThreadOrigin::Child {
+            parent_thread_id: root.id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // New threads start read.
+    assert!(!root.unread);
+    assert!(!child.unread);
+
+    // Prepare running requests for root (inference), compact_root (compaction), and child (inference).
+    let (root_in, compact_in, child_in) = user_db(&state, &user, true, {
+        let root_id = root.id.clone();
+        let compact_id = compact_root.id.clone();
+        let child_id = child.id.clone();
+        move |c| {
+            let r = insert_record(c, &root_id, "input");
+            let cm = persist_history_record(
+                c,
+                HistoryRecordInsert {
+                    thread_id: &compact_id,
+                    kind: "activity",
+                    payload: &json!({"type": "thread_control", "action": "compact"}),
+                    created_at: now(),
+                },
+            )?;
+            let ch = insert_record(c, &child_id, "input");
+            for id in [&root_id, &compact_id, &child_id] {
+                c.execute("UPDATE threads SET status='running' WHERE id=?", [id])?;
+            }
+            Ok((r, cm, ch))
+        }
+    })
+    .await
+    .unwrap();
+
+    // Inference completion marks root thread unread.
+    assert!(
+        finalize_request_success(&state, &user, &root.id, root_in)
+            .await
+            .unwrap()
+    );
+    // Compaction does NOT mark root thread unread.
+    assert!(
+        finalize_request_success(&state, &user, &compact_root.id, compact_in)
+            .await
+            .unwrap()
+    );
+    // Child thread completion does NOT mark unread.
+    assert!(
+        finalize_request_success(&state, &user, &child.id, child_in)
+            .await
+            .unwrap()
+    );
+
+    let root_view = read_thread_for(&state, &user, root.id.clone())
+        .await
+        .unwrap();
+    let compact_view = read_thread_for(&state, &user, compact_root.id.clone())
+        .await
+        .unwrap();
+    let child_view = read_thread_for(&state, &user, child.id.clone())
+        .await
+        .unwrap();
+    assert!(root_view.unread);
+    assert!(!compact_view.unread);
+    assert!(!child_view.unread);
+
+    // Blocking a root thread marks it unread; blocking a child thread does not.
+    let blocked_root = create_test_thread(&state, &user).await;
+    user_db(&state, &user, true, {
+        let br_id = blocked_root.id.clone();
+        let ch_id = child.id.clone();
+        move |c| {
+            blocked::block(c, &br_id)?;
+            blocked::block(c, &ch_id)?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        read_thread_for(&state, &user, blocked_root.id.clone())
+            .await
+            .unwrap()
+            .unread
+    );
+    assert!(
+        !read_thread_for(&state, &user, child.id.clone())
+            .await
+            .unwrap()
+            .unread
+    );
+
+    // List filter ?unread=true returns only unread active root threads.
+    let unread_page = list_threads_for(
+        &state,
+        &user,
+        ThreadListFilter {
+            unread: true,
+            ..ThreadListFilter::default()
+        },
+        30,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unread_page.total, 2);
+    let ids: std::collections::BTreeSet<_> =
+        unread_page.items.iter().map(|t| t.id.as_str()).collect();
+    assert!(ids.contains(root.id.as_str()));
+    assert!(ids.contains(blocked_root.id.as_str()));
+
+    // User input clears both blocked and unread.
+    user_db(&state, &user, true, {
+        let br_id = blocked_root.id.clone();
+        move |c| {
+            persist_history_record(
+                c,
+                HistoryRecordInsert {
+                    thread_id: &br_id,
+                    kind: "input",
+                    payload: &json!({"role": "user", "content": "thanks"}),
+                    created_at: now(),
+                },
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    let after_reply = read_thread_for(&state, &user, blocked_root.id.clone())
+        .await
+        .unwrap();
+    assert!(!after_reply.unread);
+    assert_ne!(after_reply.display_status, "blocked");
+}
+
+#[tokio::test]
+async fn patch_unread_preserves_updated_at_and_archive_clears_unread() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "unread-patch").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+
+    // Pin an older updated_at and mark unread.
+    user_db(&state, &user, true, {
+        let id = thread.id.clone();
+        move |c| {
+            c.execute(
+                "UPDATE threads SET updated_at=12345, unread=1 WHERE id=?",
+                [id],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    // Mark read via PATCH: unread becomes false, updated_at stays 12345.
+    let read = update_thread(
+        State(state.clone()),
+        axum::Extension(Caller {
+            user: user.clone(),
+            credential: Credential::Session {
+                bearer: String::new(),
+            },
+        }),
+        AxumPath(thread.id.clone()),
+        Json(serde_json::from_value(json!({ "unread": false })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(!read.unread);
+    assert_eq!(read.updated_at, 12345);
+
+    // Mark unread via PATCH: unread becomes true, updated_at still stays 12345.
+    let unread = update_thread(
+        State(state.clone()),
+        axum::Extension(Caller {
+            user: user.clone(),
+            credential: Credential::Session {
+                bearer: String::new(),
+            },
+        }),
+        AxumPath(thread.id.clone()),
+        Json(serde_json::from_value(json!({ "unread": true })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(unread.unread);
+    assert_eq!(unread.updated_at, 12345);
+
+    // Archiving clears unread and advances updated_at.
+    let archived = update_thread(
+        State(state.clone()),
+        axum::Extension(Caller {
+            user: user.clone(),
+            credential: Credential::Session {
+                bearer: String::new(),
+            },
+        }),
+        AxumPath(thread.id.clone()),
+        Json(serde_json::from_value(json!({ "archived": true })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(!archived.unread);
+    assert!(archived.archived_at.is_some());
+    assert!(archived.updated_at > 12345);
+}

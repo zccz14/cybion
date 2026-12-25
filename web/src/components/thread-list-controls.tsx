@@ -6,7 +6,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { THREAD_LIST_VIEWS, hasThreadListFilters, type ThreadListFilters, type ThreadListView } from "@/lib/thread-search"
 import type { ThreadListHiddenShares } from "@/components/thread-list"
 
-type ThreadListControlsCopyKey = "newThread" | "searchThreads" | "viewsLabel" | "emptyTitle" | "emptyArchived" | "emptyShared" | "emptyHiddenShares" | "emptyPage" | "emptyFiltered" | "resetFilters" | "loadMore" | "blockedCount" | "hiddenShares" | "visibleShares" | ThreadListView
+type ThreadListControlsCopyKey = "newThread" | "searchThreads" | "viewsLabel" | "emptyTitle" | "emptyArchived" | "emptyShared" | "emptyHiddenShares" | "emptyPage" | "emptyFiltered" | "resetFilters" | "loadMore" | "blockedCount" | "unreadCount" | "hiddenShares" | "visibleShares" | ThreadListView
 
 const copy = {
   en: {
@@ -16,6 +16,8 @@ const copy = {
     all: "All",
     mine: "Web",
     api: "API",
+    unread: "Unread",
+    unreadCount: "Unread threads",
     running: "Running",
     failed: "Failed",
     blocked: "Blocked",
@@ -40,6 +42,8 @@ const copy = {
     all: "全部",
     mine: "网页创建",
     api: "API",
+    unread: "未读",
+    unreadCount: "未读线程数",
     running: "运行中",
     failed: "失败",
     blocked: "受阻",
@@ -62,13 +66,15 @@ const copy = {
 const views: readonly ThreadListView[] = THREAD_LIST_VIEWS
 const searchDebounceMs = 300
 
-export function ThreadListControls({ filters, language, onFiltersChange, onNewThread, blockedThreads, hiddenShares }: {
+export function ThreadListControls({ filters, language, onFiltersChange, onNewThread, blockedThreads, unreadThreads, hiddenShares }: {
   filters: ThreadListFilters
   language: "en" | "zh"
   onFiltersChange: (filters: ThreadListFilters) => void
   onNewThread: () => void
   /** Threads waiting on the user; the blocked chip carries the count. */
   blockedThreads?: number
+  /** Root Threads carrying an unread completion or block notice. */
+  unreadThreads?: number
   /** Inside the shared category, the shares this account put aside. */
   hiddenShares?: ThreadListHiddenShares
 }) {
@@ -93,6 +99,7 @@ export function ThreadListControls({ filters, language, onFiltersChange, onNewTh
     <div role="group" aria-label={t.viewsLabel} className="flex flex-wrap items-center gap-1">
       {views.map((view) => <Button key={view} type="button" size="xs" variant={filters.view === view ? "secondary" : "ghost"} aria-pressed={filters.view === view} className="rounded-full px-2" onClick={() => onFiltersChange({ ...filters, view })}>
         {t[view]}
+        {view === "unread" && unreadThreads !== undefined && unreadThreads > 0 && <span data-slot="unread-count-badge" title={t.unreadCount} className="ml-1 rounded-full bg-red-500/15 px-1.5 text-[0.65rem] font-medium tabular-nums text-red-600 dark:text-red-400">{unreadThreads}</span>}
         {view === "blocked" && blockedThreads !== undefined && blockedThreads > 0 && <span title={t.blockedCount} className="ml-1 rounded-full bg-current/15 px-1.5 text-[0.65rem] tabular-nums">{blockedThreads}</span>}
       </Button>)}
       {/* Hiding is a local choice about somebody else's Thread, so it is a toggle inside

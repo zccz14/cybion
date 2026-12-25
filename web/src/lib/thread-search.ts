@@ -1,7 +1,7 @@
 // Every view is one category of the same list. `shared` reads the recipient side of
 // Thread sharing instead of this account's own Threads, so sharing has no list of its
 // own: it is one more way to look at the one list.
-export const THREAD_LIST_VIEWS = ["all", "mine", "api", "running", "failed", "blocked", "archived", "shared"] as const
+export const THREAD_LIST_VIEWS = ["all", "mine", "api", "unread", "running", "failed", "blocked", "archived", "shared"] as const
 
 export type ThreadListView = (typeof THREAD_LIST_VIEWS)[number]
 
@@ -54,6 +54,7 @@ const viewParams = {
   all: [],
   mine: [["origin", "web"]],
   api: [["origin", "api"]],
+  unread: [["unread", "true"]],
   running: [["status", "running"]],
   failed: [["status", "failed"]],
   blocked: [["blocked", "true"]],

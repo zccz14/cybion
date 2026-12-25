@@ -16,6 +16,10 @@ test("the Cybion mark renders the shared triangle in the current text color", as
     assert.ok(html.includes(triangle))
     assert.ok(html.includes('stroke="currentColor"'))
     assert.ok(html.includes('aria-hidden="true"'))
+    assert.ok(!html.includes('data-slot="unread-dot"'))
+    const unreadHtml = renderToStaticMarkup(createElement(CybionMark, { className: "size-6 shrink-0", unreadCount: 2 }))
+    assert.ok(unreadHtml.includes('data-slot="unread-dot"'))
+    assert.ok(unreadHtml.includes('fill="#ef4444"'))
   } finally {
     await server.close()
   }
@@ -30,7 +34,7 @@ test("the favicon keeps that triangle and follows the browser color scheme", () 
 
 test("the sidebar logo inherits the app theme instead of inverting the favicon", () => {
   const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8")
-  assert.match(main, /<CybionMark className="size-6 shrink-0" \/>/)
+  assert.match(main, /<CybionMark className="size-6 shrink-0" unreadCount=\{unreadCount\} \/>/)
   assert.ok(!main.includes("dark:invert"))
 })
 

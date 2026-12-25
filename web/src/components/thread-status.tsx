@@ -57,7 +57,7 @@ export function ThreadStatusBadge({ status, language, runningSummary }: StatusPr
 }
 
 export function ThreadLink({ thread, language, to, badge }: {
-  thread: { created_by?: "web" | "api"; external_ref?: string | null; id: string; title: string; display_status: ThreadDisplayStatus; running_summary?: string | null; updated_at: number; usage: ThreadUsage; subtree_usage?: ThreadUsage; branches?: number }
+  thread: { created_by?: "web" | "api"; external_ref?: string | null; id: string; title: string; display_status: ThreadDisplayStatus; running_summary?: string | null; updated_at: number; usage: ThreadUsage; subtree_usage?: ThreadUsage; branches?: number; unread?: boolean }
   language: StatusProps["language"]
   /** Where the row points. Defaults to this account's own Thread; a shared row
    * points at the owner's copy instead. */
@@ -72,14 +72,16 @@ export function ThreadLink({ thread, language, to, badge }: {
   const summary = status === "running" ? thread.running_summary?.trim() ?? "" : ""
   const { hint } = threadStatusText(status, language)
   const branches = thread.branches ?? 0
+  const unread = Boolean(thread.unread)
   const displayedUsage = thread.subtree_usage ?? thread.usage
   return <Tooltip>
     <TooltipTrigger asChild>
-      <NavLink to={to ?? { pathname: `/threads/${thread.id}`, search: location.search }} data-thread-status={status} className="flex min-w-0 items-start gap-2.5 rounded-lg px-3 py-2 text-sm ring-1 ring-inset ring-transparent hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-accent aria-[current=page]:ring-border">
+      <NavLink to={to ?? { pathname: `/threads/${thread.id}`, search: location.search }} data-thread-status={status} data-thread-unread={unread ? "true" : undefined} className="flex min-w-0 items-start gap-2.5 rounded-lg px-3 py-2 text-sm ring-1 ring-inset ring-transparent hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-accent aria-[current=page]:ring-border">
         <ThreadStatusIcon status={status} className="mt-0.5" />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex min-w-0 items-center gap-1.5">
-            <span data-slot="thread-title" className="truncate font-medium">{thread.title}</span>
+            {unread && <span data-slot="thread-unread-dot" title={language === "zh" ? "未读" : "Unread"} className="size-2 shrink-0 rounded-full bg-red-500" />}
+            <span data-slot="thread-title" className={cn("truncate", unread ? "font-semibold" : "font-medium")}>{thread.title}</span>
             {thread.created_by === "api" && <span className="shrink-0 rounded border px-1 text-[0.65rem] font-normal text-muted-foreground">API</span>}
             {badge}
             <time data-slot="thread-updated-at" dateTime={new Date(thread.updated_at * 1000).toISOString()} className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">{formatRelativeTime(language, thread.updated_at, now)}</time>
@@ -100,6 +102,7 @@ export function ThreadLink({ thread, language, to, badge }: {
       <span className="max-w-full break-words font-medium">{thread.title}</span>
       {summary !== "" && <span className="max-w-full break-words">{summary}</span>}
       <span>{hint}</span>
+      {unread && <span>{language === "zh" ? "未读" : "Unread"}</span>}
       {thread.created_by === "api" && <span className="max-w-full break-words">{language === "zh" ? "由集成 API 创建" : "Created via the integration API"}{thread.external_ref ? ` · ${thread.external_ref}` : ""}</span>}
       <div className="mt-2 w-full border-t border-current/20 pt-2"><ThreadUsageDetails usage={thread.usage} subtreeUsage={thread.subtree_usage} language={language} /></div>
     </TooltipContent>

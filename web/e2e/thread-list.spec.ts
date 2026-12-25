@@ -219,3 +219,17 @@ test("sharing is a category of the list: it names the owner and hiding is a loca
   await page.getByRole("button", { name: "网页创建" }).click()
   await expect(page).not.toHaveURL(/hidden=/)
 })
+
+test("unread threads display a red dot, populate the unread view with a count badge, and light up the logo", async ({ page }) => {
+  await page.goto("/e2e/thread-list.html")
+  await expect(page.locator('header svg [data-slot="unread-dot"]')).toHaveCount(1)
+  const unreadRow = page.getByRole("link", { name: /Mobile thread list search/ })
+  await expect(unreadRow).toHaveAttribute("data-thread-unread", "true")
+  await expect(unreadRow.locator('[data-slot="thread-unread-dot"]')).toHaveCount(1)
+  await expect(page.getByRole("link", { name: /检查远程服务器连接/ }).locator('[data-slot="thread-unread-dot"]')).toHaveCount(0)
+  const unreadChip = page.getByRole("button", { name: /未读/ })
+  await expect(unreadChip).toContainText("2")
+  await unreadChip.click()
+  await expect(unreadChip).toHaveAttribute("aria-pressed", "true")
+  await expect(page.getByRole("link")).toHaveCount(2)
+})
