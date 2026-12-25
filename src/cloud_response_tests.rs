@@ -559,7 +559,7 @@ async fn context_place(state: &AppState, user: &User, id: &str) -> (Option<Strin
 }
 
 #[tokio::test]
-async fn write_manual_edits_fields_and_reparents() {
+async fn write_manual_update_meta_and_replace_and_edit_content() {
     let (_root, state) = test_state();
     let user = user_for_subject(&state, "write-manual-user").unwrap();
     let thread = create_test_thread(&state, &user).await;
@@ -572,7 +572,7 @@ async fn write_manual_edits_fields_and_reparents() {
             [parent],
         )?;
         connection.execute(
-            "INSERT INTO manuals(id,name,description,content) VALUES(?,'Notes','Read when notes matter','old body')",
+            "INSERT INTO manuals(id,name,description,content) VALUES(?,'Notes','Read when notes matter','alpha beta gamma')",
             [child],
         )?;
         Ok(())
@@ -580,32 +580,76 @@ async fn write_manual_edits_fields_and_reparents() {
     .await
     .unwrap();
 
-    let written = tool_output(
+    let initial_sha = content_sha256("alpha beta gamma");
+    let meta_updated = tool_output(
         &state,
         &user,
         &thread,
         input,
-        "write-fields",
+        "write-meta",
         "write_manual",
         json!({
+            "action": "update_meta",
             "manual_id": child,
             "name": "Notes v2",
             "description": "Read when notes changed",
-            "content": "new body",
             "parent_id": parent,
         }),
     )
     .await;
     assert_eq!(
-        written,
+        meta_updated,
         json!({
             "id": child,
             "name": "Notes v2",
             "description": "Read when notes changed",
             "parent_id": parent,
             "trashed": false,
+            "content_sha256": initial_sha,
         })
     );
+
+    // Multi-step atomic edit in order: step 2 matches text produced by step 1.
+    let edited = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "write-edit-multi",
+        "write_manual",
+        json!({
+            "action": "edit",
+            "manual_id": child,
+            "expected_sha256": initial_sha,
+            "edits": [
+                {"old_string": "beta", "new_string": "BETA"},
+                {"old_string": "BETA gamma", "new_string": "BETA GAMMA"},
+            ],
+        }),
+    )
+    .await;
+    let edited_sha = content_sha256("alpha BETA GAMMA");
+    assert_eq!(edited["content_sha256"], json!(edited_sha));
+
+    // Explicit replace updates the whole body when CAS matches.
+    let replaced = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "write-replace",
+        "write_manual",
+        json!({
+            "action": "replace",
+            "manual_id": child,
+            "expected_sha256": edited_sha,
+            "content": "new body",
+        }),
+    )
+    .await;
+    let replaced_sha = content_sha256("new body");
+    assert_eq!(replaced["content_sha256"], json!(replaced_sha));
+
     let stored = user_db(&state, &user, false, move |connection| {
         connection
             .query_row(
@@ -636,8 +680,7 @@ async fn write_manual_edits_fields_and_reparents() {
         )
     );
 
-    // Omitted fields keep their value; an explicit null parent moves the
-    // Manual back to the top level.
+    // Explicit null parent moves the Manual back to the top level without expected_sha256.
     let top_level = tool_output(
         &state,
         &user,
@@ -645,7 +688,7 @@ async fn write_manual_edits_fields_and_reparents() {
         input,
         "write-root",
         "write_manual",
-        json!({"manual_id": child, "parent_id": null}),
+        json!({"action": "update_meta", "manual_id": child, "parent_id": null}),
     )
     .await;
     assert_eq!(
@@ -656,8 +699,318 @@ async fn write_manual_edits_fields_and_reparents() {
             "description": "Read when notes changed",
             "parent_id": null,
             "trashed": false,
+            "content_sha256": replaced_sha,
         })
     );
+
+    // Empty update_meta and legacy "TRASH" parent_id are rejected.
+    let empty_meta = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "write-meta-empty",
+        "write_manual",
+        json!({"action": "update_meta", "manual_id": child}),
+    )
+    .await;
+    assert!(
+        empty_meta["error"]
+            .as_str()
+            .unwrap()
+            .contains("at least one"),
+        "unexpected output: {empty_meta}"
+    );
+    let legacy_trash = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "write-meta-legacy-trash",
+        "write_manual",
+        json!({"action": "update_meta", "manual_id": child, "parent_id": "TRASH"}),
+    )
+    .await;
+    assert!(
+        legacy_trash["error"].is_string(),
+        "unexpected output: {legacy_trash}"
+    );
+}
+
+#[tokio::test]
+async fn write_manual_edit_and_replace_enforce_cas_and_exact_once_atomicity() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "write-manual-cas-user").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    let input = input_record(&state, &user, &thread).await;
+
+    // Create an empty Manual, then initialize it via replace with empty-string SHA-256.
+    let created = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "cas-create-empty",
+        "write_manual",
+        json!({"action": "create", "name": "CAS Doc"}),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let empty_sha = content_sha256("");
+    assert_eq!(created["content_sha256"], json!(empty_sha));
+    assert_eq!(empty_sha.len(), 64);
+
+    // Replace on empty Manual succeeds when CAS matches.
+    let initialized = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "cas-replace-empty",
+        "write_manual",
+        json!({
+            "action": "replace",
+            "manual_id": id,
+            "expected_sha256": empty_sha,
+            "content": "foo bar foo baz",
+        }),
+    )
+    .await;
+    let v1_sha = content_sha256("foo bar foo baz");
+    assert_eq!(initialized["content_sha256"], json!(v1_sha));
+
+    // Short prefix and stale SHA-256 are rejected for both edit and replace.
+    let short_prefix = &v1_sha[..16];
+    for (call_id, args) in [
+        (
+            "cas-edit-prefix",
+            json!({
+                "action": "edit",
+                "manual_id": id,
+                "expected_sha256": short_prefix,
+                "edits": [{"old_string": "bar", "new_string": "BAR"}],
+            }),
+        ),
+        (
+            "cas-replace-prefix",
+            json!({
+                "action": "replace",
+                "manual_id": id,
+                "expected_sha256": short_prefix,
+                "content": "overwrite",
+            }),
+        ),
+        (
+            "cas-edit-stale",
+            json!({
+                "action": "edit",
+                "manual_id": id,
+                "expected_sha256": empty_sha,
+                "edits": [{"old_string": "bar", "new_string": "BAR"}],
+            }),
+        ),
+        (
+            "cas-replace-stale",
+            json!({
+                "action": "replace",
+                "manual_id": id,
+                "expected_sha256": empty_sha,
+                "content": "overwrite",
+            }),
+        ),
+    ] {
+        let rejected =
+            tool_output(&state, &user, &thread, input, call_id, "write_manual", args).await;
+        let error = rejected["error"].as_str().unwrap_or_default();
+        assert!(
+            !error.is_empty(),
+            "{call_id}: expected error, got {rejected}"
+        );
+        if call_id.ends_with("stale") {
+            assert!(error.contains(&empty_sha), "{call_id}: {rejected}");
+            assert!(error.contains(&v1_sha), "{call_id}: {rejected}");
+        } else {
+            assert!(error.contains("64-character"), "{call_id}: {rejected}");
+        }
+    }
+
+    // Exact-once violations roll back the entire batch:
+    // step 1 would match, step 2 matches 0 times or 2 times -> DB remains untouched.
+    let zero_match = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "cas-edit-zero",
+        "write_manual",
+        json!({
+            "action": "edit",
+            "manual_id": id,
+            "expected_sha256": v1_sha,
+            "edits": [
+                {"old_string": "bar", "new_string": "BAR"},
+                {"old_string": "missing", "new_string": "x"},
+            ],
+        }),
+    )
+    .await;
+    let zero_err = zero_match["error"].as_str().unwrap();
+    assert!(
+        zero_err.contains("edit #2") && zero_err.contains("0 times"),
+        "{zero_match}"
+    );
+
+    let multi_match = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "cas-edit-multi-match",
+        "write_manual",
+        json!({
+            "action": "edit",
+            "manual_id": id,
+            "expected_sha256": v1_sha,
+            "edits": [
+                {"old_string": "bar", "new_string": "BAR"},
+                {"old_string": "foo", "new_string": "FOO"},
+            ],
+        }),
+    )
+    .await;
+    let multi_err = multi_match["error"].as_str().unwrap();
+    assert!(
+        multi_err.contains("edit #2") && multi_err.contains("2 times"),
+        "{multi_match}"
+    );
+
+    let empty_old = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "cas-edit-empty-old",
+        "write_manual",
+        json!({
+            "action": "edit",
+            "manual_id": id,
+            "expected_sha256": v1_sha,
+            "edits": [{"old_string": "", "new_string": "x"}],
+        }),
+    )
+    .await;
+    assert!(
+        empty_old["error"]
+            .as_str()
+            .unwrap()
+            .contains("must not be empty"),
+        "{empty_old}"
+    );
+
+    let empty_edits = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "cas-edit-empty-list",
+        "write_manual",
+        json!({
+            "action": "edit",
+            "manual_id": id,
+            "expected_sha256": v1_sha,
+            "edits": [],
+        }),
+    )
+    .await;
+    assert!(
+        empty_edits["error"]
+            .as_str()
+            .unwrap()
+            .contains("at least one"),
+        "{empty_edits}"
+    );
+
+    // Verify none of the failed attempts mutated the stored content.
+    let stored: String = user_db(&state, &user, false, {
+        let id = id.clone();
+        move |connection| {
+            connection
+                .query_row("SELECT content FROM manuals WHERE id=?", [&id], |row| {
+                    row.get(0)
+                })
+                .map_err(Into::into)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stored, "foo bar foo baz");
+}
+
+#[tokio::test]
+async fn load_manual_injection_carries_matching_content_sha256() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "load-sha256-user").unwrap();
+    let thread = create_test_thread(&state, &user).await;
+    let input = input_record(&state, &user, &thread).await;
+
+    let created = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "sha-create",
+        "write_manual",
+        json!({
+            "action": "create",
+            "name": "Hash Check",
+            "description": "Read to verify content_sha256",
+            "content": "line 1\nline 2",
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let expected_sha = content_sha256("line 1\nline 2");
+    assert_eq!(created["content_sha256"], json!(expected_sha));
+
+    let loaded = tool_output(
+        &state,
+        &user,
+        &thread,
+        input,
+        "sha-load",
+        "load_manual",
+        json!({"manual_id": id}),
+    )
+    .await;
+    assert_eq!(loaded["loaded"], json!(true));
+
+    let injected_payload: Value = user_db(&state, &user, false, {
+        let thread_id = thread.id.clone();
+        move |connection| {
+            let tail: i64 = connection.query_row(
+                "SELECT MAX(id) FROM history_records WHERE thread_id=?",
+                [&thread_id],
+                |row| row.get(0),
+            )?;
+            let appended = manual_loads::append_injections(connection, &thread_id, tail)?;
+            assert!(appended.is_some());
+            let raw: String = connection.query_row(
+                "SELECT payload FROM history_records WHERE thread_id=? AND kind='activity' AND json_extract(payload,'$.type')='manual_loaded' ORDER BY id DESC LIMIT 1",
+                [&thread_id],
+                |row| row.get(0),
+            )?;
+            serde_json::from_str(&raw).map_err(ApiError::internal)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(injected_payload["manual"]["id"], json!(id));
+    assert_eq!(
+        injected_payload["manual"]["content_sha256"],
+        json!(expected_sha)
+    );
+    let notice = manual_loads::notice_message(&injected_payload).unwrap();
+    assert!(notice["content"].as_str().unwrap().contains(&expected_sha));
 }
 
 #[tokio::test]
@@ -694,7 +1047,7 @@ async fn write_manual_trash_hides_the_manual_and_its_subtree_from_the_tools() {
         input,
         "trash-write",
         "write_manual",
-        json!({"manual_id": parent, "parent_id": "TRASH"}),
+        json!({"action": "trash", "manual_id": parent}),
     )
     .await;
     assert_eq!(
@@ -704,7 +1057,8 @@ async fn write_manual_trash_hides_the_manual_and_its_subtree_from_the_tools() {
             "name": "Trashed parent",
             "description": "Read when trashed",
             "parent_id": null,
-            "trashed": true
+            "trashed": true,
+            "content_sha256": content_sha256("parent body"),
         })
     );
 
@@ -737,7 +1091,7 @@ async fn write_manual_trash_hides_the_manual_and_its_subtree_from_the_tools() {
         )
         .await
         .expect_err("a trashed Manual stays hidden");
-        assert_eq!(error.status, axum::http::status::StatusCode::NOT_FOUND);
+        assert_eq!(error.status, axum::http::StatusCode::NOT_FOUND);
     }
     let write_again = tool_output(
         &state,
@@ -746,7 +1100,7 @@ async fn write_manual_trash_hides_the_manual_and_its_subtree_from_the_tools() {
         input,
         "trash-write-again",
         "write_manual",
-        json!({"manual_id": parent, "name": "Nope"}),
+        json!({"action": "update_meta", "manual_id": parent, "name": "Nope"}),
     )
     .await;
     assert_eq!(write_again, json!({"error": "manual not found"}));
@@ -792,8 +1146,6 @@ async fn write_manual_trash_keeps_the_original_place_for_restore() {
     .unwrap();
     let before = context_place(&state, &user, child).await;
 
-    // Trashing the child hides it from the parent's children while the row
-    // stays on the page's list, trash marker included.
     let trashed = tool_output(
         &state,
         &user,
@@ -801,7 +1153,7 @@ async fn write_manual_trash_keeps_the_original_place_for_restore() {
         input,
         "restore-trash",
         "write_manual",
-        json!({"manual_id": child, "parent_id": "TRASH"}),
+        json!({"action": "trash", "manual_id": child}),
     )
     .await;
     assert_eq!(trashed["trashed"], json!(true));
@@ -830,7 +1182,7 @@ async fn write_manual_trash_keeps_the_original_place_for_restore() {
         input,
         "restore-blocked",
         "write_manual",
-        json!({"manual_id": other, "parent_id": child}),
+        json!({"action": "update_meta", "manual_id": other, "parent_id": child}),
     )
     .await;
     assert_eq!(blocked, json!({"error": "parent manual not found"}));
@@ -885,7 +1237,6 @@ async fn write_manual_creates_new_manuals() {
     .await
     .unwrap();
 
-    // Omitting manual_id creates a child under the given parent.
     let created = tool_output(
         &state,
         &user,
@@ -894,6 +1245,7 @@ async fn write_manual_creates_new_manuals() {
         "write-create-child",
         "write_manual",
         json!({
+            "action": "create",
             "name": "Release notes",
             "description": "Read when a release ships",
             "content": "# v1",
@@ -905,6 +1257,7 @@ async fn write_manual_creates_new_manuals() {
     assert_eq!(created["description"], json!("Read when a release ships"));
     assert_eq!(created["parent_id"], json!(parent));
     assert_eq!(created["trashed"], json!(false));
+    assert_eq!(created["content_sha256"], json!(content_sha256("# v1")));
     let created_id = created["id"].as_str().unwrap().to_owned();
     assert!(Uuid::parse_str(&created_id).is_ok());
     let read = context_tree(&state, &user, parent).await;
@@ -917,7 +1270,6 @@ async fn write_manual_creates_new_manuals() {
         }])
     );
 
-    // A create without a parent starts at the top level with empty extras.
     let top = tool_output(
         &state,
         &user,
@@ -925,11 +1277,12 @@ async fn write_manual_creates_new_manuals() {
         input,
         "write-create-top",
         "write_manual",
-        json!({"name": "Scratch"}),
+        json!({"action": "create", "name": "Scratch"}),
     )
     .await;
     assert_eq!(top["parent_id"], json!(null));
     assert_eq!(top["description"], json!(""));
+    assert_eq!(top["content_sha256"], json!(content_sha256("")));
     let listed = tool_output(
         &state,
         &user,
@@ -948,32 +1301,35 @@ async fn write_manual_creates_new_manuals() {
         .collect();
     assert!(names.contains(&"Scratch"));
 
-    // Creation needs a name, and TRASH is not a create target.
-    let unnamed = tool_output(
-        &state,
-        &user,
-        &thread,
-        input,
-        "write-create-unnamed",
-        "write_manual",
-        json!({"description": "no title"}),
-    )
-    .await;
-    assert_eq!(unnamed, json!({"error": "creating a manual requires name"}));
-    let trashed = tool_output(
-        &state,
-        &user,
-        &thread,
-        input,
-        "write-create-trash",
-        "write_manual",
-        json!({"name": "Nope", "parent_id": "TRASH"}),
-    )
-    .await;
-    assert!(
-        trashed["error"].as_str().unwrap().contains("updates only"),
-        "unexpected output: {trashed}"
-    );
+    // Creation rejects missing name and unexpected fields (manual_id / expected_sha256 / edits).
+    for (call_id, args) in [
+        (
+            "write-create-unnamed",
+            json!({"action": "create", "description": "no title"}),
+        ),
+        (
+            "write-create-with-id",
+            json!({"action": "create", "name": "Bad", "manual_id": parent}),
+        ),
+        (
+            "write-create-with-sha",
+            json!({"action": "create", "name": "Bad", "expected_sha256": content_sha256("")}),
+        ),
+        (
+            "write-create-with-edits",
+            json!({"action": "create", "name": "Bad", "edits": []}),
+        ),
+    ] {
+        let rejected =
+            tool_output(&state, &user, &thread, input, call_id, "write_manual", args).await;
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("write_manual arguments are invalid"),
+            "{call_id}: unexpected output: {rejected}"
+        );
+    }
 
     // A hidden parent is no create target.
     let blocked = tool_output(
@@ -983,7 +1339,7 @@ async fn write_manual_creates_new_manuals() {
         input,
         "write-create-blocked",
         "write_manual",
-        json!({"manual_id": parent, "parent_id": "TRASH"}),
+        json!({"action": "trash", "manual_id": parent}),
     )
     .await;
     assert_eq!(blocked["trashed"], json!(true));
@@ -994,80 +1350,10 @@ async fn write_manual_creates_new_manuals() {
         input,
         "write-create-hidden",
         "write_manual",
-        json!({"name": "Orphan", "parent_id": parent}),
+        json!({"action": "create", "name": "Orphan", "parent_id": parent}),
     )
     .await;
     assert_eq!(hidden, json!({"error": "parent manual not found"}));
-}
-
-#[tokio::test]
-async fn write_manual_reads_a_blank_id_as_omitted() {
-    let (_root, state) = test_state();
-    let user = user_for_subject(&state, "blank-manual-id-user").unwrap();
-    let thread = create_test_thread(&state, &user).await;
-    let input = input_record(&state, &user, &thread).await;
-
-    // A caller that fills every schema property sends "" or null for the id it
-    // means to leave out: both create a top level Manual.
-    for (call_id, blank) in [
-        ("write-blank-empty", json!("")),
-        ("write-blank-spaces", json!("   ")),
-        ("write-blank-null", json!(null)),
-    ] {
-        let name = format!("Blank {call_id}");
-        let created = tool_output(
-            &state,
-            &user,
-            &thread,
-            input,
-            call_id,
-            "write_manual",
-            json!({"manual_id": blank, "name": name}),
-        )
-        .await;
-        assert_eq!(created["name"], json!(name), "unexpected output: {created}");
-        assert_eq!(created["parent_id"], json!(null));
-        assert_eq!(created["trashed"], json!(false));
-    }
-
-    // A blank parent is "not given" too: a create starts at the top level and
-    // an edit keeps the parent it already has.
-    let parent = tool_output(
-        &state,
-        &user,
-        &thread,
-        input,
-        "write-blank-parent",
-        "write_manual",
-        json!({"name": "Blank parent", "parent_id": ""}),
-    )
-    .await;
-    let parent_id = parent["id"].as_str().unwrap().to_owned();
-    assert_eq!(parent["parent_id"], json!(null));
-    let child = tool_output(
-        &state,
-        &user,
-        &thread,
-        input,
-        "write-blank-child",
-        "write_manual",
-        json!({"manual_id": "", "name": "Blank child", "parent_id": parent_id}),
-    )
-    .await;
-    let child_id = child["id"].as_str().unwrap().to_owned();
-    assert_eq!(child["parent_id"], json!(parent_id));
-    let edited = tool_output(
-        &state,
-        &user,
-        &thread,
-        input,
-        "write-blank-edit",
-        "write_manual",
-        json!({"manual_id": child_id, "name": "Blank child renamed", "parent_id": ""}),
-    )
-    .await;
-    assert_eq!(edited["name"], json!("Blank child renamed"));
-    assert_eq!(edited["parent_id"], json!(parent_id));
 }
 
 #[tokio::test]
@@ -1092,12 +1378,22 @@ async fn write_manual_refuses_a_locked_manual_and_points_at_its_children() {
     .await
     .unwrap();
 
-    // Every write to the locked Manual is refused — body, title, and trash
-    // alike — and each answer names the lock and the children that stay open.
+    let handbook_sha = content_sha256("handbook body");
     for (index, arguments) in [
-        json!({"manual_id": manual, "content": "rewritten by a Thread"}),
-        json!({"manual_id": manual, "name": "Renamed by a Thread"}),
-        json!({"manual_id": manual, "parent_id": "TRASH"}),
+        json!({
+            "action": "edit",
+            "manual_id": manual,
+            "expected_sha256": handbook_sha,
+            "edits": [{"old_string": "body", "new_string": "edited"}],
+        }),
+        json!({
+            "action": "replace",
+            "manual_id": manual,
+            "expected_sha256": handbook_sha,
+            "content": "rewritten by a Thread",
+        }),
+        json!({"action": "update_meta", "manual_id": manual, "name": "Renamed by a Thread"}),
+        json!({"action": "trash", "manual_id": manual}),
     ]
     .into_iter()
     .enumerate()
@@ -1146,12 +1442,11 @@ async fn write_manual_refuses_a_locked_manual_and_points_at_its_children() {
         ("Handbook".to_owned(), "handbook body".to_owned(), None)
     );
 
-    // Reading it reports the lock, so the next attempt starts from the children.
     let read = context_tree(&state, &user, manual).await;
     assert_eq!(read["locked"], json!(true));
     assert_eq!(read["children"][0]["manual_id"], appendix);
 
-    // Children stay writable: an existing one, and a brand-new one.
+    let appendix_sha = content_sha256("appendix body");
     let edited = tool_output(
         &state,
         &user,
@@ -1159,7 +1454,12 @@ async fn write_manual_refuses_a_locked_manual_and_points_at_its_children() {
         input,
         "write-locked-child",
         "write_manual",
-        json!({"manual_id": appendix, "content": "appendix v2"}),
+        json!({
+            "action": "replace",
+            "manual_id": appendix,
+            "expected_sha256": appendix_sha,
+            "content": "appendix v2",
+        }),
     )
     .await;
     assert_eq!(edited["id"], appendix);
@@ -1171,7 +1471,7 @@ async fn write_manual_refuses_a_locked_manual_and_points_at_its_children() {
         input,
         "write-locked-grandchild",
         "write_manual",
-        json!({"name": "Observations", "parent_id": manual}),
+        json!({"action": "create", "name": "Observations", "parent_id": manual}),
     )
     .await;
     assert_eq!(created["parent_id"], manual);
@@ -1222,12 +1522,16 @@ async fn the_owner_locks_a_manual_from_the_page_and_keeps_editing_it() {
         input,
         "write-while-locked",
         "write_manual",
-        json!({"manual_id": manual, "content": "Thread edit"}),
+        json!({
+            "action": "replace",
+            "manual_id": manual,
+            "expected_sha256": content_sha256("handbook body"),
+            "content": "Thread edit",
+        }),
     )
     .await;
     assert!(refused["error"].is_string(), "unexpected output: {refused}");
 
-    // An ordinary save keeps the lock and still records the owner's words.
     let saved = page(None, Some("Read when revised"), Some("owner words"))
         .await
         .unwrap()
@@ -1236,7 +1540,6 @@ async fn the_owner_locks_a_manual_from_the_page_and_keeps_editing_it() {
     assert_eq!(saved.description, "Read when revised");
     assert_eq!(saved.content, "owner words");
 
-    // Unlocking hands the Manual back to write_manual.
     let unlocked = page(Some(false), None, None).await.unwrap().0;
     assert!(!unlocked.locked);
     let written = tool_output(
@@ -1246,10 +1549,19 @@ async fn the_owner_locks_a_manual_from_the_page_and_keeps_editing_it() {
         input,
         "write-after-unlock",
         "write_manual",
-        json!({"manual_id": manual, "content": "Thread note"}),
+        json!({
+            "action": "replace",
+            "manual_id": manual,
+            "expected_sha256": content_sha256("owner words"),
+            "content": "Thread note",
+        }),
     )
     .await;
     assert_eq!(written["id"], manual);
+    assert_eq!(
+        written["content_sha256"],
+        json!(content_sha256("Thread note"))
+    );
 }
 
 #[tokio::test]
@@ -1269,7 +1581,7 @@ async fn write_manual_refuses_common_manuals_and_malformed_arguments() {
         input,
         "write-common",
         "write_manual",
-        json!({"manual_id": common_id, "name": "Rewrite"}),
+        json!({"action": "update_meta", "manual_id": common_id, "name": "Rewrite"}),
     )
     .await;
     assert!(
@@ -1283,7 +1595,7 @@ async fn write_manual_refuses_common_manuals_and_malformed_arguments() {
         input,
         "write-common-voice",
         "write_manual",
-        json!({"manual_id": common_manuals::VOICE_MANUAL_ID, "name": "Rewrite Voice"}),
+        json!({"action": "trash", "manual_id": common_manuals::VOICE_MANUAL_ID}),
     )
     .await;
     assert!(
@@ -1297,7 +1609,7 @@ async fn write_manual_refuses_common_manuals_and_malformed_arguments() {
         input,
         "write-unknown-field",
         "write_manual",
-        json!({"manual_id": common_id, "body": "x"}),
+        json!({"action": "update_meta", "manual_id": common_id, "body": "x"}),
     )
     .await;
     assert!(

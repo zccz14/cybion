@@ -11787,26 +11787,47 @@ struct WorkerArguments {
     delay_seconds: Option<u64>,
 }
 
-/// The one parent value write_manual reads as the trash: pointing a Manual's
-/// parent at TRASH hides it until the user restores it from the Manuals page.
-const TRASH_CONTEXT_ID: &str = "TRASH";
-
-/// Omitted fields stay `None`; a blank string or an explicit null reads the
-/// same as omitted, so a caller that fills every property still lands on the
-/// create branch.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WriteManualArguments {
-    #[serde(default)]
-    manual_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default, deserialize_with = "explicit_option")]
-    parent_id: Option<Option<String>>,
+struct ManualContentEdit {
+    old_string: String,
+    new_string: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum WriteManualArguments {
+    Create {
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        parent_id: Option<String>,
+    },
+    Edit {
+        manual_id: String,
+        expected_sha256: String,
+        edits: Vec<ManualContentEdit>,
+    },
+    Replace {
+        manual_id: String,
+        expected_sha256: String,
+        content: String,
+    },
+    UpdateMeta {
+        manual_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default, deserialize_with = "explicit_option")]
+        parent_id: Option<Option<String>>,
+    },
+    Trash {
+        manual_id: String,
+    },
 }
 
 /// Distinguishes an omitted parent_id from an explicit null: plain serde reads
@@ -11819,11 +11840,79 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
-enum WriteManualParent {
-    Keep,
-    TopLevel,
-    Trash,
-    Manual(String),
+fn content_sha256(content: &str) -> String {
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+fn validate_expected_sha256(value: &str) -> Result<&str, ApiError> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(value)
+    } else {
+        Err(ApiError::bad_request(
+            "expected_sha256 must be a full 64-character lowercase hex SHA-256 digest",
+        ))
+    }
+}
+
+fn verify_content_sha256(current_content: &str, expected_sha256: &str) -> Result<(), ApiError> {
+    let current = content_sha256(current_content);
+    if current == expected_sha256 {
+        Ok(())
+    } else {
+        Err(ApiError::conflict(format!(
+            "content_sha256 mismatch: expected {expected_sha256}, current is {current}; wait for the refreshed Manual copy or reload before retrying"
+        )))
+    }
+}
+
+fn apply_manual_edits(
+    current_content: &str,
+    edits: &[ManualContentEdit],
+) -> Result<String, ApiError> {
+    if edits.is_empty() {
+        return Err(ApiError::bad_request(
+            "edits must contain at least one replacement",
+        ));
+    }
+    let mut working = current_content.to_owned();
+    for (index, edit) in edits.iter().enumerate() {
+        let step = index + 1;
+        if edit.old_string.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "edit #{step} old_string must not be empty"
+            )));
+        }
+        let matches = working.match_indices(&edit.old_string).count();
+        if matches != 1 {
+            return Err(ApiError::bad_request(format!(
+                "edit #{step} old_string matched {matches} times (expected exactly 1)"
+            )));
+        }
+        working = working.replacen(&edit.old_string, &edit.new_string, 1);
+    }
+    context_content(working)
+}
+
+fn manual_write_summary(
+    id: &str,
+    name: &str,
+    description: &str,
+    parent_id: Option<&str>,
+    trashed: bool,
+    content: &str,
+) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "description": description,
+        "parent_id": parent_id,
+        "trashed": trashed,
+        "content_sha256": content_sha256(content),
+    })
 }
 
 async fn write_manual_tool_output(
@@ -11834,45 +11923,33 @@ async fn write_manual_tool_output(
     let arguments: WriteManualArguments = serde_json::from_str(input).map_err(|error| {
         ApiError::bad_request(format!("write_manual arguments are invalid: {error}"))
     })?;
-    // A model that reads the schema as "every property is required" sends a
-    // blank string, or an explicit null, for the argument it means to leave
-    // out. Both are read as "not given": a blank manual_id still creates, and a
-    // blank parent_id still leaves the parent alone.
-    let edit_id = arguments.manual_id.filter(|value| !value.trim().is_empty());
-    let parent = match arguments.parent_id {
-        None => WriteManualParent::Keep,
-        Some(None) => WriteManualParent::TopLevel,
-        Some(Some(value)) if value.trim().is_empty() => WriteManualParent::Keep,
-        Some(Some(value)) if value.trim() == TRASH_CONTEXT_ID => WriteManualParent::Trash,
-        Some(Some(value)) => WriteManualParent::Manual(manual_id(value.trim())?),
-    };
-    let manual = match edit_id {
-        Some(value) => {
-            let id = manual_id(value.trim())?;
-            edit_manual_tool_output(
-                state,
-                user,
-                id,
-                arguments.name,
-                arguments.description,
-                arguments.content,
-                parent,
-            )
-            .await?
+    match arguments {
+        WriteManualArguments::Create {
+            name,
+            description,
+            content,
+            parent_id,
+        } => create_manual_tool_output(state, user, name, description, content, parent_id).await,
+        WriteManualArguments::Edit {
+            manual_id: id,
+            expected_sha256,
+            edits,
+        } => edit_manual_content_tool_output(state, user, id, expected_sha256, edits).await,
+        WriteManualArguments::Replace {
+            manual_id: id,
+            expected_sha256,
+            content,
+        } => replace_manual_content_tool_output(state, user, id, expected_sha256, content).await,
+        WriteManualArguments::UpdateMeta {
+            manual_id: id,
+            name,
+            description,
+            parent_id,
+        } => update_manual_meta_tool_output(state, user, id, name, description, parent_id).await,
+        WriteManualArguments::Trash { manual_id: id } => {
+            trash_manual_tool_output(state, user, id).await
         }
-        None => {
-            create_manual_tool_output(
-                state,
-                user,
-                arguments.name,
-                arguments.description,
-                arguments.content,
-                parent,
-            )
-            .await?
-        }
-    };
-    Ok(manual)
+    }
 }
 
 /// The one answer a locked Manual gives `write_manual`: name the lock and
@@ -11881,35 +11958,54 @@ fn locked_manual_message(id: &str) -> String {
     format!(
         "manual {id} is locked by the user, so write_manual cannot change it; \
          its child Manuals stay writable — load_manual {id} delivers them, and \
-         write_manual with parent_id {id} creates a new child."
+         write_manual with action \"create\" and parent_id {id} creates a new child."
     )
 }
 
-/// The create half of write_manual: a new Manual starts visible, at the top
-/// level or under a visible parent; the trash marker is an update-only value.
+fn load_writable_manual(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<Option<ManualView>, ApiError> {
+    let current = transaction
+        .query_row(
+            "SELECT id,name,description,content,parent_id,sort_key,trashed_at,locked FROM manuals WHERE id=?",
+            [id],
+            context_from_row,
+        )
+        .optional()?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    if context_hidden(transaction, id)? {
+        return Ok(None);
+    }
+    if current.locked {
+        return Err(ApiError::bad_request(locked_manual_message(id)));
+    }
+    Ok(Some(current))
+}
+
+fn missing_writable_manual_error(requested_id: &str) -> ApiError {
+    if common_manuals::read(requested_id, common_manuals::SOURCE_LANGUAGE).is_some() {
+        ApiError::bad_request("built-in common manuals are read-only")
+    } else {
+        ApiError::not_found("manual not found")
+    }
+}
+
 async fn create_manual_tool_output(
     state: &AppState,
     user: &User,
-    name: Option<String>,
+    name: String,
     description: Option<String>,
     content: Option<String>,
-    parent: WriteManualParent,
+    parent_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    let name = name
-        .ok_or_else(|| ApiError::bad_request("creating a manual requires name"))
-        .and_then(context_name)?;
+    let name = context_name(name)?;
     let description = context_description(description.unwrap_or_default())?;
     let content = context_content(content.unwrap_or_default())?;
-    let parent_id = match parent {
-        WriteManualParent::Keep | WriteManualParent::TopLevel => None,
-        WriteManualParent::Trash => {
-            return Err(ApiError::bad_request(
-                "TRASH applies to updates only; a new Manual starts at the top level or under a parent",
-            ));
-        }
-        WriteManualParent::Manual(parent_id) => Some(parent_id),
-    };
-    let manual = user_db(state, user, true, move |connection| {
+    let parent_id = parent_id.map(|value| manual_id(value.trim())).transpose()?;
+    user_db(state, user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(parent_id) = parent_id.as_deref() {
             validate_manual_parent(&transaction, None, Some(parent_id))?;
@@ -11924,68 +12020,131 @@ async fn create_manual_tool_output(
             params![&id, &name, &description, &content, &parent_id, &sort_key],
         )?;
         transaction.commit()?;
-        Ok(json!({
-            "id": id,
-            "name": name,
-            "description": description,
-            "parent_id": parent_id,
-            "trashed": false,
-        }))
+        Ok(manual_write_summary(
+            &id,
+            &name,
+            &description,
+            parent_id.as_deref(),
+            false,
+            &content,
+        ))
     })
-    .await?;
-    Ok(manual)
+    .await
 }
 
-/// The edit half of write_manual: the current row loads inside the write
-/// transaction, omitted fields keep their values, and an explicit null parent
-/// moves the Manual to the top level.
-async fn edit_manual_tool_output(
+async fn edit_manual_content_tool_output(
+    state: &AppState,
+    user: &User,
+    id: String,
+    expected_sha256: String,
+    edits: Vec<ManualContentEdit>,
+) -> Result<Value, ApiError> {
+    let id = manual_id(id.trim())?;
+    validate_expected_sha256(&expected_sha256)?;
+    if edits.is_empty() {
+        return Err(ApiError::bad_request(
+            "edits must contain at least one replacement",
+        ));
+    }
+    let requested_id = id.clone();
+    let summary = user_db(state, user, true, move |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = load_writable_manual(&transaction, &id)? else {
+            return Ok(None);
+        };
+        verify_content_sha256(&current.content, &expected_sha256)?;
+        let content = apply_manual_edits(&current.content, &edits)?;
+        transaction.execute(
+            "UPDATE manuals SET content=? WHERE id=?",
+            params![&content, &id],
+        )?;
+        transaction.commit()?;
+        Ok(Some(manual_write_summary(
+            &id,
+            &current.name,
+            &current.description,
+            current.parent_id.as_deref(),
+            false,
+            &content,
+        )))
+    })
+    .await?;
+    summary.ok_or_else(|| missing_writable_manual_error(&requested_id))
+}
+
+async fn replace_manual_content_tool_output(
+    state: &AppState,
+    user: &User,
+    id: String,
+    expected_sha256: String,
+    content: String,
+) -> Result<Value, ApiError> {
+    let id = manual_id(id.trim())?;
+    validate_expected_sha256(&expected_sha256)?;
+    let content = context_content(content)?;
+    let requested_id = id.clone();
+    let summary = user_db(state, user, true, move |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = load_writable_manual(&transaction, &id)? else {
+            return Ok(None);
+        };
+        verify_content_sha256(&current.content, &expected_sha256)?;
+        transaction.execute(
+            "UPDATE manuals SET content=? WHERE id=?",
+            params![&content, &id],
+        )?;
+        transaction.commit()?;
+        Ok(Some(manual_write_summary(
+            &id,
+            &current.name,
+            &current.description,
+            current.parent_id.as_deref(),
+            false,
+            &content,
+        )))
+    })
+    .await?;
+    summary.ok_or_else(|| missing_writable_manual_error(&requested_id))
+}
+
+async fn update_manual_meta_tool_output(
     state: &AppState,
     user: &User,
     id: String,
     name: Option<String>,
     description: Option<String>,
-    content: Option<String>,
-    parent: WriteManualParent,
+    parent_id: Option<Option<String>>,
 ) -> Result<Value, ApiError> {
+    let id = manual_id(id.trim())?;
+    if name.is_none() && description.is_none() && parent_id.is_none() {
+        return Err(ApiError::bad_request(
+            "update_meta requires at least one of name, description, or parent_id",
+        ));
+    }
+    let name = name.map(context_name).transpose()?;
+    let description = description.map(context_description).transpose()?;
+    let next_parent = match parent_id {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(value)) => Some(Some(manual_id(value.trim())?)),
+    };
     let requested_id = id.clone();
     let summary = user_db(state, user, true, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = transaction
-            .query_row(
-                "SELECT id,name,description,content,parent_id,sort_key,trashed_at,locked FROM manuals WHERE id=?",
-                [&id],
-                context_from_row,
-            )
-            .optional()?;
-        let Some(current) = current else {
+        let Some(current) = load_writable_manual(&transaction, &id)? else {
             return Ok(None);
         };
-        if context_hidden(&transaction, &id)? {
-            return Ok(None);
-        }
-        if current.locked {
-            return Err(ApiError::bad_request(locked_manual_message(&id)));
-        }
-        let name = name.map(context_name).transpose()?.unwrap_or(current.name);
-        let description = description
-            .map(context_description)
-            .transpose()?
-            .unwrap_or(current.description);
-        let content = content
-            .map(context_content)
-            .transpose()?
-            .unwrap_or(current.content);
-        let (parent_id, trashed_at) = match parent {
-            WriteManualParent::Keep => (current.parent_id.clone(), current.trashed_at),
-            WriteManualParent::Trash => (current.parent_id.clone(), Some(now())),
-            WriteManualParent::TopLevel => (None, current.trashed_at),
-            WriteManualParent::Manual(parent_id) => {
+        let name = name.unwrap_or(current.name);
+        let description = description.unwrap_or(current.description);
+        let parent_id = match next_parent {
+            None => current.parent_id.clone(),
+            Some(None) => None,
+            Some(Some(parent_id)) => {
                 validate_manual_parent(&transaction, Some(&id), Some(&parent_id))?;
                 if context_hidden(&transaction, &parent_id)? {
                     return Err(ApiError::not_found("parent manual not found"));
                 }
-                (Some(parent_id), current.trashed_at)
+                Some(parent_id)
             }
         };
         let sort_key = if parent_id == current.parent_id {
@@ -11994,28 +12153,51 @@ async fn edit_manual_tool_output(
             append_manual_sort_key(&transaction, parent_id.as_deref())?
         };
         transaction.execute(
-            "UPDATE manuals SET name=?,description=?,content=?,parent_id=?,sort_key=?,trashed_at=? WHERE id=?",
-            params![&name, &description, &content, &parent_id, &sort_key, &trashed_at, &id],
+            "UPDATE manuals SET name=?,description=?,parent_id=?,sort_key=? WHERE id=?",
+            params![&name, &description, &parent_id, &sort_key, &id],
         )?;
         transaction.commit()?;
-        Ok(Some(json!({
-            "id": id,
-            "name": name,
-            "description": description,
-            "parent_id": parent_id,
-            "trashed": trashed_at.is_some(),
-        })))
+        Ok(Some(manual_write_summary(
+            &id,
+            &name,
+            &description,
+            parent_id.as_deref(),
+            false,
+            &current.content,
+        )))
     })
     .await?;
-    let Some(summary) = summary else {
-        if common_manuals::read(&requested_id, common_manuals::SOURCE_LANGUAGE).is_some() {
-            return Err(ApiError::bad_request(
-                "built-in common manuals are read-only",
-            ));
-        }
-        return Err(ApiError::not_found("manual not found"));
-    };
-    Ok(summary)
+    summary.ok_or_else(|| missing_writable_manual_error(&requested_id))
+}
+
+async fn trash_manual_tool_output(
+    state: &AppState,
+    user: &User,
+    id: String,
+) -> Result<Value, ApiError> {
+    let id = manual_id(id.trim())?;
+    let requested_id = id.clone();
+    let summary = user_db(state, user, true, move |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = load_writable_manual(&transaction, &id)? else {
+            return Ok(None);
+        };
+        transaction.execute(
+            "UPDATE manuals SET trashed_at=? WHERE id=?",
+            params![now(), &id],
+        )?;
+        transaction.commit()?;
+        Ok(Some(manual_write_summary(
+            &id,
+            &current.name,
+            &current.description,
+            current.parent_id.as_deref(),
+            true,
+            &current.content,
+        )))
+    })
+    .await?;
+    summary.ok_or_else(|| missing_writable_manual_error(&requested_id))
 }
 
 async fn list_manuals_tool_output(state: &AppState, user: &User) -> Result<Value, ApiError> {
@@ -16460,7 +16642,7 @@ mod tests {
         assert_eq!(tools[3]["name"], "unload_manual");
         assert_eq!(tools[3]["parameters"]["required"], json!(["manual_id"]));
         assert_eq!(tools[4]["name"], "write_manual");
-        assert_eq!(tools[4]["parameters"]["required"], json!(null));
+        assert_eq!(tools[4]["parameters"]["required"], json!(["action"]));
         assert_eq!(tools[5]["name"], "cybion_list_ultimate_machines");
         assert_eq!(tools[6]["name"], "cybion_get_ultimate_machine");
         assert_eq!(tools[7]["name"], "cybion_set_ultimate_machine");
@@ -16609,14 +16791,16 @@ mod tests {
                 .unwrap()
                 .contains("locked")
         );
-        assert_eq!(write_manual["parameters"]["required"], json!(null));
-        // The id argument must say both how to create and that a blank value
-        // counts as omitted, which is what callers that fill every property send.
-        let manual_id_help = write_manual["parameters"]["properties"]["manual_id"]["description"]
-            .as_str()
-            .unwrap();
-        assert!(manual_id_help.contains("Omit"));
-        assert!(manual_id_help.contains("empty string"));
+        assert_eq!(write_manual["parameters"]["required"], json!(["action"]));
+        assert_eq!(
+            write_manual["parameters"]["properties"]["action"]["enum"],
+            json!(["create", "edit", "replace", "update_meta", "trash"])
+        );
+        let expected_sha_help =
+            write_manual["parameters"]["properties"]["expected_sha256"]["description"]
+                .as_str()
+                .unwrap();
+        assert!(expected_sha_help.contains("64-character"));
         let workers = worker_tools();
         for tool in workers.as_array().unwrap() {
             assert_eq!(

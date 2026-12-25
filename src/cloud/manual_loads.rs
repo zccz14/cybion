@@ -220,6 +220,10 @@ fn injected_context(view: &ManualReadView) -> Value {
     let mut value = serde_json::to_value(view).expect("a Manual is serializable");
     if let Some(object) = value.as_object_mut() {
         object.remove("sort_key");
+        object.insert(
+            "content_sha256".to_owned(),
+            Value::String(content_sha256(&view.manual.content)),
+        );
     }
     value
 }
