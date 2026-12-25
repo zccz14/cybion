@@ -244,7 +244,7 @@ fn summary(
         output_tokens,
         total_tokens: input_tokens + output_tokens,
         cached_tokens,
-        cache_hit_rate: (input_tokens > 0).then(|| cached_tokens as f64 / input_tokens as f64),
+        cache_hit_rate: (input_tokens > 0).then_some(cached_tokens as f64 / input_tokens as f64),
         history_records: history,
         threads,
         workers,

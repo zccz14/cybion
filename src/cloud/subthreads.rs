@@ -445,7 +445,7 @@ pub(super) fn tree(
                 total_tokens: input_tokens.saturating_add(output_tokens),
                 cached_tokens,
                 cache_hit_rate: (input_tokens > 0 && missing_cache_requests == 0)
-                    .then(|| cached_tokens as f64 / input_tokens as f64),
+                    .then_some(cached_tokens as f64 / input_tokens as f64),
                 cost_usd_nanos: row.get(13)?,
                 cost_settled_requests: row.get(14)?,
             },

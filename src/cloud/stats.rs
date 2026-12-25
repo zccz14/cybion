@@ -1757,12 +1757,12 @@ pub(super) fn load_insights(
             total_tokens: agg.input_tokens.saturating_add(agg.output_tokens),
             cached_tokens: agg.cached_tokens,
             cache_hit_rate: (agg.input_tokens > 0)
-                .then(|| agg.cached_tokens as f64 / agg.input_tokens as f64 * 100.0),
+                .then_some(agg.cached_tokens as f64 / agg.input_tokens as f64 * 100.0),
             input_output_ratio: (agg.output_tokens > 0)
-                .then(|| agg.input_tokens as f64 / agg.output_tokens as f64),
+                .then_some(agg.input_tokens as f64 / agg.output_tokens as f64),
             duration_seconds: agg.duration_sum,
             average_duration_seconds: (agg.timed_calls > 0)
-                .then(|| agg.duration_sum as f64 / agg.timed_calls as f64),
+                .then_some(agg.duration_sum as f64 / agg.timed_calls as f64),
         })
         .collect();
     by_model.sort_by(|a, b| {
@@ -1837,7 +1837,7 @@ pub(super) fn load_insights(
             write_bytes: agg.write_bytes,
             duration_seconds: agg.duration_sum,
             average_duration_seconds: (agg.timed_calls > 0)
-                .then(|| agg.duration_sum as f64 / agg.timed_calls as f64),
+                .then_some(agg.duration_sum as f64 / agg.timed_calls as f64),
         })
         .collect();
     by_worker.sort_by(|a, b| {
@@ -1870,10 +1870,11 @@ pub(super) fn load_insights(
                 .input_tokens
                 .saturating_add(totals_agg.output_tokens),
             cached_tokens: totals_agg.cached_tokens,
-            cache_hit_rate: (totals_agg.input_tokens > 0)
-                .then(|| totals_agg.cached_tokens as f64 / totals_agg.input_tokens as f64 * 100.0),
+            cache_hit_rate: (totals_agg.input_tokens > 0).then_some(
+                totals_agg.cached_tokens as f64 / totals_agg.input_tokens as f64 * 100.0,
+            ),
             input_output_ratio: (totals_agg.output_tokens > 0)
-                .then(|| totals_agg.input_tokens as f64 / totals_agg.output_tokens as f64),
+                .then_some(totals_agg.input_tokens as f64 / totals_agg.output_tokens as f64),
         },
         requests: InsightRequests {
             total: totals_agg.calls,
@@ -1889,7 +1890,7 @@ pub(super) fn load_insights(
             write_bytes: worker_totals.write_bytes,
             duration_seconds: worker_totals.duration_sum,
             average_duration_seconds: (worker_totals.timed_calls > 0)
-                .then(|| worker_totals.duration_sum as f64 / worker_totals.timed_calls as f64),
+                .then_some(worker_totals.duration_sum as f64 / worker_totals.timed_calls as f64),
             by_worker,
         },
         history: InsightHistory {
