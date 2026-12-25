@@ -26,7 +26,7 @@ const samples: Record<string, unknown> = {
   compact_context: { type: "function_call", name: "compact_context", arguments: "{}" },
   create_thread: { type: "function_call", name: "create_thread", arguments: '{"task":"read three filings","budget_usd":0.5}' },
   list_thread_tree: { type: "function_call", name: "list_thread_tree", arguments: "{}" },
-  wait_for_thread: { type: "function_call", name: "wait_for_thread", arguments: '{"thread_id":"0190a2e4-0000-7000-8000-000000000000"}' },
+  wait_for_thread: { type: "function_call", name: "wait_for_thread", arguments: '{"thread_ids":["0190a2e4-0000-7000-8000-000000000000"]}' },
   control_thread: { type: "function_call", name: "control_thread", arguments: '{"thread_id":"0190a2e4-0000-7000-8000-000000000000","action":"stop"}' },
   list_workspace_threads: { type: "function_call", name: "list_workspace_threads", arguments: "{}" },
   read_thread: { type: "function_call", name: "read_thread", arguments: '{"thread_id":"0190a2e4-0000-7000-8000-000000000000"}' },

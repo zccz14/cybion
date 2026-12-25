@@ -522,20 +522,26 @@
     {
       "type": "function",
       "name": "wait_for_thread",
-      "description": "Wait for a managed Thread to settle (any child Thread, or any non-self Thread when workspace control is enabled), then read its final message and its spend. Returns as soon as the Thread settles or when `timeout_seconds` runs out: `settled: false` means it is still working, `blocked: true` means it stopped and is waiting on a person. Waiting holds no request, so a long wait costs nothing until it answers.",
+      "description": "Wait for any of 1–20 managed Threads to settle or block (wait-any: any child Thread, or any non-self Thread when workspace control is enabled). Returns immediately as soon as at least one target leaves `running` or sets `blocked: true`, or when `timeout_seconds` runs out: `settled` carries the completed/blocked results (status, blocked, spent_usd, answer, answer_truncated, optional empty_answer), `running` carries lightweight status summaries for targets still running, and `timed_out` reports whether the deadline expired first. Waiting holds no request and costs nothing until it wakes.",
       "parameters": {
         "type": "object",
         "properties": {
-          "thread_id": {
-            "type": "string"
+          "thread_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "要等待的目标线程 ID 列表（1–20 个）；任意一个不再处于 running（或已 blocked）即立刻返回。"
           },
           "timeout_seconds": {
             "type": "integer",
-            "description": "默认 60，上限 300。"
+            "description": "默认 300，上限 1800。"
           }
         },
         "required": [
-          "thread_id"
+          "thread_ids"
         ],
         "additionalProperties": false
       }

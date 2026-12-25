@@ -2421,6 +2421,26 @@ fn replayed_tool_calls_move_messages_out_of_the_pending_batch() {
     );
 }
 
+async fn start_and_run_deferred_tool(
+    state: &AppState,
+    user: &User,
+    thread: &ThreadView,
+    input: i64,
+    tool: &ResponseItem,
+) -> i64 {
+    let call = match start_response_tool(state, user, thread, input, tool)
+        .await
+        .unwrap()
+    {
+        Some(PendingToolCall::ControllerDeferred(call)) => call,
+        _ => panic!("expected deferred controller tool"),
+    };
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    run_deferred_controller_tool(state, user, thread, input, call, &mut rx)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn image_generation_calls_the_upstream_image_endpoint_and_attaches_the_image() {
     let (_root, state) = test_state();
@@ -2457,12 +2477,7 @@ async fn image_generation_calls_the_upstream_image_endpoint_and_attaches_the_ima
         "arguments": json!({"prompt":"A red circle on a white background."}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     let (headers, request) = server.await.unwrap();
     assert!(
         headers
@@ -2550,12 +2565,7 @@ async fn image_generation_without_a_configured_model_is_answered_to_the_model() 
         "arguments": json!({"prompt":"A red circle."}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     let history = history_for(&state, &user, thread.id.clone(), 0)
         .await
         .unwrap();
@@ -2620,12 +2630,7 @@ async fn image_generation_failures_are_answered_to_the_model() {
             "arguments": json!({"prompt":"A red circle."}).to_string()
         }))
         .unwrap();
-        assert!(matches!(
-            start_response_tool(&state, &user, &thread, input, &tool)
-                .await
-                .unwrap(),
-            Some(PendingToolCall::Answered(_))
-        ));
+        start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
         let history = history_for(&state, &user, thread.id.clone(), 0)
             .await
             .unwrap();
@@ -2671,12 +2676,7 @@ async fn image_generation_arguments_are_validated_before_the_image_request() {
             "arguments": arguments.to_string()
         }))
         .unwrap();
-        assert!(matches!(
-            start_response_tool(&state, &user, &thread, input, &tool)
-                .await
-                .unwrap(),
-            Some(PendingToolCall::Answered(_))
-        ));
+        start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
         let history = history_for(&state, &user, thread.id.clone(), 0)
             .await
             .unwrap();
@@ -2732,12 +2732,7 @@ async fn image_generation_forwards_reference_images_from_the_input() {
         "arguments": json!({"prompt":"A watercolor variant.","reference_images":[1,2]}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     let request = server.await.unwrap();
     assert_eq!(
         request,
@@ -2790,12 +2785,7 @@ async fn image_generation_reference_images_are_validated_against_the_input() {
             "arguments": json!({"prompt":"A red circle.","reference_images":reference_images}).to_string()
         }))
         .unwrap();
-        assert!(matches!(
-            start_response_tool(&state, &user, &thread, input, &tool)
-                .await
-                .unwrap(),
-            Some(PendingToolCall::Answered(_))
-        ));
+        start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
         let history = history_for(&state, &user, thread.id.clone(), 0)
             .await
             .unwrap();
@@ -2823,12 +2813,7 @@ async fn image_generation_reference_images_are_validated_against_the_input() {
         "arguments": json!({"prompt":"A red circle.","reference_images":[1]}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     let history = history_for(&state, &user, thread.id.clone(), 0)
         .await
         .unwrap();
@@ -2888,12 +2873,7 @@ async fn superseded_image_generation_outcomes_are_activity() {
         "arguments": json!({"prompt":"A red circle."}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     server.await.unwrap();
     let history = history_for(&state, &user, thread.id.clone(), 0)
         .await
@@ -2952,12 +2932,7 @@ async fn web_search_calls_the_upstream_web_search_endpoint_and_returns_sources()
         "arguments": json!({"query":"  rust release  "}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     let (headers, request) = server.await.unwrap();
     assert!(
         headers
@@ -3070,12 +3045,7 @@ async fn web_search_failures_are_answered_to_the_model() {
             "arguments": json!({"query":"rust release"}).to_string()
         }))
         .unwrap();
-        assert!(matches!(
-            start_response_tool(&state, &user, &thread, input, &tool)
-                .await
-                .unwrap(),
-            Some(PendingToolCall::Answered(_))
-        ));
+        start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
         let history = history_for(&state, &user, thread.id.clone(), 0)
             .await
             .unwrap();
@@ -3135,12 +3105,7 @@ async fn web_search_empty_sources_is_completed_instead_of_failed() {
         "arguments": json!({"query": "site:norm.ntnl.io"}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     server.await.unwrap();
     let history = history_for(&state, &user, thread.id.clone(), 0)
         .await
@@ -3183,12 +3148,7 @@ async fn web_search_arguments_are_validated_before_the_search_request() {
             "arguments": arguments.to_string()
         }))
         .unwrap();
-        assert!(matches!(
-            start_response_tool(&state, &user, &thread, input, &tool)
-                .await
-                .unwrap(),
-            Some(PendingToolCall::Answered(_))
-        ));
+        start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
         let history = history_for(&state, &user, thread.id.clone(), 0)
             .await
             .unwrap();
@@ -3252,12 +3212,7 @@ async fn superseded_web_search_outcomes_are_activity() {
         "arguments": json!({"query":"rust release"}).to_string()
     }))
     .unwrap();
-    assert!(matches!(
-        start_response_tool(&state, &user, &thread, input, &tool)
-            .await
-            .unwrap(),
-        Some(PendingToolCall::Answered(_))
-    ));
+    start_and_run_deferred_tool(&state, &user, &thread, input, &tool).await;
     server.await.unwrap();
     let history = history_for(&state, &user, thread.id.clone(), 0)
         .await

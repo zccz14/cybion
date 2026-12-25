@@ -1111,3 +1111,515 @@ async fn workspace_control_switch_grants_cross_tree_read_steer_and_detached_spaw
     assert!(wc_names.contains(&"list_workspace_threads"));
     assert!(wc_names.contains(&"read_thread"));
 }
+
+async fn wait_test_setup(state: &AppState, name: &str) -> (User, ThreadView) {
+    let user = User {
+        id: name.to_owned(),
+        path: state.data_dir.join(format!("{name}.sqlite3")),
+    };
+    insert_upstream(state, &user, "mock", "http://127.0.0.1:9").await;
+    let parent = create_thread_for(
+        state,
+        &user,
+        CreateThreadInput {
+            title: Some("parent".to_owned()),
+            model: Some("test-model".to_owned()),
+            external_ref: None,
+            preset: None,
+            reasoning_effort: None,
+            service_tier_fast: None,
+            context_budget_tokens: None,
+            minimal_mode: None,
+            image_generation_model: None,
+            audio_transcription_model: None,
+            search_model: None,
+            max_loaded_manuals: None,
+            initial_manual_ids: None,
+            budget_usd_nanos: None,
+            workspace_control: None,
+        },
+        ThreadOrigin::Web,
+    )
+    .await
+    .unwrap();
+    (user, parent)
+}
+
+async fn create_child_row(state: &AppState, user: &User, parent_id: &str, title: &str) -> String {
+    let id = Uuid::now_v7().to_string();
+    let id_db = id.clone();
+    let parent_db = parent_id.to_owned();
+    let title_db = title.to_owned();
+    user_db(state, user, false, move |connection| {
+        connection.execute(
+            "INSERT INTO threads(id,title,model,status,parent_thread_id,budget_usd_nanos,created_at,updated_at)
+             VALUES(?,?,?,'idle',?,0,?,?)",
+            params![id_db, title_db, "test-model", parent_db, now(), now()],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn wait_for_thread_clamp_and_argument_validation() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "wait-validation").await;
+    let child = create_child_row(&state, &user, &parent.id, "child").await;
+
+    assert_eq!(subthreads::clamp_wait_seconds(None), 300);
+    assert_eq!(subthreads::clamp_wait_seconds(Some(0)), 1);
+    assert_eq!(subthreads::clamp_wait_seconds(Some(1800)), 1800);
+    assert_eq!(subthreads::clamp_wait_seconds(Some(9999)), 1800);
+
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+
+    // Empty thread_ids is rejected.
+    let err = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": [] }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // More than 20 thread_ids is rejected.
+    let too_many: Vec<String> = (0..21).map(|_| child.clone()).collect();
+    let err = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": too_many }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // Passing both thread_ids and legacy thread_id is rejected.
+    let err = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": [child], "thread_id": child }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // Legacy single thread_id normalizes cleanly into the unified output shape.
+    let out = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_id": child, "timeout_seconds": 1800 }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["timed_out"], false);
+    assert_eq!(out["settled"].as_array().unwrap().len(), 1);
+    assert_eq!(out["settled"][0]["thread_id"], child);
+    assert_eq!(out["running"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn wait_for_thread_returns_on_first_settled_or_blocked_target() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "wait-any").await;
+    let child_a = create_child_row(&state, &user, &parent.id, "child-a").await;
+    let child_b = create_child_row(&state, &user, &parent.id, "child-b").await;
+
+    user_db(&state, &user, false, {
+        let child_a = child_a.clone();
+        let child_b = child_b.clone();
+        move |connection| {
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id=?",
+                [&child_a],
+            )?;
+            persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &child_a,
+                    kind: "response_output",
+                    payload: &json!({
+                        "type": "function_call",
+                        "id": "fc-a",
+                        "call_id": "call-a",
+                        "name": "bash",
+                        "arguments": json!({"worker_id":"w1","summary":"running cargo test","command":"cargo test"}).to_string()
+                    }),
+                    created_at: now(),
+                },
+            )?;
+            persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &child_b,
+                    kind: "response_output",
+                    payload: &json!({
+                        "type": "message",
+                        "id": "msg-b",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "B finished"}]
+                    }),
+                    created_at: now(),
+                },
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    let out = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": [child_a, child_b], "timeout_seconds": 60 }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out["timed_out"], false);
+    let settled = out["settled"].as_array().unwrap();
+    let running = out["running"].as_array().unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["thread_id"], child_b);
+    assert_eq!(settled[0]["status"], "idle");
+    assert_eq!(settled[0]["blocked"], false);
+    assert_eq!(settled[0]["answer"], "B finished");
+
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0]["thread_id"], child_a);
+    assert_eq!(running[0]["status"], "running");
+    assert_eq!(running[0]["running_summary"], "running cargo test");
+
+    // Blocking child_a while still `running` wakes wait_for_thread immediately.
+    blocked::tool_output(&state, &user, &child_a, "{}")
+        .await
+        .unwrap();
+    let out = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": [child_a], "timeout_seconds": 60 }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["timed_out"], false);
+    assert_eq!(out["settled"].as_array().unwrap().len(), 1);
+    assert_eq!(out["settled"][0]["thread_id"], child_a);
+    assert_eq!(out["settled"][0]["blocked"], true);
+}
+
+#[tokio::test]
+async fn wait_for_thread_wakes_via_in_process_event_and_interrupts_on_cancel() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "wait-events").await;
+    let child = create_child_row(&state, &user, &parent.id, "child").await;
+
+    user_db(&state, &user, false, {
+        let child = child.clone();
+        move |connection| {
+            connection.execute("UPDATE threads SET status='running' WHERE id=?", [&child])?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. In-process event wakes well below the 5s fallback tick.
+    let wake_state = state.clone();
+    let wake_user = user.clone();
+    let wake_child = child.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        user_db(&wake_state, &wake_user, false, {
+            let wake_child = wake_child.clone();
+            move |connection| {
+                connection.execute("UPDATE threads SET status='idle' WHERE id=?", [&wake_child])?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        wake_state.notify_thread_settled(&wake_user, &wake_child);
+    });
+
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    let started = std::time::Instant::now();
+    let out = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": [child], "timeout_seconds": 30 }).to_string(),
+        &mut rx,
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(out["timed_out"], false);
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "expected event wakeup well below 5s fallback tick, took {elapsed:?}"
+    );
+
+    // 2. Cancellation interrupts waiting immediately.
+    user_db(&state, &user, false, {
+        let child = child.clone();
+        move |connection| {
+            connection.execute("UPDATE threads SET status='running' WHERE id=?", [&child])?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(true);
+    });
+    let started = std::time::Instant::now();
+    let err = subthreads::wait_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({ "thread_ids": [child], "timeout_seconds": 30 }).to_string(),
+        &mut cancel_rx,
+    )
+    .await
+    .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(err.is_cancelled(), "expected cancelled error, got {err:?}");
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "expected immediate cancel, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn multiple_wait_for_thread_calls_run_concurrently_after_sse_completes() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "wait-concurrent-sse").await;
+    let child_a = create_child_row(&state, &user, &parent.id, "child-a").await;
+    let child_b = create_child_row(&state, &user, &parent.id, "child-b").await;
+
+    user_db(&state, &user, false, {
+        let parent_id = parent.id.clone();
+        let child_a = child_a.clone();
+        let child_b = child_b.clone();
+        move |connection| {
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id IN (?1, ?2, ?3)",
+                params![parent_id, child_a, child_b],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let source_record_idx = user_db(&state, &user, false, {
+        let parent_id = parent.id.clone();
+        move |connection| {
+            persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &parent_id,
+                    kind: "input",
+                    payload: &json!({"role":"user","content":"wait for both"}),
+                    created_at: now(),
+                },
+            )
+        }
+    })
+    .await
+    .unwrap();
+
+    // Mock SSE server: turn 1 emits two wait_for_thread calls and completes immediately;
+    // turn 2 returns a final assistant message.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sse_done_tx, sse_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let child_a_srv = child_a.clone();
+    let child_b_srv = child_b.clone();
+    tokio::spawn(async move {
+        let mut sse_done_tx = Some(sse_done_tx);
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let body = if turn == 0 {
+                let item_a = json!({
+                    "type": "function_call",
+                    "id": "fc-wait-a",
+                    "call_id": "call-wait-a",
+                    "name": "wait_for_thread",
+                    "arguments": json!({"thread_ids": [child_a_srv], "timeout_seconds": 10}).to_string()
+                });
+                let item_b = json!({
+                    "type": "function_call",
+                    "id": "fc-wait-b",
+                    "call_id": "call-wait-b",
+                    "name": "wait_for_thread",
+                    "arguments": json!({"thread_ids": [child_b_srv], "timeout_seconds": 10}).to_string()
+                });
+                let completed = json!({
+                    "id": "resp-1",
+                    "status": "completed",
+                    "output": [item_a, item_b],
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                });
+                format!(
+                    "event: response.output_item.done\ndata: {}\n\n\
+                     event: response.output_item.done\ndata: {}\n\n\
+                     event: response.completed\ndata: {}\n\n",
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item_a}),
+                    json!({"type": "response.output_item.done", "output_index": 1, "item": item_b}),
+                    json!({"type": "response.completed", "response": completed}),
+                )
+            } else {
+                let msg = json!({
+                    "type": "message",
+                    "id": "msg-final",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "both settled"}]
+                });
+                let completed = json!({
+                    "id": "resp-2",
+                    "status": "completed",
+                    "output": [msg],
+                    "usage": {"input_tokens": 20, "output_tokens": 5}
+                });
+                format!(
+                    "event: response.output_item.done\ndata: {}\n\n\
+                     event: response.completed\ndata: {}\n\n",
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": msg}),
+                    json!({"type": "response.completed", "response": completed}),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                .await
+                .unwrap();
+            if turn == 0
+                && let Some(tx) = sse_done_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    // After SSE 1 finishes, verify reasoning_audits already settled before we wake
+    // child_a and child_b 1200ms later (ensuring wait time is NOT counted in audit duration).
+    let state_waker = state.clone();
+    let user_waker = user.clone();
+    let parent_id_waker = parent.id.clone();
+    let child_a_waker = child_a.clone();
+    let child_b_waker = child_b.clone();
+    let audit_checked = tokio::spawn(async move {
+        sse_done_rx.await.unwrap();
+        // Give consume_response_events a brief moment to commit save_response_state.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (status, duration): (String, i64) = user_db(&state_waker, &user_waker, false, {
+            let parent_id_waker = parent_id_waker.clone();
+            move |connection| {
+                Ok(connection.query_row(
+                    "SELECT status, COALESCE(finished_at - started_at, -1) FROM reasoning_audits
+                     WHERE thread_id=? ORDER BY id ASC LIMIT 1",
+                    [&parent_id_waker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, "completed");
+        assert!(
+            duration <= 1,
+            "reasoning_audits should finish before wait_for_thread runs; got {duration}s"
+        );
+
+        // Sleep 1100ms, then settle both children simultaneously.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        user_db(&state_waker, &user_waker, false, {
+            let child_a_waker = child_a_waker.clone();
+            let child_b_waker = child_b_waker.clone();
+            move |connection| {
+                connection.execute(
+                    "UPDATE threads SET status='idle' WHERE id IN (?1, ?2)",
+                    params![child_a_waker, child_b_waker],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        state_waker.notify_thread_settled(&user_waker, &child_a_waker);
+        state_waker.notify_thread_settled(&user_waker, &child_b_waker);
+    });
+
+    let upstream = Upstream {
+        name: "mock".to_owned(),
+        base_url: format!("http://{address}"),
+        api_key: "sk-test".to_owned(),
+    };
+    let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let started = std::time::Instant::now();
+    let (_, answer) = request_agent(
+        &state,
+        &user,
+        &parent,
+        &upstream,
+        source_record_idx,
+        &mut cancel_rx,
+    )
+    .await
+    .unwrap();
+    let total_elapsed = started.elapsed();
+    audit_checked.await.unwrap();
+
+    assert_eq!(answer, "both settled");
+    // Both waits ran concurrently (~1.2s total, well below 2x sequential wait or 5s fallback).
+    assert!(
+        total_elapsed < Duration::from_millis(3000),
+        "expected concurrent deferred waits, took {total_elapsed:?}"
+    );
+
+    // Re-verify the first reasoning_audit duration still excludes the 1.2s wait.
+    let first_audit_duration: i64 = user_db(&state, &user, false, {
+        let parent_id = parent.id.clone();
+        move |connection| {
+            Ok(connection.query_row(
+                "SELECT finished_at - started_at FROM reasoning_audits
+                 WHERE thread_id=? ORDER BY id ASC LIMIT 1",
+                [&parent_id],
+                |row| row.get(0),
+            )?)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        first_audit_duration <= 1,
+        "first reasoning_audit duration must not include wait_for_thread time, got {first_audit_duration}s"
+    );
+}

@@ -486,7 +486,7 @@ export type CybionToolFunctionCall =
   | { tool: "compact_context" }
   | { tool: "create_thread"; title: string | null; budgetUsd: number | null }
   | { tool: "list_thread_tree" }
-  | { tool: "wait_for_thread"; threadId: string }
+  | { tool: "wait_for_thread"; threadIds: string[] }
   | { tool: "control_thread"; threadId: string; action: string }
   | { tool: "list_workspace_threads" }
   | { tool: "read_thread"; threadId: string }
@@ -542,8 +542,14 @@ export function cybionToolFunctionCall(payload: unknown): CybionToolFunctionCall
     case "list_thread_tree":
       return { tool: "list_thread_tree" }
     case "wait_for_thread": {
+      const threadIds = (Array.isArray(args.thread_ids) ? args.thread_ids : [])
+        .map((id) => nonEmptyString(id))
+        .filter((id): id is string => id !== null)
+      if (threadIds.length > 0) return { tool: "wait_for_thread", threadIds }
+      // COMPATIBILITY: historical records before v0.9.33 stored single `thread_id`.
+      // Remove once no displayed Thread history predates v0.9.33.
       const threadId = nonEmptyString(args.thread_id)
-      return threadId === null ? null : { tool: "wait_for_thread", threadId }
+      return threadId === null ? null : { tool: "wait_for_thread", threadIds: [threadId] }
     }
     case "control_thread": {
       const threadId = nonEmptyString(args.thread_id)
