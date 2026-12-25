@@ -148,29 +148,29 @@ resource reports is not listed. The Ultimate Machine tools
 `cybion_set_ultimate_machine`, `cybion_delete_ultimate_machine`) are answered
 the same way; see [Ultimate machines](../guides/machines.md).
 
-`write_manual` creates or edits one of the user's local Manuals — title, Use
-When description, body, and parent. Omitting `manual_id` creates a new
-Manual: `name` is required, and it starts at the top level or under
-`parent_id`. A blank argument reads exactly like an omitted one — `null` and
-the empty string both count — because callers that treat every schema property
-as required send a blank value for the field they mean to leave out: a blank
-`manual_id` still creates, and a blank `parent_id` still leaves the parent
-alone. Editing keeps omitted fields at their current values; on either
-path a parent is an exact `manual_id` or `null` for the top level, and an
-edit may also pass the literal `TRASH`, which moves the Manual into the
-trash: the Manual and its subtree disappear from every Manual tool
-(a hidden Manual no longer resolves, so `load_manual` refuses it) while
-`GET /api/manuals` still
-returns the row, so the Manuals page shows each trashed root under Trash.
-`POST /api/manuals/{id}/restore` clears the marker and the row returns to its
-original place. The read-only Cybion User Help Manual cannot be written, and a
-hidden Manual cannot be written until it is restored.
+`write_manual` manages the user's local Manuals through 5 explicit actions:
+`create` creates a new Manual (`name` required, optional `description`,
+`content`, and `parent_id` as an exact `manual_id` or `null` for the top
+level); `edit` applies an ordered non-empty list of exact-once `{old_string,
+new_string}` replacements atomically in a single SQLite `IMMEDIATE`
+transaction; `replace` replaces the full body (for full rewrites or
+initializing an empty Manual); `update_meta` updates `name`, `description`,
+and/or `parent_id` without touching the body; and `trash` moves a Manual into
+the trash. Both `edit` and `replace` require `expected_sha256` matching the
+full 64-character lowercase hex SHA-256 of the current body (`content_sha256`,
+computed on demand and delivered in both `load_manual` injections and
+`write_manual` results). Trashing hides the Manual and its subtree from every
+Manual tool (a hidden Manual no longer resolves, so `load_manual` refuses it)
+while `GET /api/manuals` still returns the row, so the Manuals page shows each
+trashed root under Trash. `POST /api/manuals/{id}/restore` clears the marker
+and the row returns to its original place. Built-in read-only common manuals
+cannot be written, and a hidden Manual cannot be written until it is restored.
 
 A Manual its owner **locked** on the Manuals page refuses every
-`write_manual` change — title, Use When description, body, parent, and `TRASH`
-alike — and answers with the lock and the way around it: the child Manuals
-stay writable, both an existing one and a new one created with `parent_id` set
-to the locked id. The lock exists so a hand-written manual keeps its own words
+`write_manual` action (`edit`, `replace`, `update_meta`, and `trash`) and
+answers with the lock and the way around it: the child Manuals stay writable,
+both an existing one and a new one created with `action: "create"` and
+`parent_id` set to the locked id. The lock exists so a hand-written manual keeps its own words
 while Threads keep extending it underneath; it belongs to the owner, so nothing
 the model sends can set or clear it. The flag is `contexts.locked`, a read
 carries it as `locked`, and an owner's `PATCH /api/manuals/{id}` sets or clears

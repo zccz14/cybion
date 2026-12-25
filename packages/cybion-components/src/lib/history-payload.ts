@@ -512,7 +512,13 @@ export function cybionToolFunctionCall(payload: unknown): CybionToolFunctionCall
       const name = nonEmptyString(args.name)
       return manualId === null && name === null
         ? null
-        : { tool: "write_manual", manualId, trashed: args.parent_id === "TRASH", name, parentId: nonEmptyString(args.parent_id) }
+        : {
+            tool: "write_manual",
+            manualId,
+            trashed: args.action === "trash" || args.parent_id === "TRASH",
+            name,
+            parentId: nonEmptyString(args.parent_id),
+          }
     }
     case "add_notes": {
       const items = Array.isArray(args.items) ? args.items : []

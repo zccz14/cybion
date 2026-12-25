@@ -121,15 +121,15 @@ the first authenticated browser session initializes that key atomically.
   `load_manual` resolves it after local Manuals, and Configuration → Manuals
   renders it from `GET /api/common-manuals?lang=` in the UI language. The
   controller never stores or mutates it; content changes ship with releases.
-- Threads create and edit the user's Manuals through `write_manual`: title,
-  Use When description, body, and parent — an exact `manual_id`, `null` for
-  the top level, or the literal `TRASH` to move the Manual into a trash.
-  Omitting `manual_id` creates a new Manual (a `name` is required) at the
-  top level or under `parent_id`, and a blank `manual_id` or `parent_id` —
-  `null` or the empty string — counts as omitted; a trashed Manual and its subtree leave
-  every Manual tool, while the Manuals page still shows it under Trash and
-  restores it to its original place. A Manual its owner locked refuses every
-  `write_manual` change and answers with its child Manuals, which stay
+- Threads manage the user's local Manuals through `write_manual` with 5 explicit
+  actions: `create`, `edit` (atomic exact-once partial replacements), `replace`
+  (explicit full body replacement), `update_meta` (title, Use When description,
+  and parent), and `trash`. Both `edit` and `replace` require a full 64-char
+  hex `expected_sha256` CAS check matching `content_sha256` from `load_manual`
+  or the previous `write_manual` response. A trashed Manual and its subtree
+  leave every Manual tool, while the Manuals page still shows it under Trash
+  and restores it to its original place. A Manual its owner locked refuses
+  every `write_manual` change and answers with its child Manuals, which stay
   writable — so a hand-written manual cannot be rewritten by a Thread.
 - **Sticky notes** are the third kind of Context beside the Manual and the
   Archive: short items owned by one user, each belonging to exactly one Thread

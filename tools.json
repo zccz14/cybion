@@ -23,7 +23,7 @@
     {
       "type": "function",
       "name": "load_manual",
-      "description": "Bind a Manual to this Thread so the Controller keeps it loaded. The full Manual JSON arrives in a developer message right after this call, and the Controller delivers a newer copy by itself whenever the Manual changes or a compaction replaces the history, so the Thread never opens it again to stay current. The copy already carries the Manual, its Use When description, its body, and its direct children. Use it for material the Thread must keep working from across manual windows; list_manuals stays the way to find what exists. Resolves local Manuals first, then the built-in read-only common manuals. A Thread holds 12 loaded Manuals by default; its own setting or the account default may allow more or fewer, and a load past the cap is refused with the count and the cap — unload_manual releases one.",
+      "description": "Bind a Manual to this Thread so the Controller keeps it loaded. The full Manual JSON arrives in a developer message right after this call, and the Controller delivers a newer copy by itself whenever the Manual changes or a compaction replaces the history, so the Thread never opens it again to stay current. The copy already carries the Manual, its Use When description, its body, its content_sha256, and its direct children. Use it for material the Thread must keep working from across manual windows; list_manuals stays the way to find what exists. Resolves local Manuals first, then the built-in read-only common manuals. A Thread holds 12 loaded Manuals by default; its own setting or the account default may allow more or fewer, and a load past the cap is refused with the count and the cap — unload_manual releases one.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -59,34 +59,75 @@
     {
       "type": "function",
       "name": "write_manual",
-      "description": "Create or edit one of the user's local Manuals from the controller — title, Use When description, body, and parent. Omit manual_id — or send null or an empty string, which count as omitted — to create a new Manual: name is required and it starts at the top level or under parent_id. Pass manual_id to edit that Manual; omitted fields keep their current values, and parent_id takes an exact manual_id, null for the top level, or the special value \"TRASH\" to move the Manual into the trash (updates only). A trashed Manual disappears from every Manual tool, while the user still sees it in the Manuals page and can restore it. Returns the Manual metadata. Built-in read-only common manuals cannot be written, and a Manual hidden by the trash cannot be written until it is restored. A Manual its owner locked refuses every write_manual change — title, Use When description, body, parent, and TRASH — and answers with its child Manuals, which stay writable.",
+      "description": "Manage the user's local Manuals through 5 explicit actions: `create` creates a new Manual; `edit` applies exact-once partial replacements to the body (preferred for routine edits — saves output tokens and prevents blind overwrites); `replace` replaces the full body (use only for full rewrites or initializing an empty Manual); `update_meta` updates title, Use When description, or parent without touching the body; `trash` moves a Manual into the trash where the user can still see and restore it. Both `edit` and `replace` require `expected_sha256` matching the full 64-character lowercase hex `content_sha256` from the loaded Manual JSON or the previous `write_manual` response. Every successful call returns the Manual metadata with its current `content_sha256`. Built-in read-only common manuals cannot be written, trashed Manuals cannot be written until restored, and a Manual its owner locked refuses every write_manual change and answers with its child Manuals, which stay writable.",
       "parameters": {
         "type": "object",
         "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "edit",
+              "replace",
+              "update_meta",
+              "trash"
+            ],
+            "description": "Explicit operation to perform: `create`, `edit`, `replace`, `update_meta`, or `trash`."
+          },
           "manual_id": {
             "type": "string",
-            "description": "Omit (or pass null or an empty string — all three count as omitted, so a caller that fills every property still creates) to create a new Manual; pass the exact id of an existing local Manual to edit it, from list_manuals or from the children of a Manual this Thread has loaded."
+            "description": "Exact id of an existing local Manual (from list_manuals or from children inside a loaded Manual's JSON). Required for `edit`, `replace`, `update_meta`, and `trash`; must be omitted for `create`."
+          },
+          "expected_sha256": {
+            "type": "string",
+            "description": "Full 64-character lowercase hex SHA-256 of the current body (`content_sha256` from the loaded Manual JSON or previous write_manual result; prefixes are rejected). Required for `edit` and `replace`."
+          },
+          "edits": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "old_string": {
+                  "type": "string",
+                  "description": "Non-empty exact substring that must appear exactly once in the current body at this step."
+                },
+                "new_string": {
+                  "type": "string",
+                  "description": "Replacement text for `old_string`."
+                }
+              },
+              "required": [
+                "old_string",
+                "new_string"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Ordered non-empty list of exact-once body replacements applied atomically. Required for `edit`."
           },
           "name": {
             "type": "string",
-            "description": "Title, 1-160 characters. Required when creating; omit to keep the current title when editing."
+            "description": "Title, 1-160 characters. Required for `create`; optional for `update_meta`."
           },
           "description": {
             "type": "string",
-            "description": "Use When description — the condition for when this Manual should be read (up to 10,000 characters). Omit to keep the current description, or for an empty one when creating."
+            "description": "Use When description — the condition for when this Manual should be read (up to 10,000 characters). Optional for `create` (defaults to empty) and `update_meta`."
           },
           "content": {
             "type": "string",
-            "description": "Markdown body (up to 200,000 characters). Omit to keep the current body, or for an empty one when creating."
+            "description": "Full Markdown body (up to 200,000 characters). Required for `replace`; optional for `create` (defaults to empty)."
           },
           "parent_id": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Parent: an exact manual_id to become a child of that Manual, null for the top level, or \"TRASH\" to move the Manual into the trash where the user can still see and restore it (updates only). Omit (or pass an empty string) to keep the current parent, or to create at the top level."
+            "description": "Parent Manual: an exact `manual_id` to place under that Manual, or `null` for the top level. Optional for `create` (defaults to top level) and `update_meta` (omit to keep current parent)."
           }
         },
+        "required": [
+          "action"
+        ],
         "additionalProperties": false
       }
     },
