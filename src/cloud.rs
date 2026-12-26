@@ -48,6 +48,7 @@ mod norm;
 mod notes;
 mod objects;
 mod recovery;
+mod reflex_runtime;
 mod request_tail;
 mod route_performance;
 mod run_phase;
@@ -238,6 +239,9 @@ struct AppState {
     /// Behind a lock because an administrator can rotate the pair in place.
     thread_tokens: Arc<Mutex<thread_tokens::Issuer>>,
     voice: Arc<voice::DeskHub>,
+    /// Non-blocking conditioned reflex runtime (`zccz14/reflex`) running per-Thread
+    /// `AsyncReflexWorker` instances off the async request path.
+    reflex: Arc<reflex_runtime::ReflexHub>,
     /// Process-local notification whenever a Thread leaves `running` or sets
     /// `blocked=1`, waking `wait_for_thread` callers without polling SQLite.
     thread_events: tokio::sync::broadcast::Sender<(String, String)>,
@@ -501,6 +505,7 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
     let thread_tokens = Arc::new(Mutex::new(thread_tokens::Issuer::load_or_create(
         &admin_db_path,
     )?));
+    let reflex = Arc::new(reflex_runtime::ReflexHub::new(&data_dir));
     let state = AppState {
         data_dir: Arc::new(data_dir),
         admin_db_path: Arc::new(admin_db_path.clone()),
@@ -526,6 +531,7 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
         sql_performance,
         thread_tokens,
         voice: Arc::new(voice::DeskHub::new()),
+        reflex,
         thread_events: tokio::sync::broadcast::channel(1024).0,
     };
     tracing::info!(%address, "Cybion Cloud listening");
@@ -1517,6 +1523,7 @@ fn app(state: AppState) -> Router {
             post(voice_session::thread_interrupt),
         )
         .route("/api/insights", get(insights))
+        .route("/api/reflex/audit", get(reflex_audit))
         .route("/api/objects/{id}", get(read_audio_object))
         .route("/api/history", get(history::list))
         .route("/api/history/{id}", get(history::read))
@@ -6324,6 +6331,25 @@ async fn system_resources(
     monitor.sample().map(Json).map_err(ApiError::internal)
 }
 
+#[derive(Debug, Deserialize)]
+struct ReflexAuditQuery {
+    window: Option<String>,
+}
+
+async fn reflex_audit(
+    State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<Caller>,
+    Query(query): Query<ReflexAuditQuery>,
+) -> Result<Json<reflex_runtime::ReflexAuditResponse>, ApiError> {
+    let window = query.window.unwrap_or_else(|| "30d".to_owned());
+    let reflex = Arc::clone(&state.reflex);
+    let report = user_db(&state, &identity.user, true, move |connection| {
+        reflex.audit_user_db(connection, &window)
+    })
+    .await?;
+    Ok(Json(report))
+}
+
 async fn insights(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<Caller>,
@@ -9610,9 +9636,19 @@ async fn request_agent(
         let nudge = continuation_nudge.clone();
         let mut manual = user_db(state, user, false, {
             let id = thread.id.clone();
+            let user_id = user.id.clone();
             let data_dir = state.data_dir.clone();
+            let reflex = Arc::clone(&state.reflex);
             move |c| {
-                recovery::current_context(c, &data_dir, &id, source_record_idx, nudge.as_deref())
+                recovery::current_context_with_reflex(
+                    c,
+                    &data_dir,
+                    &user_id,
+                    &id,
+                    source_record_idx,
+                    nudge.as_deref(),
+                    Some(&reflex),
+                )
             }
         })
         .await
@@ -9882,9 +9918,24 @@ async fn append_response_output_items(
             ids.push(record);
         }
         transaction.commit()?;
-        Ok(ids)
+        Ok((ids, superseded))
     })
     .await?;
+    let (ids, superseded) = ids;
+    if !superseded {
+        for (record_id, item) in ids.iter().zip(output.iter()) {
+            if let Ok(payload) = serde_json::to_value(item) {
+                state.reflex.notify_record(
+                    &user.id,
+                    &thread.id,
+                    *record_id,
+                    "response_output",
+                    &payload,
+                    created_at,
+                );
+            }
+        }
+    }
     worker_sharing::dispatch_committed(state, user, ids.clone()).await?;
     Ok(ids)
 }
@@ -9899,16 +9950,16 @@ async fn append_tool_output_item(
     let payload = item.clone();
     let thread_id = thread.id.clone();
     let created_at = now();
-    user_db(state, user, false, move |connection| {
+    let (id, superseded) = user_db(state, user, false, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let call=payload.get("call_id").and_then(Value::as_str);
         let shared: Option<(String,String)> = transaction.query_row("SELECT worker_owner_user_id,worker_call_id FROM history_records WHERE thread_id=? AND worker_input_id=? AND worker_owner_user_id IS NOT NULL AND worker_owner_user_id<>'' AND worker_output_phase IS NULL AND json_extract(payload,'$.call_id')=? LIMIT 1",params![thread_id,input_record_id,call],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((owner,id))=&shared {
             let existing:Option<i64>=transaction.query_row("SELECT id FROM history_records WHERE worker_owner_user_id=? AND worker_call_id=? AND worker_output_phase='primary'",params![owner,id],|r|r.get(0)).optional()?;
-            if let Some(id)=existing {return Ok(id);}
+            if let Some(id)=existing {return Ok((id, true));}
         }
         let existing:Option<i64>=transaction.query_row("SELECT output_record_id FROM worker_calls WHERE caller_user_id IS NULL AND thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NOT NULL",params![thread_id,input_record_id,call],|r|r.get(0)).optional()?;
-        if let Some(id)=existing {return Ok(id);}
+        if let Some(id)=existing {return Ok((id, true));}
         let superseded = request_superseded(&transaction, &thread_id, input_record_id)?;
         let kind = if superseded {
             "activity"
@@ -9929,9 +9980,15 @@ async fn append_tool_output_item(
         }
         transaction.execute("UPDATE worker_calls SET output_record_id=? WHERE caller_user_id IS NULL AND thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NULL",params![id,thread_id,input_record_id,call])?;
         transaction.commit()?;
-        Ok(id)
+        Ok((id, superseded))
     })
-    .await
+    .await?;
+    if !superseded {
+        state
+            .reflex
+            .notify_record(&user.id, &thread.id, id, "tool_output", item, created_at);
+    }
+    Ok(id)
 }
 
 /// Appends one intercepted image generation outcome in a single transaction:
@@ -13866,6 +13923,9 @@ mod thread_token_tests;
 mod continuation_tests;
 
 #[cfg(test)]
+#[path = "cloud_reflex_tests.rs"]
+mod reflex_tests;
+#[cfg(test)]
 #[path = "cloud_request_tail_tests.rs"]
 mod request_tail_tests;
 
@@ -13958,6 +14018,7 @@ mod tests {
         let thread_tokens = Arc::new(Mutex::new(
             thread_tokens::Issuer::load_or_create(&admin_db_path).unwrap(),
         ));
+        let reflex = Arc::new(reflex_runtime::ReflexHub::new(&data_dir));
         (
             root,
             AppState {
@@ -13986,6 +14047,7 @@ mod tests {
                 stats: stats::Patrol::new(),
                 thread_tokens,
                 voice: Arc::new(voice::DeskHub::new()),
+                reflex,
                 thread_events: tokio::sync::broadcast::channel(1024).0,
             },
         )

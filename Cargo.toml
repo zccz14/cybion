@@ -23,6 +23,7 @@ chrono = { version = "0.4.41", features = ["serde"] }
 directories = "6.0.0"
 fractional_index = "2"
 rand = "0.8.5"
+reflex = { git = "https://github.com/zccz14/reflex", rev = "131fd1e" }
 futures-util = { version = "0.3.31", features = ["sink"] }
 hex = "0.4"
 mimalloc = { version = "0.1.52", default-features = false }

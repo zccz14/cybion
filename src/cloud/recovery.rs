@@ -97,12 +97,25 @@ pub(super) async fn ensure_thread_loop(
 /// `nudge` is the runtime instruction that hands an unfinished turn back to the
 /// model. It is frozen into the request tail rather than pushed onto the items
 /// afterwards, so the compiled request stays a pure function of its records.
+#[cfg(test)]
 pub(super) fn current_context(
     c: &mut Connection,
     data_dir: &Path,
     thread: &str,
     input: i64,
     nudge: Option<&str>,
+) -> Result<CompiledThreadContext, ApiError> {
+    current_context_with_reflex(c, data_dir, "", thread, input, nudge, None)
+}
+
+pub(super) fn current_context_with_reflex(
+    c: &mut Connection,
+    data_dir: &Path,
+    user_id: &str,
+    thread: &str,
+    input: i64,
+    nudge: Option<&str>,
+    reflex: Option<&reflex_runtime::ReflexHub>,
 ) -> Result<CompiledThreadContext, ApiError> {
     // INVARIANT: every inference attempt compiles here, and a Thread can start
     // replaying with another (upstream, model) pair mid-run, so the barrier is
@@ -116,16 +129,42 @@ pub(super) fn current_context(
     }
     let tail = latest_protocol_record_id(&tx, thread)?;
     // Deliver every loaded Manual before the request compiles, so the copies
-    // belong to the range this request replays rather than the next one.
-    // Deliver every loaded Manual before the request compiles, so the copies
     // belong to the range this request replays rather than the next one. The
     // frozen tail below lands after them and ends the range.
     let tail = manual_loads::append_injections(&tx, thread, tail)?.unwrap_or(tail);
+    // Non-blocking Reflex poll at turn boundary: record causal feedback
+    // (`delivered` / `shadow_withheld` / `dropped_stale`) inside the same
+    // transaction and inject delivered hints into the append-only tail.
+    let reflex_decision = reflex.and_then(|hub| hub.prepare_for_request(&tx, user_id, thread));
+    let mut persisted_feedback_id = None;
+    if let (Some(hub), Some(decision)) = (reflex, reflex_decision.as_ref())
+        && !decision.feedback.is_empty()
+    {
+        match reflex_runtime::persist_feedback(
+            &tx,
+            thread,
+            hub.pack_id(),
+            hub.pack_hash(),
+            &decision.feedback,
+        ) {
+            Ok(last_id) => persisted_feedback_id = last_id,
+            Err(error) => {
+                tracing::warn!(error = %error.message, "could not persist reflex feedback");
+            }
+        }
+    }
+    let delivered_hint = reflex_decision
+        .as_ref()
+        .and_then(|decision| decision.delivered_hint.as_ref());
     // Freeze the request tail last, so it is the record the model reads last and
     // the compiled range stays a pure function of its records.
-    let tail = request_tail::append(&tx, thread, nudge)?.unwrap_or(tail);
+    let tail =
+        request_tail::append_with_reflex(&tx, thread, nudge, delivered_hint)?.unwrap_or(tail);
     let manual = compile_thread_context(&tx, data_dir, thread, tail)?;
     tx.commit()?;
+    if let (Some(hub), Some(last_id)) = (reflex, persisted_feedback_id) {
+        hub.advance_last_record_id(user_id, thread, last_id);
+    }
     Ok(manual)
 }
 

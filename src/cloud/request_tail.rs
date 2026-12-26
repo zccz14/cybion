@@ -710,10 +710,20 @@ fn read_stream_retry(
 /// Freezes this request's tail and returns the record id. Called inside the
 /// transaction that compiles the request, after the Manual copies, so the tail
 /// is the last record of the range the model reads.
+#[cfg(test)]
 pub(super) fn append(
     connection: &Connection,
     thread_id: &str,
     nudge: Option<&str>,
+) -> Result<Option<i64>, ApiError> {
+    append_with_reflex(connection, thread_id, nudge, None)
+}
+
+pub(super) fn append_with_reflex(
+    connection: &Connection,
+    thread_id: &str,
+    nudge: Option<&str>,
+    reflex_hint: Option<&::reflex::protocol::Hint>,
 ) -> Result<Option<i64>, ApiError> {
     let open_notes = notes::open_notes(connection, thread_id)?;
     let open_note_ids: Vec<String> = open_notes.iter().map(|(id, _)| id.clone()).collect();
@@ -765,6 +775,12 @@ pub(super) fn append(
         }
         text.push_str(&retry.notice());
     }
+    if let Some(hint) = reflex_hint {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&reflex_runtime::format_hint_block(hint));
+    }
     if let Some(nudge) = nudge {
         // The nudge closes the tail: the most recent instruction in the request
         // is "the Thread is not done", while the user's message stays the goal.
@@ -777,6 +793,13 @@ pub(super) fn append(
         return Ok(None);
     }
     let role = TAIL_ROLE;
+    let reflex_meta = reflex_hint.map(|hint| {
+        json!({
+            "hint_id": hint.hint_id,
+            "reflex_id": hint.reflex_id,
+            "based_on_seq": hint.based_on_seq,
+        })
+    });
     let payload = json!({
         "type": TYPE,
         "text": text,
@@ -784,6 +807,7 @@ pub(super) fn append(
         "role": role,
         "notes_full": show_full_notes,
         "open_note_ids": open_note_ids,
+        "reflex": reflex_meta,
     });
     // A tail that cannot be written must not cost the request: the model simply
     // reads a request without it, exactly as before this feature existed.
