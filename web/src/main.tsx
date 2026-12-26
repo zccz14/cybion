@@ -51,6 +51,7 @@ import {
   KeyRoundIcon,
   LayersIcon,
   LogsIcon,
+  ZapIcon,
   MailIcon,
   MailOpenIcon,
   MessagesSquareIcon,
@@ -112,6 +113,7 @@ import { sharedThreadReturnHash } from "@/lib/thread-sharing"
 import { RoutePerformance } from "@/components/route-performance"
 import { SqlPerformance } from "@/components/sql-performance"
 import { WorkerAudit } from "@/components/worker-audit"
+import { ReflexAudit } from "@/components/reflex-audit"
 import { WorkerConnections } from "@/components/worker-connections"
 import { UltimateMachines } from "@/components/ultimate-machines"
 import { VoiceDeskHeaderControl, VoiceDeskProvider, useOptionalGlobalVoiceDesk } from "@/components/voice-desk"
@@ -467,6 +469,8 @@ const copy = {
     auditCacheRateDescription: "Cached input tokens ÷ input tokens. — when usage is unavailable or input is zero.",
     auditEmpty: "No reasoning requests yet.",
     workerAudit: "Worker call audit",
+    reflexAudit: "Reflex audit",
+    reflexAuditDescription: "Zero-LLM conditioned reflexes with deterministic Shadow Holdout RCT causal P&L across your Threads.",
     routePerformance: "Interface performance",
     routePerformanceDescription: "Requests, latency percentiles and outcomes per API route, measured while serving from the shared database. Only an administrator reads this page, because it covers every account's traffic without naming a caller.",
     sqlPerformance: "SQL performance",
@@ -768,6 +772,8 @@ const copy = {
     auditCacheRateDescription: "缓存输入 Token ÷ 输入 Token。用量尚未上报或输入为零时显示 —。",
     auditEmpty: "尚无推理请求。",
     workerAudit: "Worker 调用审计",
+    reflexAudit: "条件反射审计",
+    reflexAuditDescription: "零 LLM 条件反射在各 Thread 上的实时阴影对照（Shadow Holdout RCT）因果损益与规则裁决。",
     routePerformance: "接口性能",
     routePerformanceDescription: "按接口路由统计请求量、延迟分位与结果，数据来自公共数据库。这个页面覆盖所有账号的流量且不标注调用者，因此仅管理员可见。",
     sqlPerformance: "SQL 性能",
@@ -1225,6 +1231,7 @@ function WorkspaceShell({
     { to: "/insights", label: t("usageStats"), icon: ChartColumnIcon },
     { to: "/reasoning-audit", label: t("audit"), icon: FileSearchIcon },
     { to: "/worker-audit", label: t("workerAudit"), icon: LogsIcon },
+    { to: "/reflex", label: t("reflexAudit"), icon: ZapIcon },
   ]
   // Both performance pages read every account's traffic, so they are
   // administrator pages by the same gate that hides the group itself.
@@ -1296,6 +1303,7 @@ function WorkspaceShell({
             <Route path="/insights" element={<InsightsPage sdk={sdk} />} />
             <Route path="/reasoning-audit" element={<ReasoningAuditPage sdk={sdk} />} />
             <Route path="/worker-audit" element={<WorkerAuditPage sdk={sdk} />} />
+            <Route path="/reflex" element={<ReflexAuditPage sdk={sdk} />} />
             <Route path="/route-performance" element={<RoutePerformancePage sdk={sdk} isAdmin={isAdmin} />} />
             <Route path="/sql-performance" element={<SqlPerformancePage sdk={sdk} isAdmin={isAdmin} />} />
             <Route path="/archive" element={<HistoryPage sdk={sdk} />} />
@@ -1327,6 +1335,7 @@ function pageTitle(pathname: string, t: (key: CopyKey) => string) {
   if (pathname.startsWith("/insights")) return t("usageStats")
   if (pathname.startsWith("/reasoning-audit")) return t("audit")
   if (pathname.startsWith("/worker-audit")) return t("workerAudit")
+  if (pathname.startsWith("/reflex")) return t("reflexAudit")
   if (pathname.startsWith("/route-performance")) return t("routePerformance")
   if (pathname.startsWith("/sql-performance")) return t("sqlPerformance")
   if (pathname.startsWith("/archive")) return t("history")
@@ -2602,6 +2611,11 @@ function usageLabel(item: ReasoningAudit) {
 function WorkerAuditPage({ sdk }: { sdk: AuthMiniApi }) {
   const { t, language } = useUi()
   return <Page title={t("workerAudit")} description={t("workerAuditDescription")}><WorkerAudit language={language} sessionId={sdk.session.getState().sessionId} request={(path, init) => api(sdk, path, init)} /></Page>
+}
+
+function ReflexAuditPage({ sdk }: { sdk: AuthMiniApi }) {
+  const { t, language } = useUi()
+  return <Page title={t("reflexAudit")} description={t("reflexAuditDescription")}><ReflexAudit language={language} sessionId={sdk.session.getState().sessionId} request={(path, init) => api(sdk, path, init)} /></Page>
 }
 
 function RoutePerformancePage({ sdk, isAdmin }: { sdk: AuthMiniApi; isAdmin: boolean }) {
