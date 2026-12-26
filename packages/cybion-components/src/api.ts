@@ -167,8 +167,12 @@ export class CybionThreadClient {
   }
 
   /** One page of the transcript, oldest first. The wire field is `has_older`. */
-  async historyWindow(id: string, before?: number): Promise<HistoryWindow> {
-    const query = before === undefined ? "" : `?before=${before}`
+  async historyWindow(id: string, before?: number, record?: number): Promise<HistoryWindow> {
+    const params = new URLSearchParams()
+    if (before !== undefined) params.set("before", String(before))
+    if (record !== undefined) params.set("record", String(record))
+    const qs = params.toString()
+    const query = qs ? `?${qs}` : ""
     const page = await this.request<{ records: HistoryRecord[]; has_older: boolean }>(`/api/threads/${encodeURIComponent(id)}/history/window${query}`)
     return { records: page.records, hasOlder: page.has_older }
   }

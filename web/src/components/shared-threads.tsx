@@ -64,8 +64,12 @@ function SharedThreadReader({ language, sessionId, userId, ownerId, threadId, re
     return {
       scope,
       read: async () => summarize(await request<SharedThread>(path)),
-      historyWindow: async (before?: number) => {
-        const page = await request<{ records: HistoryRecord[]; has_older: boolean }>(`${path}/history/window${before === undefined ? "" : `?before=${before}`}`)
+      historyWindow: async (before?: number, record?: number) => {
+        const params = new URLSearchParams()
+        if (before !== undefined) params.set("before", String(before))
+        if (record !== undefined) params.set("record", String(record))
+        const qs = params.toString()
+        const page = await request<{ records: HistoryRecord[]; has_older: boolean }>(`${path}/history/window${qs ? `?${qs}` : ""}`)
         return { records: page.records, hasOlder: page.has_older }
       },
       history: (after: number) => request<HistoryRecord[]>(`${path}/history?after=${after}`),

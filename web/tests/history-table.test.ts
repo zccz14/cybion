@@ -39,9 +39,36 @@ test("history table renders database fields and server pagination without transf
       assert.ok(html.indexOf(">History inspection</span>") < html.indexOf(">thread-raw-id</code>"))
       assert.match(html, /aria-expanded="false"/)
       assert.ok(html.includes(language === "en" ? "21–21 of 21 rows" : "第 21–21 条，共 21 条"))
-      assert.match(html, /href="\/threads\/thread-raw-id"/)
+      assert.match(html, /href="\/threads\/thread-raw-id\?record=580"/)
       assert.ok(html.includes(language === "en" ? "Open thread: History inspection" : "打开线程: History inspection"))
     }
+  } finally {
+    client.clear()
+    await server.close()
+  }
+})
+
+test("history table auto-expands when /archive?id=<id> matches a single record", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  try {
+    const { HistoryTable } = await server.ssrLoadModule("/src/components/history-table.tsx")
+    client.setQueryData(["history-table", "id=580"], {
+      items: [{ id: 580, thread_id: "thread-raw-id", thread_title: "Reflex thread", kind: "activity", payload: '{"type":"reflex_feedback"}', created_at: 1789373448, payload_truncated: false }],
+      total: 1, page: 1, page_size: 20, sort: "id", direction: "desc",
+    })
+    client.setQueryData(["history-table-record", 580], {
+      id: 580, thread_id: "thread-raw-id", kind: "activity", payload: '{"type":"reflex_feedback","reflex_id":"github-403-use-gh"}', created_at: 1789373448,
+    })
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(MemoryRouter, { initialEntries: ["/archive?id=580"] },
+        createElement(HistoryTable, { language: "zh", request: () => { throw new Error("cached in test") } }),
+      ),
+    ))
+    assert.match(html, /aria-expanded="true"/)
+    assert.match(html, /id="history-detail-580"/)
+    assert.ok(html.includes("github-403-use-gh"))
+    assert.match(html, /href="\/threads\/thread-raw-id\?record=580"/)
   } finally {
     client.clear()
     await server.close()

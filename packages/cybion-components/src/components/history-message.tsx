@@ -1,5 +1,5 @@
 import { memo } from "react"
-import { ActivityIcon, ChevronDownIcon, CircleAlertIcon, SparklesIcon, TerminalSquareIcon } from "lucide-react"
+import { ActivityIcon, ChevronDownIcon, CircleAlertIcon, SparklesIcon, TerminalSquareIcon, ZapIcon } from "lucide-react"
 
 import { Markdown } from "@zccz14/ux"
 
@@ -243,6 +243,37 @@ export const HistoryMessage = memo(function HistoryMessage({ language, record, w
 
   if (record.kind === "checkpoint") {
     return <CheckpointMessage language={language} record={record} />
+  }
+
+  if (record.kind === "activity" && payload?.type === "reflex_feedback") {
+    const reflexId = typeof payload.reflex_id === "string" ? payload.reflex_id : ""
+    const status = typeof payload.status === "string" ? payload.status : ""
+    const prompt = typeof payload.prompt === "string" ? payload.prompt : ""
+    const basedOn = typeof payload.based_on_seq === "number" ? payload.based_on_seq : null
+    const currentSeq = typeof payload.current_seq === "number" ? payload.current_seq : null
+    const statusLabel = status === "delivered"
+      ? t("reflexDelivered")
+      : status === "shadow_withheld"
+        ? t("reflexShadow")
+        : t("reflexStale")
+    const statusVariant = status === "delivered" ? "default" : status === "shadow_withheld" ? "secondary" : "outline"
+    return <div data-slot="reflex-feedback-message" className="relative flex items-start gap-3 rounded-xl border border-border/80 bg-card/80 px-3 py-2.5">
+      <div aria-hidden="true" className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground ring-1 ring-border">
+        <ZapIcon className="size-4" />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="text-sm font-medium">{t("reflexFeedback")}</span>
+          {reflexId && <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[0.7rem]">{reflexId}</code>}
+          <Badge variant={statusVariant} className="h-5 px-1.5 text-[0.68rem]">{statusLabel}</Badge>
+          {basedOn !== null && currentSeq !== null && <span className="font-mono text-xs tabular-nums text-muted-foreground">seq {basedOn} → {currentSeq}</span>}
+          <span className="font-mono text-xs tabular-nums text-muted-foreground">#{record.id}</span>
+          <time className="text-xs text-muted-foreground">{time}</time>
+        </div>
+        {prompt && <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-5">{prompt}</p>}
+        <PayloadDetails language={language} record={record} label={t("recordPayload")} />
+      </div>
+    </div>
   }
 
   if (typeof payload?.type === "string" && (payload.type !== "message" || !text.trim())) {

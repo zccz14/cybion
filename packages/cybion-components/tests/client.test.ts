@@ -36,6 +36,8 @@ describe("CybionThreadClient", () => {
     const client = new CybionThreadClient({ baseUrl: "https://cybion.example", getToken: () => "jwt", fetch })
     await expect(client.historyWindow("t1", 9)).resolves.toEqual({ records: [{ id: 7 }], hasOlder: true })
     expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("https://cybion.example/api/threads/t1/history/window?before=9")
+    await client.historyWindow("t1", 9, 3)
+    expect((fetch.mock.calls[1] as unknown as [string])[0]).toBe("https://cybion.example/api/threads/t1/history/window?before=9&record=3")
   })
 
   it("asks for history newer than the newest loaded record", async () => {

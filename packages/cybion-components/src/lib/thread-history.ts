@@ -300,3 +300,17 @@ export function formatThreadProcessDuration(durationSeconds: number, language: "
     ? `运行了 ${hours} 小时 ${minutes} 分钟 ${seconds} 秒`
     : `Ran for ${hours}h ${minutes}m ${seconds}s`
 }
+
+export function threadHistoryEntryContainsRecord(entry: ThreadHistoryEntry, recordId: number): boolean {
+  if (entry.type === "message") return entry.record.id === recordId
+  return entry.records.some((record) => record.id === recordId)
+}
+
+export function findThreadHistoryEntryKey(
+  records: readonly HistoryRecord[],
+  minimal: boolean,
+  recordId: number,
+): string | null {
+  const entries = minimal ? groupThreadHistoryMinimal(records) : groupThreadHistory(records)
+  return entries.find((entry) => threadHistoryEntryContainsRecord(entry, recordId))?.key ?? null
+}

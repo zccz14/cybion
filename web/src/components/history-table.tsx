@@ -165,7 +165,7 @@ export function HistoryTable({ language, request }: { language: Language; reques
         </TableRow></TableHeader>
         <TableBody>
           {query.isPending && Array.from({ length: 5 }, (_, i) => <TableRow key={i}><TableCell colSpan={6}><Skeleton className="h-9 w-full" /><span className="sr-only">{t.loading}</span></TableCell></TableRow>)}
-          {data?.items.map((record) => <RecordRows key={`${queryString}:${record.id}`} record={record} language={language} request={request} />)}
+          {data?.items.map((record) => <RecordRows key={`${queryString}:${record.id}`} record={record} language={language} request={request} defaultExpanded={data.items.length === 1 && requestParams.get("id") === String(record.id)} />)}
           {data?.items.length === 0 && <TableRow><TableCell colSpan={6} className="h-36 whitespace-normal text-center"><p className="font-medium">{t.empty}</p><p className="mt-1 text-sm text-muted-foreground">{t.emptyHint}</p>{hasFilters && <Button variant="link" onClick={clearFilters}>{t.reset}</Button>}</TableCell></TableRow>}
         </TableBody>
       </Table>
@@ -185,15 +185,15 @@ export function HistoryTable({ language, request }: { language: Language; reques
   </section>
 }
 
-function RecordRows({ record, language, request }: { record: Preview; language: Language; request: Request }) {
+function RecordRows({ record, language, request, defaultExpanded = false }: { record: Preview; language: Language; request: Request; defaultExpanded?: boolean }) {
   const t = copy[language]
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(defaultExpanded)
   return <Fragment>
     <TableRow>
       <TableCell><Button size="icon-sm" variant="ghost" aria-label={`${expanded ? t.collapse : t.expand} #${record.id}`} aria-expanded={expanded} aria-controls={`history-detail-${record.id}`} onClick={() => setExpanded(!expanded)}>{expanded ? <ChevronDownIcon /> : <ChevronRightIcon />}</Button></TableCell>
       {columns.map((column) => <TableCell key={column}>
         {column === "payload" ? <div className="w-64"><pre className="line-clamp-2 whitespace-pre-wrap break-all font-mono text-xs leading-5">{record.payload === "" ? '""' : record.payload}</pre>{record.payload_truncated && <span className="text-xs text-muted-foreground">… {t.preview}</span>}</div>
-          : column === "thread_id" ? <div className="flex max-w-80 flex-col gap-1"><span className="truncate font-medium" title={record.thread_title}>{record.thread_title}</span><div className="flex items-center gap-1"><code className="text-xs text-muted-foreground">{record.thread_id}</code><Button asChild size="icon-xs" variant="ghost"><Link to={`/threads/${encodeURIComponent(record.thread_id)}`} aria-label={`${t.openThread}: ${record.thread_title}`} title={t.openThread}><LinkIcon /></Link></Button></div></div>
+          : column === "thread_id" ? <div className="flex max-w-80 flex-col gap-1"><span className="truncate font-medium" title={record.thread_title}>{record.thread_title}</span><div className="flex items-center gap-1"><code className="text-xs text-muted-foreground">{record.thread_id}</code><Button asChild size="icon-xs" variant="ghost"><Link to={`/threads/${encodeURIComponent(record.thread_id)}?record=${record.id}`} aria-label={`${t.openThread}: ${record.thread_title}`} title={t.openThread}><LinkIcon /></Link></Button></div></div>
           : column === "created_at" ? <time dateTime={new Date(record.created_at * 1000).toISOString()} className="text-xs tabular-nums">{formattedTime(language, record.created_at)}</time>
           : <code className="text-xs tabular-nums">{record[column]}</code>}
       </TableCell>)}
