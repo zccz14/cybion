@@ -62,6 +62,7 @@ type ReflexRuleSummary = {
 }
 
 type RecentReflexEvent = {
+  record_id: number
   thread_id: string
   thread_title: string
   created_at: number
@@ -128,6 +129,9 @@ const copy = {
     colThread: "Thread",
     colStatus: "Status",
     colWatermark: "Watermark",
+    colRecord: "Record",
+    jumpConversation: "Context",
+    jumpArchive: "Raw JSON",
     activeRulesTitle: "Loaded reflex rules",
     activeRulesDesc: "Zero-LLM incremental rules running off-path on every Thread.",
     verdictKeep: "KEEP PROVEN",
@@ -181,6 +185,9 @@ const copy = {
     colThread: "线程",
     colStatus: "状态",
     colWatermark: "水位线",
+    colRecord: "定位记录",
+    jumpConversation: "对话位置",
+    jumpArchive: "原始记录",
     activeRulesTitle: "当前加载规则",
     activeRulesDesc: "零 LLM、非阻塞并行运行在每条 Thread 上的增量隐状态条件反射。",
     verdictKeep: "有效保留",
@@ -357,7 +364,7 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
             <p className="py-4 text-sm text-muted-foreground">{t.recentEmpty}</p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[46rem] text-left text-sm">
+              <table className="w-full min-w-[54rem] text-left text-sm">
                 <thead className="border-b text-xs text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2 font-medium">{t.colTime}</th>
@@ -365,18 +372,30 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                     <th className="px-3 py-2 font-medium">{t.colRule}</th>
                     <th className="px-3 py-2 font-medium">{t.colStatus}</th>
                     <th className="px-3 py-2 text-right font-medium">{t.colWatermark}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.colRecord}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {data.recent_events.map((event) => (
-                    <tr key={`${event.thread_id}-${event.hint_id}-${event.created_at}`}>
-                      <td className="whitespace-nowrap px-3 py-2 text-xs text-muted-foreground tabular-nums">{formattedTime(language, event.created_at)}</td>
-                      <td className="max-w-56 truncate px-3 py-2"><Link className="hover:underline" to={`/threads/${event.thread_id}`}>{event.thread_title || event.thread_id}</Link></td>
-                      <td className="px-3 py-2 font-mono text-xs">{event.reflex_id}</td>
-                      <td className="px-3 py-2">{statusBadge(event.status)}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-xs tabular-nums">seq {event.based_on_seq} → {event.current_seq}</td>
-                    </tr>
-                  ))}
+                  {data.recent_events.map((event) => {
+                    const threadRecordHref = `/threads/${encodeURIComponent(event.thread_id)}?record=${event.record_id}`
+                    const archiveHref = `/archive?id=${event.record_id}`
+                    return (
+                      <tr key={`${event.thread_id}-${event.record_id}-${event.hint_id}`}>
+                        <td className="whitespace-nowrap px-3 py-2 text-xs text-muted-foreground tabular-nums">{formattedTime(language, event.created_at)}</td>
+                        <td className="max-w-56 truncate px-3 py-2"><Link className="hover:underline" to={threadRecordHref}>{event.thread_title || event.thread_id}</Link></td>
+                        <td className="px-3 py-2 font-mono text-xs">{event.reflex_id}</td>
+                        <td className="px-3 py-2">{statusBadge(event.status)}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-xs tabular-nums">seq {event.based_on_seq} → {event.current_seq}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
+                          <span className="inline-flex items-center gap-2 text-xs">
+                            <Link className="font-mono underline-offset-4 hover:underline" to={threadRecordHref} title={t.jumpConversation}>#{event.record_id} · {t.jumpConversation}</Link>
+                            <span aria-hidden="true" className="text-muted-foreground">·</span>
+                            <Link className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline" to={archiveHref}>{t.jumpArchive}</Link>
+                          </span>
+                        </td>
+                      </tr>
+                    )
+                  })}
                 </tbody>
               </table>
             </div>

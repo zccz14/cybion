@@ -38,3 +38,10 @@ test("a running group renders the span up to the clock and says the run is still
     assert.ok(html.includes(language === "zh" ? "本次执行仍在往这一组里写记录" : "this run is still writing into it"))
   }
 })
+
+test("process groups open natively when defaultOpen is requested for a focused record", () => {
+  const html = renderToStaticMarkup(createElement(ThreadProcessGroup, {
+    language: "zh", count: 3, startedAt: 100, finishedAt: 120, running: false, defaultOpen: true, children: createElement("div", null, "reflex"),
+  }))
+  assert.match(html, /<details[^>]*\sopen(?:\s|=|>)/)
+})

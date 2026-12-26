@@ -7109,9 +7109,10 @@ fn load_history(
     Ok(records)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ThreadHistoryWindowQuery {
     before: Option<i64>,
+    record: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -7140,9 +7141,12 @@ async fn history_window_for(
     let data_dir = state.data_dir.clone();
     user_db(state, user, true, move |connection| {
         load_thread(connection, &id)?;
-        match query.before {
-            None => thread_history_tail(connection, &data_dir, &id),
-            Some(before) => thread_history_older_page(connection, &data_dir, &id, before),
+        match (query.record, query.before) {
+            (Some(record), before) => {
+                thread_history_for_record(connection, &data_dir, &id, record, before)
+            }
+            (None, None) => thread_history_tail(connection, &data_dir, &id),
+            (None, Some(before)) => thread_history_older_page(connection, &data_dir, &id, before),
         }
     })
     .await
@@ -7223,6 +7227,82 @@ fn thread_history_older_page(
     let mut records = Vec::new();
     for row in rows {
         records.push(row?);
+    }
+    for record in &mut records {
+        materialize_media(data_dir, &mut record.payload)?;
+    }
+    attach_audio_transcripts(connection, &mut records)?;
+    mark_screenshot_records(connection, id, &mut records)?;
+    let has_older: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND id<?)",
+        params![id, start],
+        |row| row.get(0),
+    )?;
+    Ok(ThreadHistoryWindow { records, has_older })
+}
+
+fn thread_history_for_record(
+    connection: &Connection,
+    data_dir: &Path,
+    id: &str,
+    target_record: i64,
+    before: Option<i64>,
+) -> Result<ThreadHistoryWindow, ApiError> {
+    if target_record < 1 {
+        return Err(ApiError::bad_request("record must be a positive record id"));
+    }
+    if let Some(before) = before {
+        if before < 1 {
+            return Err(ApiError::bad_request("before must be a positive record id"));
+        }
+        if target_record >= before {
+            return Err(ApiError::bad_request("record must be earlier than before"));
+        }
+    }
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND id=?)",
+        params![id, target_record],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(ApiError::not_found("history record not found in thread"));
+    }
+    // Anchor on the start of the turn containing `target_record`, or 0 when that turn
+    // is the Thread's opening turn so records before the first input load with it.
+    let target_input: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM history_records WHERE thread_id=? AND kind='input' AND id<=?",
+        params![id, target_record],
+        |row| row.get(0),
+    )?;
+    let has_earlier_input: bool = target_input > 0
+        && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history_records WHERE thread_id=? AND kind='input' AND id<?)",
+            params![id, target_input],
+            |row| row.get(0),
+        )?;
+    let start = if has_earlier_input { target_input } else { 0 };
+    let mut records = Vec::new();
+    match before {
+        Some(before) => {
+            let mut statement = connection.prepare(
+                "SELECT id,thread_id,kind,payload,created_at
+                 FROM history_records WHERE thread_id=? AND id>=? AND id<? ORDER BY id",
+            )?;
+            let rows = statement.query_map(params![id, start, before], history_from_row)?;
+            for row in rows {
+                records.push(row?);
+            }
+        }
+        None => {
+            let mut statement = connection.prepare(
+                "SELECT id,thread_id,kind,payload,created_at
+                 FROM history_records WHERE thread_id=? AND id>=? ORDER BY id",
+            )?;
+            let rows = statement.query_map(params![id, start], history_from_row)?;
+            for row in rows {
+                records.push(row?);
+            }
+        }
     }
     for record in &mut records {
         materialize_media(data_dir, &mut record.payload)?;
@@ -15395,7 +15475,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -15410,6 +15493,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(ids[7]),
+                record: None,
             },
         )
         .await
@@ -15423,6 +15507,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(ids[3]),
+                record: None,
             },
         )
         .await
@@ -15437,6 +15522,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(ids[5]),
+                record: None,
             },
         )
         .await
@@ -15448,7 +15534,10 @@ mod tests {
             &state,
             &other,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await;
         assert!(forbidden.is_err());
@@ -15513,7 +15602,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -15526,6 +15618,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(ids[123]),
+                record: None,
             },
         )
         .await
@@ -15540,6 +15633,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(ids[2]),
+                record: None,
             },
         )
         .await
@@ -15557,7 +15651,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -15583,7 +15680,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -15595,6 +15695,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(note_id),
+                record: None,
             },
         )
         .await
@@ -15632,7 +15733,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -15647,6 +15751,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(input_id),
+                record: None,
             },
         )
         .await
@@ -15679,7 +15784,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -15694,6 +15802,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(second_input_id),
+                record: None,
             },
         )
         .await
@@ -15708,10 +15817,151 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: Some(0) },
+            ThreadHistoryWindowQuery {
+                before: Some(0),
+                record: None,
+            },
         )
         .await;
         assert!(invalid_before.is_err());
+    }
+
+    #[tokio::test]
+    async fn history_window_can_jump_directly_to_any_record_in_earlier_turns() {
+        let (_root, state) = test_state();
+        let user = user_for_subject(&state, "history-window-record-jump-user").unwrap();
+        let thread = create_test_thread(&state, &user).await;
+        let other_thread = create_test_thread(&state, &user).await;
+        let (ids, other_id) = user_db(&state, &user, false, {
+            let thread_id = thread.id.clone();
+            let other_thread_id = other_thread.id.clone();
+            move |connection| {
+                let ids = vec![
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "activity",
+                        json!({"type":"context","content":"opening context"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "input",
+                        json!({"role":"user","content":"turn 1"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "activity",
+                        json!({"type":"reflex_feedback","reflex_id":"r1","status":"delivered"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "input",
+                        json!({"role":"user","content":"turn 2"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "activity",
+                        json!({"type":"reflex_feedback","reflex_id":"r2","status":"delivered"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "input",
+                        json!({"role":"user","content":"turn 3"}),
+                    ),
+                    insert_record(
+                        connection,
+                        &thread_id,
+                        "response_output",
+                        json!({"type":"message"}),
+                    ),
+                ];
+                let other_id = insert_record(
+                    connection,
+                    &other_thread_id,
+                    "input",
+                    json!({"role":"user","content":"other"}),
+                );
+                Ok((ids, other_id))
+            }
+        })
+        .await
+        .unwrap();
+
+        // Jumping from tail (`before = ids[5]`) to turn 2's reflex record (`ids[4]`) loads turn 2 whole
+        // and still reports older records exist for turn 1.
+        let turn2 = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery {
+                before: Some(ids[5]),
+                record: Some(ids[4]),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(record_ids(&turn2.records), ids[3..5].to_vec());
+        assert!(turn2.has_older);
+
+        // Jumping to turn 1's reflex record (`ids[2]`) includes opening context (`ids[0]`) and clears `has_older`.
+        let turn1 = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery {
+                before: Some(ids[5]),
+                record: Some(ids[2]),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(record_ids(&turn1.records), ids[0..5].to_vec());
+        assert!(!turn1.has_older);
+
+        // Jumping without `before` loads from the target turn through the live tail.
+        let from_turn2 = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: Some(ids[4]),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(record_ids(&from_turn2.records), ids[3..].to_vec());
+        assert!(from_turn2.has_older);
+
+        // Foreign thread record -> 404, invalid record <= 0 or record >= before -> 400.
+        let foreign = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: Some(other_id),
+            },
+        )
+        .await;
+        assert_eq!(foreign.err().unwrap().status, StatusCode::NOT_FOUND);
+
+        let invalid = history_window_for(
+            &state,
+            &user,
+            thread.id.clone(),
+            ThreadHistoryWindowQuery {
+                before: Some(ids[4]),
+                record: Some(ids[5]),
+            },
+        )
+        .await;
+        assert_eq!(invalid.err().unwrap().status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -17779,7 +18029,10 @@ mod tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();
@@ -17804,6 +18057,7 @@ mod tests {
             thread.id.clone(),
             ThreadHistoryWindowQuery {
                 before: Some(ids[2]),
+                record: None,
             },
         )
         .await
@@ -18427,7 +18681,10 @@ mod audio_transcript_cache_tests {
             &state,
             &user,
             thread.id.clone(),
-            ThreadHistoryWindowQuery { before: None },
+            ThreadHistoryWindowQuery {
+                before: None,
+                record: None,
+            },
         )
         .await
         .unwrap();

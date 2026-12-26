@@ -1514,6 +1514,17 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
   const { t, language } = useUi()
   const location = useLocation()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawRecordParam = searchParams.get("record")
+  const parsedRecordParam = rawRecordParam && /^\d+$/.test(rawRecordParam) ? Number(rawRecordParam) : null
+  const focusRecordId = parsedRecordParam !== null && Number.isSafeInteger(parsedRecordParam) && parsedRecordParam > 0 ? parsedRecordParam : null
+  const clearFocusRecord = useCallback(() => {
+    setSearchParams((currentParams) => {
+      const next = new URLSearchParams(currentParams)
+      next.delete("record")
+      return next
+    }, { replace: true })
+  }, [setSearchParams])
   const desktop = useIsDesktopLayout()
   const client = useQueryClient()
   const [current, setCurrent] = useState<Thread | null>(null)
@@ -1626,6 +1637,8 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
     <CybionThreadProvider queryClient={client} sessionId={sdk.session.getState().sessionId ?? userId} link={ThreadRouterLink} baseUrl={API_BASE} getToken={() => accessToken(sdk)} identity={userId} language={language}>
       <CybionThreadView
         threadId={threadId}
+        focusRecordId={focusRecordId}
+        onClearFocusRecord={clearFocusRecord}
         onThreadChange={setCurrent}
         onRecordsChange={setRecords}
         olderPages={olderPages}

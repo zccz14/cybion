@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import {
-  CircleAlertIcon, CheckIcon, Minimize2Icon, PencilIcon, PlayIcon, SendIcon, SparklesIcon, SquareIcon,
+  CircleAlertIcon, CheckIcon, Minimize2Icon, PencilIcon, PlayIcon, SendIcon, SparklesIcon, SquareIcon, XIcon,
 } from "lucide-react"
 
 import { Markdown } from "@zccz14/ux"
@@ -26,7 +26,8 @@ import { useComposerFiles } from "./hooks/use-composer-files"
 import { useComposerImages } from "./hooks/use-composer-images"
 import { composeComposerInput, maxInputChars } from "./lib/composer-files"
 import { composerAction, handleChatInputKeyDown } from "./lib/chat-input"
-import { pollThreadHistory, oldestRecordId, recordInFlight, inFlightCallIds, loadedThreadRecords, type HistoryRecord, type ThreadHistoryWindow } from "./lib/thread-history"
+import { findThreadHistoryEntryKey, pollThreadHistory, oldestRecordId, recordInFlight, inFlightCallIds, loadedThreadRecords, type HistoryRecord, type ThreadHistoryWindow } from "./lib/thread-history"
+import { fillCopy } from "./copy"
 import { latestAudioTranscripts } from "./lib/history-payload"
 import { pendingResponseRecords, type ThreadResponseView } from "./lib/thread-response"
 import { newestBudgetRecordId } from "./lib/budget-stop"
@@ -35,7 +36,7 @@ import { Button } from "./ui/button"
 import { Badge } from "./ui/badge"
 import { Field, FieldGroup, FieldLabel } from "./ui/field"
 import { Input } from "./ui/input"
-import { MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerItem, MessageScrollerProvider, MessageScrollerViewport } from "./ui/message-scroller"
+import { MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerItem, MessageScrollerProvider, MessageScrollerViewport, useMessageScroller } from "./ui/message-scroller"
 import { Message, MessageContent, MessageFooter } from "./ui/message"
 import { Spinner } from "./ui/spinner"
 import { Textarea } from "./ui/textarea"
@@ -83,6 +84,10 @@ export type CybionThreadViewProps = {
    * local (a shared Thread cannot carry the owner's setting). */
   minimal?: boolean
   readOnly?: boolean
+  /** Load down to, expand, scroll into view, and highlight one stored history record. */
+  focusRecordId?: number | null
+  /** Called when the user dismisses the focused-record banner. */
+  onClearFocusRecord?: () => void
 }
 
 /**
@@ -105,7 +110,7 @@ export type CybionThreadSummary = Pick<Thread, "id" | "title" | "status" | "disp
 export type CybionThreadSource = {
   scope: readonly unknown[]
   read: () => Promise<CybionThreadSummary>
-  historyWindow: (before?: number) => Promise<ThreadHistoryWindow>
+  historyWindow: (before?: number, record?: number) => Promise<ThreadHistoryWindow>
   history: (after: number) => Promise<HistoryRecord[]>
   response: () => Promise<ThreadResponseView | null>
   accessLost?: (error: unknown) => boolean
@@ -121,7 +126,7 @@ export function CybionThreadView(props: CybionThreadViewProps) {
   return <ThreadConversation key={`${identity}:${props.threadId}`} {...props} />
 }
 
-function ThreadConversation({ threadId, className, onTitleChange, onThreadChange, onRecordsChange, workers, manuals, loadAudio: loadAudioOverride, renderRecord, headerActions, headerLeading, headerBreadcrumb, transcriptFooter, olderPages: hostOlderPages, onOlderPage, source, minimal: minimalOverride, readOnly = false }: CybionThreadViewProps) {
+function ThreadConversation({ threadId, className, onTitleChange, onThreadChange, onRecordsChange, workers, manuals, loadAudio: loadAudioOverride, renderRecord, headerActions, headerLeading, headerBreadcrumb, transcriptFooter, olderPages: hostOlderPages, onOlderPage, source, minimal: minimalOverride, readOnly = false, focusRecordId = null, onClearFocusRecord }: CybionThreadViewProps) {
   const { client: transport, language, identity: userId, sessionId, t } = useCybion()
   const client = useQueryClient()
   // A Thread read through a source belongs to someone else by definition, so the source
@@ -163,9 +168,15 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   // previous input record, until `has_older` clears.
   const fetchHistoryWindow = source
     ? source.historyWindow
-    : (before?: number) => transport.request<{ records: HistoryRecord[]; has_older: boolean }>(
-      `/api/threads/${encodeURIComponent(threadId)}/history/window${before === undefined ? "" : `?before=${before}`}`,
-    ).then((page) => ({ records: page.records, hasOlder: page.has_older }))
+    : (before?: number, record?: number) => {
+      const params = new URLSearchParams()
+      if (before !== undefined) params.set("before", String(before))
+      if (record !== undefined) params.set("record", String(record))
+      const qs = params.toString()
+      return transport.request<{ records: HistoryRecord[]; has_older: boolean }>(
+        `/api/threads/${encodeURIComponent(threadId)}/history/window${qs ? `?${qs}` : ""}`,
+      ).then((page) => ({ records: page.records, hasOlder: page.has_older }))
+    }
   const historyKey = source ? [...source.scope, "history", threadId] : ["history", threadId, userId]
   const history = useQuery({
     queryKey: historyKey,
@@ -203,6 +214,52 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
       if (loaded) rememberOlderPage(loaded.threadId, loaded.page)
     },
   })
+  const rootRef = useRef<HTMLElement>(null)
+  const normalizedFocusRecordId = typeof focusRecordId === "number" && Number.isInteger(focusRecordId) && focusRecordId > 0 ? focusRecordId : null
+  const [attemptedFocusRecordId, setAttemptedFocusRecordId] = useState<number | null>(null)
+  const [missingFocusRecordId, setMissingFocusRecordId] = useState<number | null>(null)
+  const focusRecordLoaded = normalizedFocusRecordId !== null && durableRecords.some((record) => record.id === normalizedFocusRecordId)
+  const resolvedMinimal = minimalOverride ?? thread.data?.minimal_mode ?? false
+  const focusEntryKey = useMemo(
+    () => normalizedFocusRecordId !== null && focusRecordLoaded ? findThreadHistoryEntryKey(records, resolvedMinimal, normalizedFocusRecordId) : null,
+    [records, resolvedMinimal, normalizedFocusRecordId, focusRecordLoaded],
+  )
+  const loadTargetRecord = useMutation({
+    mutationFn: async ({ before, record }: { before: number; record: number }) => ({
+      threadId,
+      record,
+      page: await fetchHistoryWindow(before, record),
+    }),
+    onSuccess: (loaded) => {
+      rememberOlderPage(loaded.threadId, loaded.page)
+      if (!loaded.page.records.some((record) => record.id === loaded.record)) {
+        setMissingFocusRecordId(loaded.record)
+      }
+    },
+    onError: (_error, variables) => {
+      setMissingFocusRecordId(variables.record)
+    },
+  })
+  useEffect(() => {
+    if (normalizedFocusRecordId === null) {
+      setAttemptedFocusRecordId(null)
+      setMissingFocusRecordId(null)
+      return
+    }
+    if (focusRecordLoaded) {
+      setMissingFocusRecordId(null)
+      return
+    }
+    if (!history.isSuccess || loadTargetRecord.isPending) return
+    if (attemptedFocusRecordId === normalizedFocusRecordId || missingFocusRecordId === normalizedFocusRecordId) return
+    const before = oldestRecordId(durableRecords)
+    if (hasOlder && before !== null && normalizedFocusRecordId < before) {
+      setAttemptedFocusRecordId(normalizedFocusRecordId)
+      loadTargetRecord.mutate({ before, record: normalizedFocusRecordId })
+      return
+    }
+    setMissingFocusRecordId(normalizedFocusRecordId)
+  }, [normalizedFocusRecordId, focusRecordLoaded, history.isSuccess, hasOlder, durableRecords, attemptedFocusRecordId, missingFocusRecordId, loadTargetRecord])
   const composer = useComposerDraft(userId, threadId)
   const { input, setInput, clearSubmitted } = composer
   const attachments = useComposerImages()
@@ -371,7 +428,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   }
   const hasHistory = durableRecords.some((record) => record.kind !== "activity")
   const action = composerAction(input, attachments.images.length + audio.audios.length + files.files.length, running)
-  return <section className={threadRootClass(className)}>
+  return <section ref={rootRef} className={threadRootClass(className)}>
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
       {headerLeading}
       {editing && writable ? <form className="flex min-w-0 flex-1 items-center gap-2" onSubmit={(event) => { event.preventDefault(); if (title.trim()) rename.mutate(title.trim()) }}>
@@ -399,10 +456,28 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
     {generateTitle.error && <div className="shrink-0 p-3"><RequestError error={generateTitle.error} onRetry={() => generateTitle.mutate()} /></div>}
     <MessageScrollerProvider autoScroll defaultScrollPosition="end">
       <MessageScroller className="min-h-0 flex-1">
+        <RecordFocusScroller rootRef={rootRef} focusRecordId={normalizedFocusRecordId} focusEntryKey={focusEntryKey} />
         {/* The load-earlier control floats over the viewport instead of rendering as a transcript row:
             the scroller preserves the visible row on prepend only while the previous first content
             child moves down, and a control row kept at index 0 would defeat that detection. */}
         <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex flex-col items-center gap-2 px-6">
+          {normalizedFocusRecordId !== null && <div className="pointer-events-auto flex items-center gap-2 rounded-full border bg-background/95 px-3 py-1 text-xs shadow-sm backdrop-blur">
+            {loadTargetRecord.isPending && <>
+              <Spinner className="size-3.5" />
+              <span>{fillCopy(t("loadingTargetRecord"), { id: String(normalizedFocusRecordId) })}</span>
+            </>}
+            {!loadTargetRecord.isPending && missingFocusRecordId === normalizedFocusRecordId && <>
+              <CircleAlertIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+              <span className="text-muted-foreground">{fillCopy(t("targetRecordNotFound"), { id: String(normalizedFocusRecordId) })}</span>
+            </>}
+            {!loadTargetRecord.isPending && focusRecordLoaded && <>
+              <span className="font-mono">{fillCopy(t("targetRecordFocused"), { id: String(normalizedFocusRecordId) })}</span>
+            </>}
+            {onClearFocusRecord && <Button type="button" size="xs" variant="ghost" className="h-5 px-1.5 text-xs" onClick={onClearFocusRecord} aria-label={t("clearFocus")}>
+              <XIcon className="size-3" />
+              <span>{t("clearFocus")}</span>
+            </Button>}
+          </div>}
           {hasOlder && <Button className="pointer-events-auto shadow-sm" type="button" size="sm" variant="outline" disabled={loadEarlier.isPending} onClick={() => loadEarlier.mutate()}>
             {loadEarlier.isPending && <Spinner data-icon="inline-start" />}
             {loadEarlier.isPending ? t("loadingEarlierMessages") : t("loadEarlierMessages")}
@@ -413,7 +488,7 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
           <MessageScrollerContent spacerClassName="hidden" className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-6">
             {history.isLoading && <div className="flex flex-col gap-3"><Skeleton className="h-18" /><Skeleton className="ml-auto h-18 w-4/5" /></div>}
             {history.error && <RequestError error={history.error} onRetry={() => void history.refetch()} />}
-            <ThreadHistory records={records} language={language} minimal={minimal} running={running} renderRecord={(record) => renderRecord ? renderRecord(record, { inFlight: recordInFlight(record, inFlightCalls) }) : <HistoryMessage language={language} record={record} workers={workers} manuals={manuals} inFlight={recordInFlight(record, inFlightCalls)} loadAudio={loadAudio} audioTranscripts={audioTranscripts} threadRunning={running} onRaiseBudget={writable && record.id === actionableBudgetRecordId && !running ? (addedUsdNanos: number) => raiseBudget.mutate(addedUsdNanos) : undefined} raisingBudget={raiseBudget.isPending} />} />
+            <ThreadHistory records={records} language={language} minimal={minimal} running={running} focusRecordId={normalizedFocusRecordId} renderRecord={(record) => renderRecord ? renderRecord(record, { inFlight: recordInFlight(record, inFlightCalls) }) : <HistoryMessage language={language} record={record} workers={workers} manuals={manuals} inFlight={recordInFlight(record, inFlightCalls)} loadAudio={loadAudio} audioTranscripts={audioTranscripts} threadRunning={running} onRaiseBudget={writable && record.id === actionableBudgetRecordId && !running ? (addedUsdNanos: number) => raiseBudget.mutate(addedUsdNanos) : undefined} raisingBudget={raiseBudget.isPending} />} />
             {!history.isLoading && !history.error && durableRecords.length === 0 && <div className="py-12 text-center text-sm text-muted-foreground">{t("noHistory")}</div>}
             {liveResponse.data && <SafetyBufferingAlert language={language} view={liveResponse.data} running={current.status === "running"} />}
             {running && <MessageScrollerItem><div role="status"><ThreadStatusBadge status={current.display_status} runningSummary={current.running_summary} language={language} /></div></MessageScrollerItem>}
@@ -494,3 +569,33 @@ function RequestError({ error, onRetry }: { error: unknown; onRetry?: () => void
   return <Alert variant="destructive"><CircleAlertIcon /><AlertTitle>{t("loadError")}</AlertTitle><AlertDescription className="flex items-center justify-between gap-3"><span className="break-words">{errorMessage(error)}</span>{onRetry && <Button size="sm" variant="outline" onClick={onRetry}>{t("retry")}</Button>}</AlertDescription></Alert>
 }
 
+
+function RecordFocusScroller({ rootRef, focusRecordId, focusEntryKey }: {
+  rootRef: RefObject<HTMLElement | null>
+  focusRecordId: number | null
+  focusEntryKey: string | null
+}) {
+  const scroller = useMessageScroller()
+  const scrolledRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (focusRecordId === null) {
+      scrolledRef.current = null
+      return
+    }
+    if (focusEntryKey === null || scrolledRef.current === focusRecordId) return
+    scrolledRef.current = focusRecordId
+    scroller.scrollToMessage(focusEntryKey, { align: "center", behavior: "auto" })
+    let innerFrame: number | null = null
+    const outerFrame = window.requestAnimationFrame(() => {
+      innerFrame = window.requestAnimationFrame(() => {
+        const target = rootRef.current?.querySelector<HTMLElement>(`[data-history-record-id="${focusRecordId}"]`)
+        target?.scrollIntoView({ block: "center", behavior: "auto" })
+      })
+    })
+    return () => {
+      window.cancelAnimationFrame(outerFrame)
+      if (innerFrame !== null) window.cancelAnimationFrame(innerFrame)
+    }
+  }, [rootRef, focusRecordId, focusEntryKey, scroller])
+  return null
+}

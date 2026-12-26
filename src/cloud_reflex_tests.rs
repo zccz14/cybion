@@ -429,4 +429,20 @@ fn warm_session_parallel_notify_record_produces_hint_on_next_turn_poll() {
         tail_text.contains("[reflex · cargo-locked-out-of-sync]"),
         "expected warm worker reflex hint: {tail_text}"
     );
+
+    let persisted_feedback_id: i64 = connection
+        .query_row(
+            "SELECT id FROM history_records WHERE thread_id='th' AND kind='activity' AND payload LIKE '%reflex_feedback%' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let report = hub.audit_user_db(&connection, "30d").unwrap();
+    assert_eq!(report.recent_events.len(), 1);
+    assert_eq!(report.recent_events[0].record_id, persisted_feedback_id);
+    assert_eq!(report.recent_events[0].thread_id, "th");
+    assert_eq!(
+        report.recent_events[0].reflex_id,
+        "cargo-locked-out-of-sync"
+    );
 }

@@ -58,6 +58,7 @@ pub(super) struct ReflexRuleSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct RecentReflexEvent {
+    pub(super) record_id: i64,
     pub(super) thread_id: String,
     pub(super) thread_title: String,
     pub(super) created_at: i64,
@@ -384,7 +385,7 @@ impl ReflexHub {
             recent_events.extend(thread_events);
         }
 
-        recent_events.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        recent_events.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.record_id)));
         recent_events.truncate(AUDIT_RECENT_EVENTS_LIMIT);
 
         let audit = audit_tapes(&self.compiled, &tapes, &AuditConfig::default())
@@ -779,13 +780,14 @@ fn build_audit_tape(
     let mut tape = Vec::with_capacity(rows.len());
     let mut recent = Vec::new();
 
-    for (_, kind, payload_raw, created_at) in rows {
+    for (record_id, kind, payload_raw, created_at) in rows {
         let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
             continue;
         };
         if kind == "activity" && payload.get("type").and_then(Value::as_str) == Some(FEEDBACK_TYPE)
         {
             recent.push(RecentReflexEvent {
+                record_id,
                 thread_id: thread_id.to_owned(),
                 thread_title: thread_title.to_owned(),
                 created_at,

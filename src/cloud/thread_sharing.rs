@@ -540,9 +540,10 @@ async fn history_window(
     let id = thread_id(&id)?;
     let data_dir = state.data_dir.clone();
     shared_db(&state, &identity.user, owner, id.clone(), move |c, _| {
-        let window = match query.before {
-            None => thread_history_tail(c, &data_dir, &id)?,
-            Some(before) => thread_history_older_page(c, &data_dir, &id, before)?,
+        let window = match (query.record, query.before) {
+            (Some(record), before) => thread_history_for_record(c, &data_dir, &id, record, before)?,
+            (None, None) => thread_history_tail(c, &data_dir, &id)?,
+            (None, Some(before)) => thread_history_older_page(c, &data_dir, &id, before)?,
         };
         Ok(ThreadHistoryWindow {
             records: shared_records(window.records),

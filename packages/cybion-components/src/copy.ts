@@ -108,6 +108,14 @@ const copy = {
   recordAudio: { en: "Record voice", zh: "录制语音" },
   stopRecording: { en: "Stop recording", zh: "结束录音" },
   recording: { en: "Recording…", zh: "正在录音…" },
+  reflexFeedback: { en: "Reflex", zh: "条件反射" },
+  reflexDelivered: { en: "Delivered", zh: "已送达" },
+  reflexShadow: { en: "Shadow holdout", zh: "阴影对照" },
+  reflexStale: { en: "Dropped stale", zh: "过时丢弃" },
+  loadingTargetRecord: { en: "Locating record #{id}…", zh: "正在定位记录 #{id}…" },
+  targetRecordNotFound: { en: "Record #{id} was not found in this thread.", zh: "本线程中未找到记录 #{id}。" },
+  targetRecordFocused: { en: "Focused on record #{id}", zh: "已定位至记录 #{id}" },
+  clearFocus: { en: "Clear", zh: "清除定位" },
 } as const
 
 export type CopyKey = keyof typeof copy
