@@ -384,7 +384,7 @@ impl ReflexHub {
             recent_events.extend(thread_events);
         }
 
-        recent_events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        recent_events.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         recent_events.truncate(AUDIT_RECENT_EVENTS_LIMIT);
 
         let audit = audit_tapes(&self.compiled, &tapes, &AuditConfig::default())
