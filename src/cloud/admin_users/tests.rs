@@ -24,8 +24,7 @@ async fn worker_metrics_count_owned_active_workers_only() {
                 "INSERT INTO workers(id,label,token_hash,created_at,status,deleted_at) VALUES
                    ('w-active','Active','hash-active',1,'offline',NULL),
                    ('w-deleted','Deleted','hash-deleted',1,'offline',1);
-                 INSERT INTO shared_workers(owner_user_id,worker_id,label,grant_id,revision,created_at,updated_at)
-                   VALUES('elsewhere','w-shared','Borrowed','grant',1,1,1);",
+",
             )?;
             Ok(())
         },
@@ -166,35 +165,6 @@ async fn running_threads_ignore_title_generation_and_machine_calls() {
             user_running.device
         ),
         (1, 1, 0, 0)
-    );
-}
-
-#[tokio::test]
-async fn shared_pending_calls_report_device() {
-    let (_root, state) = test_state();
-    assert!(admin_user_sync(&state.admin_db_path, "root", true).unwrap());
-    let root = user_for_subject(&state, "root").unwrap();
-    let owner = user_for_subject(&state, "phase-shared").unwrap();
-    let thread = running_thread(&state, &owner, "Shared").await;
-    user_db(&state, &owner, true, move |connection| {
-        connection.execute(
-            "INSERT INTO history_records(thread_id,kind,payload,created_at,worker_owner_user_id,worker_call_id)
-             VALUES(?, 'response_output', '{}', ?, 'device-owner', 'shared-call')",
-            params![thread, now() - 10],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-
-    let (user_running, _) = phase_report(&state, &root, &owner).await;
-    assert_eq!(
-        (
-            user_running.total,
-            user_running.device,
-            user_running.inference
-        ),
-        (1, 1, 0)
     );
 }
 
@@ -549,45 +519,32 @@ SELECT t.id, t.updated_at,
     WHERE a.thread_id=t.id AND a.status='in_flight'
       AND a.request_kind IN ('inference','compaction')),
   (SELECT MAX(COALESCE(w.started_at,w.created_at)) FROM worker_calls w
-    WHERE w.thread_id=t.id AND w.caller_user_id IS NULL
-      AND w.machine_id IS NULL AND w.status IN ('queued','delivered')),
-  (SELECT MAX(h.created_at) FROM history_records h
-    WHERE h.thread_id=t.id AND h.worker_call_id IS NOT NULL
-      AND h.worker_output_phase IS NULL
-      AND COALESCE(h.worker_owner_user_id,'')<>'')
+    WHERE w.thread_id=t.id
+      AND w.machine_id IS NULL AND w.status IN ('queued','delivered'))
 FROM threads t WHERE t.status='running'
 ORDER BY t.id
 "#;
 
-type Evidence = (String, i64, Option<i64>, Option<i64>, Option<i64>);
+type Evidence = (String, i64, Option<i64>, Option<i64>);
 
 fn evidence(connection: &Connection, sql: &str) -> Vec<Evidence> {
     let mut statement = connection.prepare(sql).unwrap();
     statement
         .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
 }
 
-/// Three running Threads covering each evidence source, an idle Thread whose
-/// evidence must be ignored, and enough unrelated history that a per-Thread
-/// probe would have work to do.
 async fn seeded_running_evidence(state: &AppState, owner: &User) {
     user_db(state, owner, true, |connection| {
         connection.execute_batch(
             "INSERT INTO workers(id,label,token_hash,created_at,status)
                VALUES('w1','Laptop','hash',0,'online');
              INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES
-               ('r1','Inference and shared','m','running',100,100),
+               ('r1','Inference and call','m','running',100,100),
                ('r2','Device','m','running',200,200),
                ('r3','Kernel','m','running',300,300),
                ('i1','Idle','m','idle',400,400);
@@ -602,9 +559,7 @@ async fn seeded_running_evidence(state: &AppState, owner: &User) {
              INSERT INTO worker_calls(id,worker_id,thread_id,name,arguments_json,status,created_at,started_at) VALUES
                ('c1','w1','r1','bash','{}','queued',180,NULL),
                ('c2','w1','r2','bash','{}','delivered',210,215),
-               ('c3','w1','i1','bash','{}','queued',430,NULL);
-             INSERT INTO history_records(thread_id,kind,payload,created_at,worker_call_id,worker_output_phase,worker_owner_user_id)
-               VALUES('r1','input','{}',190,'c1',NULL,'owner-a');",
+               ('c3','w1','i1','bash','{}','queued',430,NULL);",
         )?;
         Ok(())
     })
@@ -631,17 +586,13 @@ async fn the_running_snapshot_agrees_with_the_per_thread_oracle() {
     assert_eq!(
         aggregated,
         vec![
-            ("r1".to_owned(), 100, Some(150), Some(180), Some(190)),
-            ("r2".to_owned(), 200, None, Some(215), None),
-            ("r3".to_owned(), 300, None, None, None),
+            ("r1".to_owned(), 100, Some(150), Some(180)),
+            ("r2".to_owned(), 200, None, Some(215)),
+            ("r3".to_owned(), 300, None, None),
         ]
     );
 }
 
-// The five-second poll runs for every account, so the snapshot must reach the
-// evidence through the small partial indexes instead of walking a Thread's
-// whole audit / call / history history: on the production 5.6 GB database the
-// per-Thread form took ~125 ms and this one ~0.3 ms.
 #[tokio::test]
 async fn the_running_snapshot_never_walks_a_thread_history() {
     let (_root, state) = test_state();
@@ -653,16 +604,16 @@ async fn the_running_snapshot_never_walks_a_thread_history() {
         let details: Vec<String> = statement
             .query_map([], |row| row.get::<_, String>(3))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(details.join("\n"))
+        Ok(details.join(
+            "
+",
+        ))
     })
     .await
     .unwrap();
 
-    // The bounded evidence sets: a status-first scan for audits and calls, the
-    // partial index for pending shared intents.
     assert!(plan.contains("reasoning_audits_status_started"), "{plan}");
     assert!(plan.contains("worker_calls_status_created"), "{plan}");
-    assert!(plan.contains("history_shared_intent_thread"), "{plan}");
     // The per-Thread probes: each one scans every row of the Thread.
     assert!(!plan.contains("reasoning_audits_thread_started"), "{plan}");
     assert!(!plan.contains("worker_calls_thread_created"), "{plan}");

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
 import { CheckIcon, CopyIcon, MonitorIcon, PlusIcon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react"
-import { LinkitUserInfo } from "linkit-react-components"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -11,19 +10,17 @@ import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { ConceptHelp } from "@/components/onboarding"
 import { onboardingCopy } from "@/lib/onboarding"
-import { WorkerSharing } from "@/components/worker-sharing"
 import { ExeDevices } from "@/components/exe-devices"
 import { formattedTime } from "@zccz14/cybion-components/internal"
-import { checkReady, ownedDevice, upgradeAvailable, upgradeTargetVersion, deviceStatus, normalizeCode, validCode, type Check, type Device, type Pairing, type Release } from "@/lib/worker-onboarding"
+import { checkReady, upgradeAvailable, upgradeTargetVersion, deviceStatus, normalizeCode, validCode, type Check, type Device, type Pairing, type Release } from "@/lib/worker-onboarding"
 
 type Language = "zh" | "en"
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
 const copy = {
   zh: {
-    shared: "与我共享", sharedBadge: "共享设备", sharedEmpty: "尚无与我共享的设备。", owner: "所有者", unknown: "状态未知 · 尚未实时查询", sharedHint: "共享设备列表来自本地缓存，在线状态和执行能力尚未验证。可在新 Thread 中按 Worker ID 查询并使用。设备所有者可以审计命令和结果。", share: "共享访问",
     workerVersion: "运行版本", versionUnknown: "等待版本上报", upgrade: "升级 Worker", upgradeConfirm: "升级将等待正在执行的任务与结果回传结束，校验官方发布包后重启 Worker，保留现有配置。确认升级此设备？", upgradePending: "正在等待任务结束或安装升级…", upgradeCompleted: "已确认目标版本上线", upgradeFailed: "升级失败，当前版本保留", manualUpgrade: "0.1.x 需要先手动安装 0.2.0，之后可在此远程升级。",
     title: "连接设备", description: "让 Cybion 在你的电脑或服务器上执行任务。推荐使用 eXe 桌面客户端，从下载到验证一步完成连接。",
-    add: "连接新设备", legacyDevices: "Cybion Worker（旧版）", legacyBadge: "维护模式", legacyDescription: "已接入的旧版 Cybion Worker 仍可在此管理、远程升级、共享与运行连接检查；新设备请使用上方的 eXe。", legacyEmpty: "当前没有旧版 Cybion Worker；新设备请使用上方的 eXe。",
+    add: "连接新设备", legacyDevices: "Cybion Worker（旧版）", legacyBadge: "维护模式", legacyDescription: "已接入的旧版 Cybion Worker 仍可在此管理、远程升级与运行连接检查；新设备请使用上方的 eXe。", legacyEmpty: "当前没有旧版 Cybion Worker；新设备请使用上方的 eXe。",
     security: "连接后，Cybion 可在目标设备的运行账户权限范围内执行命令，并使用可用的浏览器和桌面操作能力。不是每条命令都会再次弹窗确认。",
     approve: "旧版 Cybion Worker 配对授权", codeHint: "正在处理来自旧版 Cybion Worker 的配对链接。不要批准其他人发送的配对码。",
     confirm: "确认连接这台设备", cancel: "拒绝配对", name: "设备名称", verify: "核对设备信息和配对码一致后再授权。以下设备信息由 Worker 自报，并非身份认证证明。",
@@ -41,10 +38,9 @@ const copy = {
     retry: "重试", copied: "已复制", copy: "复制", copyFailed: "复制失败，请手动选择并复制内容。", close: "关闭", remaining: "你可以安全刷新页面，授权进度由服务端保存。", checkTime: "检查时间",
   },
   en: {
-    shared: "Shared with me", sharedBadge: "Shared", sharedEmpty: "No devices shared with you yet.", owner: "Owner", unknown: "Unknown · not queried live", sharedHint: "Shared discovery is cached locally. Online status and execution capabilities are not verified. Start a new Thread to query and use this Worker by ID. The owner can audit commands and results.", share: "Share access",
     workerVersion: "Running version", versionUnknown: "Waiting for version report", upgrade: "Upgrade Worker", upgradeConfirm: "Wait for running tasks and result uploads, verify the official release, then restart Worker with its existing configuration. Upgrade this device?", upgradePending: "Waiting for tasks to finish or installing…", upgradeCompleted: "Target version confirmed online", upgradeFailed: "Upgrade failed; current version retained", manualUpgrade: "Install 0.2.0 manually once on a 0.1.x Worker; subsequent upgrades can be requested here.",
     title: "Connect a device", description: "Run Cybion tasks on your computer or server. Install the eXe desktop app, exchange addresses, and verify in one place.",
-    add: "Connect a new device", legacyDevices: "Cybion Worker (Legacy)", legacyBadge: "Maintenance", legacyDescription: "Existing Cybion Workers can still be managed, upgraded, shared, and checked here. Use eXe above for new devices.", legacyEmpty: "No legacy Cybion Workers connected; use eXe above for new devices.",
+    add: "Connect a new device", legacyDevices: "Cybion Worker (Legacy)", legacyBadge: "Maintenance", legacyDescription: "Existing Cybion Workers can still be managed, upgraded, and checked here. Use eXe above for new devices.", legacyEmpty: "No legacy Cybion Workers connected; use eXe above for new devices.",
     security: "Once connected, Cybion can execute commands with the Worker's OS account permissions and use available browser and desktop controls. This is not a per-command approval prompt.",
     approve: "Legacy Cybion Worker pairing", codeHint: "Reviewing a pairing link from an existing Cybion Worker. Do not approve codes sent by others.",
     confirm: "Confirm connection to this device", cancel: "Reject pairing", name: "Device name", verify: "Check that the device and code match before authorizing. Device details are self-reported, not proof of identity.",
@@ -99,11 +95,11 @@ export function ConnectionCheck({ device, language, request, sessionId, automati
   </div>
 }
 
-type WorkerConnectionsProps = { language: Language; request: Request; sessionId: string | null | undefined; userId: string }
+type WorkerConnectionsProps = { language: Language; request: Request; sessionId: string | null | undefined }
 export function WorkerConnections(props: WorkerConnectionsProps) {
   return <WorkerConnectionsSession key={props.sessionId} {...props} />
 }
-function WorkerConnectionsSession({ language, request, sessionId, userId }: WorkerConnectionsProps) {
+function WorkerConnectionsSession({ language, request, sessionId }: WorkerConnectionsProps) {
   const t = copy[language]
   const client = useQueryClient()
   const [params, setParams] = useSearchParams()
@@ -112,7 +108,6 @@ function WorkerConnectionsSession({ language, request, sessionId, userId }: Work
   const [name, setName] = useState("")
   const [confirmed, setConfirmed] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
-  const [sharing, setSharing] = useState<string | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
   const [editName, setEditName] = useState("")
   const workers = useQuery({ queryKey: ["workers", sessionId], queryFn: ({ signal }) => request<Device[]>("/api/workers", { signal }), refetchInterval: 3000 })
@@ -124,9 +119,8 @@ function WorkerConnectionsSession({ language, request, sessionId, userId }: Work
   const rename = useMutation({ mutationFn: ({ id, label }: { id: string; label: string }) => request(`/api/workers/${id}`, { method: "PATCH", body: JSON.stringify({ label }) }), onSuccess: () => { setEditing(null); void client.invalidateQueries({ queryKey: ["workers", sessionId] }) } })
   const remove = useMutation({ mutationFn: (id: string) => request(`/api/workers/${id}`, { method: "DELETE" }), onSuccess: () => { void client.invalidateQueries({ queryKey: ["workers", sessionId] }) } })
   const upgrade = useMutation({ mutationFn: (id: string) => request(`/api/workers/${id}/upgrade`, { method: "POST" }), onSuccess: () => { void client.invalidateQueries({ queryKey: ["workers", sessionId] }) } })
-  const pairedDevice = workers.data?.find((device) => ownedDevice(device) && device.id === pairing.data?.worker_id)
-  const legacyWorkers = workers.data?.filter((device) => ownedDevice(device) && device.kind !== "exe") ?? []
-  const sharedWorkers = workers.data?.filter((device) => !ownedDevice(device)) ?? []
+  const pairedDevice = workers.data?.find((device) => device.id === pairing.data?.worker_id)
+  const legacyWorkers = workers.data?.filter((device) => device.kind !== "exe") ?? []
   const exeGuideOpen = showGuide || (workers.data !== undefined && workers.data.length === 0 && !routeCode)
   return <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-4 md:p-6">
     <div className="flex flex-wrap items-start justify-between gap-4">
@@ -163,21 +157,11 @@ function WorkerConnectionsSession({ language, request, sessionId, userId }: Work
       <CardHeader><CardTitle className="flex flex-wrap items-center gap-2 text-base"><span>{t.legacyDevices}</span><Badge variant="outline">{t.legacyBadge}</Badge></CardTitle><CardDescription>{t.legacyDescription}</CardDescription></CardHeader>
       <CardContent className="space-y-3">
         <ErrorNotice error={rename.error || remove.error || upgrade.error} />
-        {legacyWorkers.map((device) => <div key={device.id} className="rounded-xl border p-4"><div className="flex flex-wrap items-center gap-3"><MonitorIcon className="size-4" /><div className="min-w-0 flex-1">{editing === device.id ? <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (editName.trim()) rename.mutate({ id: device.id, label: editName.trim() }) }}><Input aria-label={t.name} value={editName} maxLength={80} onChange={(e) => setEditName(e.target.value)} /><Button size="sm" disabled={rename.isPending || !editName.trim()}>{t.save}</Button></form> : <p className="font-medium">{device.label}</p>}<p className="mt-1 text-xs text-muted-foreground">{device.last_seen_at ? t.lastSeen : t.created}: {formattedTime(language, device.last_seen_at ?? device.created_at)}</p></div><Badge variant="outline">{t[deviceStatus(device)]}</Badge><Badge variant="outline">{t.workerVersion}: {device.version ?? t.versionUnknown}</Badge><Button size="sm" variant="outline" disabled={upgrade.isPending || !upgradeAvailable(device, release.data)} onClick={() => { if (window.confirm(t.upgradeConfirm)) upgrade.mutate(device.id) }}>{t.upgrade}{upgradeTargetVersion(device, release.data) ? ` → ${upgradeTargetVersion(device, release.data)}` : ""}</Button><Button size="sm" variant="ghost" aria-expanded={sharing === device.id} onClick={() => setSharing(sharing === device.id ? null : device.id)}>{t.share}</Button><Button size="sm" variant="ghost" onClick={() => setExpanded(expanded === device.id ? null : device.id)}>{t.checkButton}</Button><Button size="sm" variant="ghost" onClick={() => { setEditing(device.id); setEditName(device.label) }}>{t.rename}</Button><Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => { if (window.confirm(t.removeConfirm)) remove.mutate(device.id) }}>{t.remove}</Button></div>{sharing === device.id && <WorkerSharing key={`${sessionId}:${device.id}`} language={language} request={request} sessionId={sessionId} userId={userId} workerId={device.id} />}{!device.can_upgrade && <p className="mt-2 text-xs text-muted-foreground">{t.manualUpgrade}</p>}{device.upgrade && <p role="status" className="mt-2 text-sm">{device.upgrade.status === "completed" ? t.upgradeCompleted : device.upgrade.status === "failed" ? t.upgradeFailed : t.upgradePending} {device.upgrade.error}</p>}{expanded === device.id && <div className="mt-4 border-t pt-4"><ConnectionCheck device={device} language={language} request={request} sessionId={sessionId} /><p className="mt-4 text-xs text-muted-foreground">{t.logs}</p></div>}</div>)}
+        {legacyWorkers.map((device) => <div key={device.id} className="rounded-xl border p-4"><div className="flex flex-wrap items-center gap-3"><MonitorIcon className="size-4" /><div className="min-w-0 flex-1">{editing === device.id ? <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (editName.trim()) rename.mutate({ id: device.id, label: editName.trim() }) }}><Input aria-label={t.name} value={editName} maxLength={80} onChange={(e) => setEditName(e.target.value)} /><Button size="sm" disabled={rename.isPending || !editName.trim()}>{t.save}</Button></form> : <p className="font-medium">{device.label}</p>}<p className="mt-1 text-xs text-muted-foreground">{device.last_seen_at ? t.lastSeen : t.created}: {formattedTime(language, device.last_seen_at ?? device.created_at)}</p></div><Badge variant="outline">{t[deviceStatus(device)]}</Badge><Badge variant="outline">{t.workerVersion}: {device.version ?? t.versionUnknown}</Badge><Button size="sm" variant="outline" disabled={upgrade.isPending || !upgradeAvailable(device, release.data)} onClick={() => { if (window.confirm(t.upgradeConfirm)) upgrade.mutate(device.id) }}>{t.upgrade}{upgradeTargetVersion(device, release.data) ? ` → ${upgradeTargetVersion(device, release.data)}` : ""}</Button><Button size="sm" variant="ghost" onClick={() => setExpanded(expanded === device.id ? null : device.id)}>{t.checkButton}</Button><Button size="sm" variant="ghost" onClick={() => { setEditing(device.id); setEditName(device.label) }}>{t.rename}</Button><Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => { if (window.confirm(t.removeConfirm)) remove.mutate(device.id) }}>{t.remove}</Button></div>{!device.can_upgrade && <p className="mt-2 text-xs text-muted-foreground">{t.manualUpgrade}</p>}{device.upgrade && <p role="status" className="mt-2 text-sm">{device.upgrade.status === "completed" ? t.upgradeCompleted : device.upgrade.status === "failed" ? t.upgradeFailed : t.upgradePending} {device.upgrade.error}</p>}{expanded === device.id && <div className="mt-4 border-t pt-4"><ConnectionCheck device={device} language={language} request={request} sessionId={sessionId} /><p className="mt-4 text-xs text-muted-foreground">{t.logs}</p></div>}</div>)}
       </CardContent>
     </Card> : <details className="rounded-xl border border-dashed px-4 py-3 text-muted-foreground">
       <summary className="cursor-pointer text-xs font-medium">{t.legacyDevices} · {t.legacyBadge}</summary>
       <p className="mt-2 text-xs leading-5">{t.legacyEmpty}</p>
     </details>}
-    <Card><CardHeader><CardTitle>{t.shared}</CardTitle><CardDescription>{t.sharedHint}</CardDescription></CardHeader><CardContent className="flex flex-col gap-3">
-      {workers.isLoading && <Spinner />}
-      {sharedWorkers.length === 0 && <p className="text-sm text-muted-foreground">{t.sharedEmpty}</p>}
-      {sharedWorkers.map((device) => <div key={device.id} className="flex flex-col gap-3 rounded-xl border p-4">
-        <div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 break-words font-medium">{device.label}</p><Badge variant="secondary">{t.sharedBadge}</Badge><Badge variant="outline">{t[deviceStatus(device)]}</Badge></div>
-        {device.owner_user_id && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><span>{t.owner}:</span><LinkitUserInfo userId={device.owner_user_id} compact /></div>}
-        <code className="break-all text-xs text-muted-foreground">{device.id}</code>
-        <Button className="self-start" asChild variant="outline"><Link to="/threads/new" state={{ initialInput: language === "zh" ? `请在共享设备 ${device.label}（worker_id: ${device.id}）上运行一个只输出系统名称的命令，不修改文件。` : `On shared device ${device.label} (worker_id: ${device.id}), run a read-only command that prints the operating system name. Do not modify files.` }}>{t.start}</Link></Button>
-      </div>)}
-    </CardContent></Card>
   </main>
 }

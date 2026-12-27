@@ -35,3 +35,8 @@ export function sharingAccessLost(error: unknown) {
 export function sharedThreadQueryKey(session: string | null | undefined, viewer: string, owner: string, thread: string) {
   return ["shared-thread", session, viewer, owner, thread] as const
 }
+
+export function recipientError(value: string, userId: string | undefined) {
+  if (!value || value !== userId) return null
+  return "self"
+}

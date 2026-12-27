@@ -87,7 +87,6 @@ function asCheckDevice(device: ExeDevice): Device {
     created_at: device.created_at,
     last_seen_at: device.last_seen_at,
     status: device.status,
-    access: "owner",
     kind: "exe",
     address: device.address,
     version: device.version,

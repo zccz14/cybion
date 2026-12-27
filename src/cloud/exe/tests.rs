@@ -37,7 +37,6 @@ fn pending(name: &str, arguments: Value) -> PendingCall {
         id: "call".into(),
         worker_id: "worker".into(),
         thread_id: "thread-1".into(),
-        is_shared: false,
         address: "address".into(),
         name: name.into(),
         arguments_json: arguments.to_string(),
@@ -1240,7 +1239,7 @@ async fn renaming_an_exe_device_updates_both_exe_and_worker_views_and_rejects_in
     .unwrap();
     let worker_id = added.0["worker_id"].as_str().unwrap().to_owned();
 
-    let updated = worker_sharing::update_worker(
+    let updated = workers::update_worker(
         State(state.clone()),
         axum::Extension(identity.clone()),
         AxumPath(worker_id.clone()),
@@ -1263,16 +1262,15 @@ async fn renaming_an_exe_device_updates_both_exe_and_worker_views_and_rejects_in
     assert_eq!(listed[0]["worker_id"], worker_id);
     assert_eq!(listed[0]["label"], "书房 Mac mini");
 
-    let workers =
-        worker_sharing::list_workers(State(state.clone()), axum::Extension(identity.clone()))
-            .await
-            .unwrap();
+    let workers = workers::list_workers(State(state.clone()), axum::Extension(identity.clone()))
+        .await
+        .unwrap();
     let listed_worker = workers.0.iter().find(|w| w.id == worker_id).unwrap();
     assert_eq!(listed_worker.label, "书房 Mac mini");
     assert_eq!(listed_worker.kind, "exe");
 
     for bad in ["", "   ", &"a".repeat(81), "bad\nname"] {
-        let err = worker_sharing::update_worker(
+        let err = workers::update_worker(
             State(state.clone()),
             axum::Extension(identity.clone()),
             AxumPath(worker_id.clone()),
@@ -1286,7 +1284,7 @@ async fn renaming_an_exe_device_updates_both_exe_and_worker_views_and_rejects_in
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
-    let missing = worker_sharing::update_worker(
+    let missing = workers::update_worker(
         State(state.clone()),
         axum::Extension(identity.clone()),
         AxumPath("missing-device".into()),
@@ -1299,14 +1297,14 @@ async fn renaming_an_exe_device_updates_both_exe_and_worker_views_and_rejects_in
     .expect("missing device must be rejected");
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
-    worker_sharing::delete_worker(
+    workers::delete_worker(
         State(state.clone()),
         axum::Extension(identity.clone()),
         AxumPath(worker_id.clone()),
     )
     .await
     .unwrap();
-    let deleted = worker_sharing::update_worker(
+    let deleted = workers::update_worker(
         State(state.clone()),
         axum::Extension(identity),
         AxumPath(worker_id),

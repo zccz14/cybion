@@ -8,7 +8,7 @@ const DEVICES = [
   { worker_id: "exe-2", label: "机房 Linux", address: "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", status: "offline", last_seen_at: null, platform: "linux", version: "0.8.0" },
   { worker_id: "exe-3", label: "旧笔记本", address: "9xQeWvG816bUx9EPf7r1b1X5jEzj8m4j8m4j8m4j8m4j", status: "offline", last_seen_at: 1_760_000_000, platform: "windows", version: "0.7.2" },
 ]
-const WORKER = { id: "worker-1", label: "MacMini", owner_user_id: "stable-owner", access: "owner", kind: "worker", status: "online", created_at: 1_770_000_000, last_seen_at: 1_770_000_000, version: "0.6.32", can_upgrade: false, upgrade_target: null, upgrade: null }
+const WORKER = { id: "worker-1", label: "MacMini", kind: "worker", status: "online", created_at: 1_770_000_000, last_seen_at: 1_770_000_000, version: "0.6.32", can_upgrade: false, upgrade_target: null, upgrade: null }
 
 async function fixture(page: Page) {
   const requests: { path: string; method: string; body: string | null }[] = []
@@ -57,7 +57,7 @@ async function fixture(page: Page) {
       const existing = devices.find((device) => device.worker_id === id)
       if (!existing) return route.fulfill({ status: 404, json: { error: "owned Worker not found" } })
       devices = devices.map((device) => device.worker_id === id ? { ...device, label } : device)
-      return route.fulfill({ json: { id, label, kind: "exe", address: existing.address, status: existing.status, access: "owner", owner_user_id: "stable-owner", created_at: 1_770_000_000, last_seen_at: existing.last_seen_at, version: existing.version, can_upgrade: false, upgrade_target: null, upgrade: null } })
+      return route.fulfill({ json: { id, label, kind: "exe", address: existing.address, status: existing.status, created_at: 1_770_000_000, last_seen_at: existing.last_seen_at, version: existing.version, can_upgrade: false, upgrade_target: null, upgrade: null } })
     }
     if (path.startsWith("/api/workers/") && request.method() === "DELETE") {
       const id = path.split("/").at(-1)!
@@ -80,7 +80,7 @@ test("shows the account address, the trust command, connected eXe devices, and o
   await expect(card.getByText("在线", { exact: true })).toHaveCount(1)
   await expect(card.getByText("离线", { exact: true })).toHaveCount(2)
   await expect(card.getByText("从未上线", { exact: false })).toBeVisible()
-  // An eXe device handles its own upgrades and cannot be shared, but supports connection checks.
+  // An eXe device handles its own upgrades and supports connection checks.
   await expect(card.getByRole("button", { name: "升级 Worker" })).toHaveCount(0)
   await expect(card.getByRole("button", { name: "共享访问" })).toHaveCount(0)
   await card.getByRole("button", { name: "运行连接检查" }).first().click()

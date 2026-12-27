@@ -58,7 +58,7 @@ The share includes user messages, assistant output, displayed reasoning summarie
 checkpoints, tool calls/results and recorded images. Existing text or images may
 contain confidential information: **sharing does not automatically redact recorded
 content**. A approves the whole conversation and its future content, not only the
-currently expanded visual portion. Worker sharing remains a separate permission.
+currently expanded visual portion.
 
 Shared endpoints return explicit DTOs rather than the owner configuration view.
 Thread metadata omits upstream IDs, external integration references, defaults and

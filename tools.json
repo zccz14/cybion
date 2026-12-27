@@ -13,7 +13,7 @@
     {
       "type": "function",
       "name": "cybion_list_workers",
-      "description": "List owned and shared devices (worker_id, label, owner_user_id, access, kind, status) from the controller: paired Cybion Workers (kind \"worker\") and eXe devices (kind \"exe\", carrying the address that device trusts). Every device tool call must include an exact worker_id from this list; never choose a device implicitly. Online status is what the last check saw, and availability is checked again when a device tool is called. Both paired Workers and eXe devices support bash and view_image (for browser or desktop automation, invoke `agent-browser` or `agent-desktop` via bash and inspect screenshots with view_image).",
+      "description": "List your connected devices (worker_id, label, kind, status) from the controller: paired Cybion Workers (kind \"worker\") and eXe devices (kind \"exe\", carrying the address that device trusts). Every device tool call must include an exact worker_id from this list; never choose a device implicitly. Online status is what the last check saw, and availability is checked again when a device tool is called. Both paired Workers and eXe devices support bash and view_image (for browser or desktop automation, invoke `agent-browser` or `agent-desktop` via bash and inspect screenshots with view_image).",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -176,7 +176,7 @@
           },
           "worker_id": {
             "type": "string",
-            "description": "Exact worker_id from cybion_list_workers, of a Worker you own — shared Workers cannot run machines. The command runs there through the normal Worker protocol (bash with timeout_seconds=300). On create required; changing it moves the machine and restarts the offline-notification episode."
+            "description": "Exact worker_id from cybion_list_workers. The command runs there through the normal Worker protocol (bash with timeout_seconds=300). On create required; changing it moves the machine and restarts the offline-notification episode."
           },
           "command": {
             "type": "string",
@@ -276,7 +276,7 @@
     {
       "type": "function",
       "name": "bash",
-      "description": "Run a shell command on the user's selected device: a Cybion Worker or an eXe device. On owned devices (`access` = `owner`), the controller automatically signs a short-lived Thread token and injects it as `$CYBION_THREAD_TOKEN` in the command's process environment (shared devices never receive it automatically). On an eXe device every call is a round trip through its relay, so prefer one command that does the whole job (`cd x && a && b`) over many small ones. To wait before the command runs, set delay_seconds instead of embedding a `sleep`: embedded sleeps count toward call duration and misreport device performance.",
+      "description": "Run a shell command on the user's selected device: a Cybion Worker or an eXe device. The controller automatically signs a short-lived Thread token and injects it as `$CYBION_THREAD_TOKEN` in the command's process environment. On an eXe device every call is a round trip through its relay, so prefer one command that does the whole job (`cd x && a && b`) over many small ones. To wait before the command runs, set delay_seconds instead of embedding a `sleep`: embedded sleeps count toward call duration and misreport device performance.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -434,7 +434,7 @@
     {
       "type": "function",
       "name": "create_thread_token",
-      "description": "Sign a JWT that proves which Thread this is and who owns it, expiring in 60 seconds: `sub` is this Thread's id, `user_id` is the owning user's id, `iss` is https://cybion.ntnl.io, and the public key is published at https://cybion.ntnl.io/.well-known/jwks.json, so a service that created this Thread verifies the token itself and never holds a Cybion secret. On owned devices, `bash` already injects a fresh Thread token into `$CYBION_THREAD_TOKEN` automatically — use that directly instead of calling this tool first. Only call `create_thread_token` when running on a shared device, when you need a token in conversation directly, or when a long command needs a fresh token. Send it as `Authorization: Bearer`; it grants nothing on its own — the verifier decides what its record of this Thread id and user id may do.",
+      "description": "Sign a JWT that proves which Thread this is and who owns it, expiring in 60 seconds: `sub` is this Thread's id, `user_id` is the owning user's id, `iss` is https://cybion.ntnl.io, and the public key is published at https://cybion.ntnl.io/.well-known/jwks.json, so a service that created this Thread verifies the token itself and never holds a Cybion secret. `bash` already injects a fresh Thread token into `$CYBION_THREAD_TOKEN` automatically — use that directly instead of calling this tool first. Only call `create_thread_token` when you need a token in conversation directly or when a long command needs a fresh token. Send it as `Authorization: Bearer`; it grants nothing on its own — the verifier decides what its record of this Thread id and user id may do.",
       "parameters": {
         "type": "object",
         "properties": {},

@@ -16,7 +16,7 @@ Documentation is organized by reader intent and depth:
 | Understand Context (Manual / Note / Archive / World) | [Glossary](concepts/glossary.md) · [Thread context replay](reference/context.md) · [Sticky notes](reference/notes.md) |
 | Run automated self-checks and self-repair | [Ultimate machines](guides/machines.md) |
 | Drive Cybion from another service | [Integration API](guides/api.md) · [Thread identity](reference/thread-identity.md) |
-| Share Threads or Workers with other users | [Thread sharing](guides/thread-sharing.md) · [Worker sharing](guides/worker-sharing.md) |
+| Share Threads with other users | [Thread sharing](guides/thread-sharing.md) |
 
 ## Guides (`guides/`)
 
@@ -26,7 +26,6 @@ Documentation is organized by reader intent and depth:
 - [Ultimate machines](guides/machines.md) — scheduled check commands and automatic repair Threads.
 - [Integration API](guides/api.md) — API keys, Thread lifecycle endpoints, context injection, and Thread identity verification.
 - [Thread sharing](guides/thread-sharing.md) — read-only conversation sharing and revocation.
-- [Worker sharing](guides/worker-sharing.md) — lending device execution without sharing credentials or Threads.
 
 ## Concepts (`concepts/`)
 

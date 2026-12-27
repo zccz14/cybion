@@ -693,7 +693,6 @@ pub(super) fn claim_check(
         input_record_id: None,
         name: "diagnostics".into(),
         arguments: json!({}),
-        is_shared: false,
     }))
 }
 

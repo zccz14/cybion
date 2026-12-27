@@ -101,15 +101,6 @@ pub(super) fn register(
             let message = "Worker restarted; its result was lost. The operation may already have happened; verify before repeating side effects.";
             let result =
                 json!({"error":message,"code":"worker_restarted","execution_outcome":"unknown"});
-            let foreign: bool = tx.query_row(
-                "SELECT caller_user_id IS NOT NULL FROM worker_calls WHERE id=?",
-                [&id],
-                |r| r.get(0),
-            )?;
-            if foreign {
-                tx.execute("UPDATE worker_calls SET status='failed',error=?,failure_code='worker_restarted',completed_at=? WHERE id=?",params![message,now(),id])?;
-                continue;
-            }
             let machine: bool = tx.query_row(
                 "SELECT machine_id IS NOT NULL FROM worker_calls WHERE id=?",
                 [&id],
@@ -192,8 +183,8 @@ pub(super) fn replay(
     id: &str,
 ) -> Result<Option<WorkerCall>, ApiError> {
     let tx = c.unchecked_transaction()?;
-    let call = tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json,caller_user_id IS NOT NULL FROM worker_calls WHERE id=? AND worker_id=? AND status='delivered' AND worker_boot_id=? AND received_at IS NULL AND dispatch_retry_at<=?",params![id,worker,boot,now()],call_row).optional()?;
-    if call.is_some() && !worker_sharing::gate(&tx, id)? {
+    let call = tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json FROM worker_calls WHERE id=? AND worker_id=? AND status='delivered' AND worker_boot_id=? AND received_at IS NULL AND dispatch_retry_at<=?",params![id,worker,boot,now()],call_row).optional()?;
+    if call.is_some() && !workers::gate(&tx, id)? {
         tx.commit()?;
         return Ok(None);
     }
@@ -208,7 +199,6 @@ fn call_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerCall> {
         input_record_id: r.get(2)?,
         name: r.get(3)?,
         arguments: serde_json::from_str(&arguments).map_err(|_| rusqlite::Error::InvalidQuery)?,
-        is_shared: r.get(5)?,
     })
 }
 
@@ -244,11 +234,11 @@ pub(super) fn claim(
     // time lets due retries compete ahead of later arrivals, rather than
     // putting every new (retry_at=0) job ahead of retries forever.
     for _ in 0..DISPATCH_BATCH {
-        let call=tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json,caller_user_id IS NOT NULL FROM worker_calls INDEXED BY worker_calls_queued WHERE worker_id=? AND status='queued' AND MAX(created_at,dispatch_retry_at)<=? ORDER BY MAX(created_at,dispatch_retry_at),created_at,id LIMIT 1",params![worker,now()],call_row).optional()?;
+        let call=tx.query_row("SELECT id,thread_id,input_record_id,name,arguments_json FROM worker_calls INDEXED BY worker_calls_queued WHERE worker_id=? AND status='queued' AND MAX(created_at,dispatch_retry_at)<=? ORDER BY MAX(created_at,dispatch_retry_at),created_at,id LIMIT 1",params![worker,now()],call_row).optional()?;
         let Some(call) = call else {
             break;
         };
-        if !worker_sharing::gate(&tx, &call.id)? {
+        if !workers::gate(&tx, &call.id)? {
             continue;
         }
         tx.execute("UPDATE worker_calls SET status='delivered',started_at=?,worker_boot_id=?,dispatch_retry_at=0 WHERE id=?",params![now(),boot,call.id])?;
@@ -316,7 +306,7 @@ enum OutboundEvent {
 /// call just before delivery. Shared-worker calls (`is_shared`) and non-thread
 /// calls are never given a token, and SQLite never stores it.
 async fn prepare_outbound_call(state: &AppState, user: &User, mut call: WorkerCall) -> WorkerCall {
-    if call.name == "bash" && !call.is_shared && !call.thread_id.is_empty() {
+    if call.name == "bash" && !call.thread_id.is_empty() {
         let timeout = call
             .arguments
             .get("timeout_seconds")

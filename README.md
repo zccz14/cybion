@@ -167,7 +167,7 @@ Full index: [docs/README.md](docs/README.md)
 
 | Layer | Purpose | Key docs |
 | --- | --- | --- |
-| **Guides** | Step-by-step setup and operations | [First-use guidance](docs/guides/onboarding.md) · [Worker onboarding](docs/guides/worker-onboarding.md) · [eXe devices](docs/guides/exe-devices.md) · [Ultimate machines](docs/guides/machines.md) · [Integration API](docs/guides/api.md) · [Thread sharing](docs/guides/thread-sharing.md) · [Worker sharing](docs/guides/worker-sharing.md) |
+| **Guides** | Step-by-step setup and operations | [First-use guidance](docs/guides/onboarding.md) · [Worker onboarding](docs/guides/worker-onboarding.md) · [eXe devices](docs/guides/exe-devices.md) · [Ultimate machines](docs/guides/machines.md) · [Integration API](docs/guides/api.md) · [Thread sharing](docs/guides/thread-sharing.md) |
 | **Concepts** | Mental model, commitments, and boundaries | [Soul statements](docs/concepts/soul.md) · [Glossary](docs/concepts/glossary.md) · [Hosted service overview](docs/concepts/introduction.md) · [Product boundary](docs/concepts/product-boundary.md) |
 | **Reference** | Replay, storage, status, accounting, and parity specs | [Threads](docs/reference/threads.md) · [Context replay](docs/reference/context.md) · [Compaction](docs/reference/context_compacting.md) · [Notes](docs/reference/notes.md) · [History](docs/reference/history.md) · [Recovery](docs/reference/thread-recovery.md) · [Usage statistics](docs/reference/usage-statistics.md) · [Thread identity](docs/reference/thread-identity.md) |
 | **Design & Product** | UI design system and product positioning | [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md) |

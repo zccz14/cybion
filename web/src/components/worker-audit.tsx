@@ -8,8 +8,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { formattedTime } from "@zccz14/cybion-components/internal"
-import { ownedDevice, type Device } from "@/lib/worker-onboarding"
-import { ownWorkerCall, type WorkerCallAudit, type WorkerCallAuditPage } from "@/lib/worker-audit"
+import { type Device } from "@/lib/worker-onboarding"
+import { type WorkerCallAudit, type WorkerCallAuditPage } from "@/lib/worker-audit"
 
 const copy = {
   en: {
@@ -19,7 +19,7 @@ const copy = {
     auditThread: "Thread",
     auditStarted: "Started",
     workerAudit: "Worker call audit",
-    workerAuditDescription: "Calls on Workers you own, including calls from people you granted access to. Shared Worker results remain in your Threads.",
+    workerAuditDescription: "Calls on your connected devices.",
     workerAuditEmpty: "No Worker calls yet.",
     workerCall: "Call",
     workerArguments: "Arguments",
@@ -33,7 +33,7 @@ const copy = {
     previous: "Previous",
     next: "Next",
     pageSize: "Per page",
-    refresh: "Refresh details", details: "Arguments and result", caller: "Caller", privateThread: "Private Thread", retry: "Retry", loading: "Loading details…", unavailable: "Details unavailable", resource: "Worker resource",
+    refresh: "Refresh details", details: "Arguments and result", retry: "Retry", loading: "Loading details…", unavailable: "Details unavailable", resource: "Worker resource",
   },
   zh: {
     workers: "Worker",
@@ -42,7 +42,7 @@ const copy = {
     auditThread: "线程",
     auditStarted: "发起时间",
     workerAudit: "Worker 调用审计",
-    workerAuditDescription: "展示自有 Worker 上的调用，包括被授权用户发起的任务。使用他人共享设备的结果请在对应 Thread 中查看。",
+    workerAuditDescription: "展示已连接设备上的调用记录。",
     workerAuditEmpty: "尚无 Worker 调用。",
     workerCall: "调用",
     workerArguments: "参数",
@@ -56,7 +56,7 @@ const copy = {
     previous: "上一页",
     next: "下一页",
     pageSize: "每页",
-    refresh: "刷新详情", details: "参数与结果", caller: "调用者", privateThread: "私有 Thread", retry: "重试", loading: "正在加载详情…", unavailable: "详情不可用", resource: "Worker 资源",
+    refresh: "刷新详情", details: "参数与结果", retry: "重试", loading: "正在加载详情…", unavailable: "详情不可用", resource: "Worker 资源",
   },
 }
 
@@ -64,7 +64,6 @@ type Props = { language: "zh" | "en"; sessionId: string | null | undefined; requ
 export function WorkerAudit(props: Props) { return <WorkerAuditSession key={props.sessionId} {...props} /> }
 function WorkerAuditSession({ language, sessionId, request }: Props) {
   const t = (key: keyof typeof copy.en) => copy[language][key]
-  const identity = useQuery({ queryKey: ["me", sessionId], queryFn: ({ signal }) => request<{ user_id: string }>("/api/me", { signal }), staleTime: 60000, retry: false })
   const [status, setStatus] = useState<WorkerCallAudit["status"] | "all">("all")
   const [workerId, setWorkerId] = useState("all")
   const [page, setPage] = useState(1)
@@ -96,7 +95,7 @@ function WorkerAuditSession({ language, sessionId, request }: Props) {
           </Select>
           <Select value={workerId} onValueChange={(value) => { setWorkerId(value); setPage(1) }}>
             <SelectTrigger aria-label={t("workers")} size="sm"><SelectValue placeholder={t("workers")} /></SelectTrigger>
-            <SelectContent><SelectGroup><SelectItem value="all">{t("workers")}</SelectItem>{workers.data?.filter(ownedDevice).map((worker) => <SelectItem key={worker.id} value={worker.id}>{worker.label}</SelectItem>)}</SelectGroup></SelectContent>
+            <SelectContent><SelectGroup><SelectItem value="all">{t("workers")}</SelectItem>{workers.data?.map((worker) => <SelectItem key={worker.id} value={worker.id}>{worker.label}</SelectItem>)}</SelectGroup></SelectContent>
           </Select>
           <Select value={String(pageSize)} onValueChange={(value) => { setPageSize(Number(value)); setPage(1) }}>
             <SelectTrigger aria-label={t("pageSize")} size="sm"><SelectValue /></SelectTrigger>
@@ -105,12 +104,11 @@ function WorkerAuditSession({ language, sessionId, request }: Props) {
         </div>
       </CardHeader>
       <CardContent>
-        {identity.error && <RequestError label={t("retry")} error={identity.error} onRetry={() => void identity.refetch()} />}
         {workers.error && <RequestError label={t("retry")} error={workers.error} onRetry={() => void workers.refetch()} />}
         {query.error && <RequestError label={t("retry")} error={query.error} onRetry={() => void query.refetch()} />}
         {!query.data && !query.error && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner />{t("workerAudit")}</div>}
         {query.data && query.data.items.length === 0 && <p className="py-8 text-sm text-muted-foreground">{t("workerAuditEmpty")}</p>}
-        {query.data && query.data.items.length > 0 && <div className="overflow-x-auto"><table className="w-full min-w-[58rem] text-left text-sm"><thead className="border-b text-xs text-muted-foreground"><tr><th className="px-3 py-2 font-medium">{t("workerCall")}</th><th className="px-3 py-2 font-medium">{t("workers")}</th><th className="px-3 py-2 font-medium">{t("auditThread")}</th><th className="px-3 py-2 font-medium">{t("auditStatus")}</th><th className="px-3 py-2 font-medium">{t("auditStarted")}</th><th className="px-3 py-2 font-medium">{t("workerResult")}</th></tr></thead><tbody className="divide-y">{query.data.items.map((item) => <WorkerAuditRow key={`${sessionId}:${item.id}`} item={item} language={language} sessionId={sessionId} userId={identity.data?.user_id} request={request} />)}</tbody></table></div>}
+        {query.data && query.data.items.length > 0 && <div className="overflow-x-auto"><table className="w-full min-w-[58rem] text-left text-sm"><thead className="border-b text-xs text-muted-foreground"><tr><th className="px-3 py-2 font-medium">{t("workerCall")}</th><th className="px-3 py-2 font-medium">{t("workers")}</th><th className="px-3 py-2 font-medium">{t("auditThread")}</th><th className="px-3 py-2 font-medium">{t("auditStatus")}</th><th className="px-3 py-2 font-medium">{t("auditStarted")}</th><th className="px-3 py-2 font-medium">{t("workerResult")}</th></tr></thead><tbody className="divide-y">{query.data.items.map((item) => <WorkerAuditRow key={`${sessionId}:${item.id}`} item={item} language={language} sessionId={sessionId} request={request} />)}</tbody></table></div>}
         {query.data && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-4"><p className="text-sm text-muted-foreground">{range}</p><div className="flex gap-2"><Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>{t("previous")}</Button><Button size="sm" variant="outline" disabled={page >= totalPages} onClick={() => setPage((value) => value + 1)}>{t("next")}</Button></div></div>}
       </CardContent>
     </Card>
@@ -121,25 +119,25 @@ function RequestError({ error, onRetry, label }: { error: Error; onRetry: () => 
   return <Alert variant="destructive"><AlertDescription>{error.message}<Button variant="outline" size="sm" onClick={onRetry}>{label}</Button></AlertDescription></Alert>
 }
 
-function WorkerAuditRow({ item, language, sessionId, userId, request }: Props & { item: WorkerCallAudit; userId: string | undefined }) {
+function WorkerAuditRow({ item, language, sessionId, request }: Props & { item: WorkerCallAudit }) {
   const t = copy[language]
   const [open, setOpen] = useState(false)
   const detail = useQuery({
-    queryKey: ["worker-call-detail", sessionId, userId, item.id, item.status, item.completed_at],
+    queryKey: ["worker-call-detail", sessionId, item.id, item.status, item.completed_at],
     queryFn: ({ signal }) => request<WorkerCallAudit>(`/api/worker-calls/${encodeURIComponent(item.id)}`, { signal }),
-    enabled: open && Boolean(userId) && item.has_details,
+    enabled: open && item.has_details,
     staleTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     retry: false,
   })
-  const own = ownWorkerCall(item, userId)
   const statusLabel = { queued: t.workerQueued, delivered: t.workerDelivered, cancelled: t.workerCancelled, completed: t.workerCompleted, failed: t.workerFailed }[item.status]
   return <tr className="align-top">
     <td className="px-3 py-3"><code>{item.name}</code><p className="mt-1 text-xs text-muted-foreground">{item.id}</p></td>
     <td className="px-3 py-3"><p>{item.worker_label ?? item.worker_id}</p><p className="mt-1 font-mono text-xs text-muted-foreground">{item.worker_id}</p></td>
     <td className="max-w-64 px-3 py-3">
-      {own ? <><Link className="hover:underline" to={`/threads/${encodeURIComponent(item.thread_id)}`}>{item.thread_title || item.thread_id}</Link><p className="mt-1 font-mono text-xs text-muted-foreground">input #{item.input_record_id ?? "—"}</p></> : <><p className="text-xs text-muted-foreground">{t.caller}</p><code className="break-all text-xs">{item.caller_user_id}</code><p className="mt-1 text-xs text-muted-foreground">{t.privateThread}</p></>}
+      <Link className="hover:underline" to={`/threads/${encodeURIComponent(item.thread_id)}`}>{item.thread_title || item.thread_id}</Link>
+      <p className="mt-1 font-mono text-xs text-muted-foreground">input #{item.input_record_id ?? "—"}</p>
     </td>
     <td className="px-3 py-3"><Badge variant={item.status === "failed" ? "destructive" : item.status === "completed" ? "outline" : "secondary"}>{statusLabel}</Badge>{item.error && <p className="mt-2 max-w-64 break-words text-xs text-destructive">{item.error}</p>}</td>
     <td className="whitespace-nowrap px-3 py-3 text-xs text-muted-foreground">{formattedTime(language, item.created_at)}{item.completed_at && <><br />{formattedTime(language, item.completed_at)}</>}</td>
