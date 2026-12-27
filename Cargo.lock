@@ -1725,7 +1725,7 @@ dependencies = [
 [[package]]
 name = "reflex"
 version = "0.1.0"
-source = "git+https://github.com/zccz14/reflex?rev=008568ec2f409e8195cc57c30b27a604d0ec8def#008568ec2f409e8195cc57c30b27a604d0ec8def"
+source = "git+https://github.com/zccz14/reflex?rev=0b6276794e636720b9fda24eadd58ec7b623bc82#0b6276794e636720b9fda24eadd58ec7b623bc82"
 dependencies = [
  "clap",
  "regex",

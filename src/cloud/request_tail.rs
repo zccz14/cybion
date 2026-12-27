@@ -822,6 +822,11 @@ pub(super) fn append_with_reflex(
     ) {
         Ok(id) => Ok(Some(id)),
         Err(error) => {
+            if reflex_hint.is_some() {
+                // When a Reflex hint is being delivered inside a SAVEPOINT, do not
+                // swallow write failures or leave orphaned delivered feedback behind.
+                return Err(error);
+            }
             tracing::warn!(error = %error.message, "could not freeze a request tail");
             Ok(None)
         }

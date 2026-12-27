@@ -861,3 +861,2271 @@ fn candidate_json_parser_accepts_raw_and_fenced_responses() {
     assert_eq!(parsed.id, "learned-foo");
     assert_eq!(parsed.prompt, "Try another command.");
 }
+
+#[test]
+fn root_pretrigger_assignment_persists_before_any_hint_and_subthreads_inherit_immutably() {
+    let mut connection = reflex_connection();
+    let dir = tempfile::tempdir().unwrap();
+    let now_ts = now();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at,parent_thread_id)
+             VALUES('child-1','Child','model','running',?1,?1,'th')",
+            [now_ts],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at,parent_thread_id)
+             VALUES('grandchild-1','Grandchild','model','running',?1,?1,'child-1')",
+            [now_ts],
+        )
+        .unwrap();
+
+    assert_eq!(
+        reflex_runtime::resolve_root_thread_id(&connection, "th").unwrap(),
+        "th"
+    );
+    assert_eq!(
+        reflex_runtime::resolve_root_thread_id(&connection, "child-1").unwrap(),
+        "th"
+    );
+    assert_eq!(
+        reflex_runtime::resolve_root_thread_id(&connection, "grandchild-1").unwrap(),
+        "th"
+    );
+
+    // Pre-trigger: first request on root with zero failures still persists reflex_assignment.
+    let root_input = push_record(
+        &connection,
+        "th",
+        "input",
+        json!({ "role": "user", "content": "just say hello" }),
+    );
+    let hub_treat =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.0, true).unwrap();
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "th",
+        root_input,
+        None,
+        Some(&hub_treat),
+    )
+    .unwrap();
+
+    match reflex_runtime::load_root_assignment_state(&connection, "th").unwrap() {
+        reflex_runtime::RootAssignmentState::Assigned(rec) => {
+            assert_eq!(rec.arm, reflex_runtime::ExperimentArm::Treatment);
+            assert!(rec.eligible);
+        }
+        other => panic!("expected Assigned(Treatment), got {other:?}"),
+    }
+
+    // Even if global shadow_rate flips to 1.0 later, a grandchild inherits root's immutable Treatment arm.
+    let gc_input = push_record(
+        &connection,
+        "grandchild-1",
+        "input",
+        json!({ "role": "user", "content": "run failing command" }),
+    );
+    push_bash_call_and_result(
+        &connection,
+        "grandchild-1",
+        "gc-1",
+        "curl -s https://api.github.com/repos/zccz14/cybion",
+        22,
+        "",
+        "curl: (22) api.github.com returned 403 API rate limit exceeded",
+    );
+    push_bash_call_and_result(
+        &connection,
+        "grandchild-1",
+        "gc-2",
+        "curl -s https://api.github.com/repos/zccz14/cybion",
+        22,
+        "",
+        "curl: (22) api.github.com returned 403 API rate limit exceeded",
+    );
+    let hub_shadow =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 1.0, true).unwrap();
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "grandchild-1",
+        gc_input,
+        None,
+        Some(&hub_shadow),
+    )
+    .unwrap();
+
+    let assignment_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE kind='activity' AND json_extract(payload,'$.type')=?",
+            [reflex_runtime::ASSIGNMENT_TYPE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(assignment_count, 1);
+
+    let (status, root_id, arm): (String, String, String) = connection
+        .query_row(
+            "SELECT json_extract(payload,'$.status'),
+                    json_extract(payload,'$.root_thread_id'),
+                    json_extract(payload,'$.experiment_arm')
+             FROM history_records
+             WHERE thread_id='grandchild-1'
+               AND kind='activity'
+               AND json_extract(payload,'$.type')=?
+             ORDER BY id DESC LIMIT 1",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "delivered");
+    assert_eq!(root_id, "th");
+    assert_eq!(arm, "treatment");
+}
+
+#[test]
+fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candidate_shadow() {
+    let mut connection = reflex_connection();
+    let dir = tempfile::tempdir().unwrap();
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    let now_ts = now();
+
+    let mut store = reflex_store::UserReflexStore::from_pack(
+        reflex_runtime::builtin_pack(),
+        reflex_store::RuleOrigin::Builtin,
+        0.20,
+    );
+    store.rules.push(reflex_store::ManagedReflexRule {
+        rule: reflex::pack::ReflexRule {
+            id: "cand-pnpm-missing".to_owned(),
+            description: "Candidate trial rule".to_owned(),
+            condition: reflex::pack::Condition::All {
+                conditions: vec![
+                    reflex::pack::Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    reflex::pack::Condition::ExitNonZero,
+                    reflex::pack::Condition::StderrRegex {
+                        pattern: "command not found: pnpm".to_owned(),
+                    },
+                ],
+            },
+            prompt: "Prepend /opt/homebrew/bin before pnpm.".to_owned(),
+            max_lag: 4,
+            refractory_events: 6,
+            max_fires_per_session: 2,
+        },
+        origin: reflex_store::RuleOrigin::Learned,
+        stage: reflex_store::RuleStage::Candidate,
+        shadow_rate: 0.50,
+        created_at: now_ts,
+        updated_at: now_ts,
+        pruned_reason: None,
+        offline_replay: None,
+        source_cluster_id: None,
+    });
+    hub.reload_user_store("u1", store).unwrap();
+
+    // 1. ShadowControl root: both active and candidate rules MUST be 100% shadow_withheld.
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('root-ctrl','Ctrl','model','running',?1,?1)",
+            [now_ts],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "root-ctrl",
+        "activity",
+        json!({
+            "type": reflex_runtime::ASSIGNMENT_TYPE,
+            "version": 1,
+            "eligible": true,
+            "root_thread_id": "root-ctrl",
+            "arm": "shadow_control",
+            "shadow_rate": 0.20,
+        }),
+    );
+    let ctrl_in = push_record(
+        &connection,
+        "root-ctrl",
+        "input",
+        json!({ "role": "user", "content": "run pnpm" }),
+    );
+    push_bash_call_and_result(
+        &connection,
+        "root-ctrl",
+        "c1",
+        "pnpm test",
+        127,
+        "",
+        "zsh:1: command not found: pnpm",
+    );
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "root-ctrl",
+        ctrl_in,
+        None,
+        Some(&hub),
+    )
+    .unwrap();
+    let ctrl_status: String = connection
+        .query_row(
+            "SELECT json_extract(payload,'$.status') FROM history_records
+             WHERE thread_id='root-ctrl' AND kind='activity' AND json_extract(payload,'$.type')=?
+             ORDER BY id DESC LIMIT 1",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ctrl_status, "shadow_withheld");
+
+    // 2. Treatment roots: candidate rule follows conditional extra_rate = (0.50 - 0.20) / (1.0 - 0.20) = 0.375.
+    let mut delivered_cand = 0usize;
+    let mut shadow_cand = 0usize;
+    for i in 0..24 {
+        let tid = format!("root-treat-{i}");
+        connection
+            .execute(
+                "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+                 VALUES(?1,'Treat','model','running',?2,?2)",
+                params![tid, now_ts],
+            )
+            .unwrap();
+        push_record(
+            &connection,
+            &tid,
+            "activity",
+            json!({
+                "type": reflex_runtime::ASSIGNMENT_TYPE,
+                "version": 1,
+                "eligible": true,
+                "root_thread_id": tid,
+                "arm": "treatment",
+                "shadow_rate": 0.20,
+            }),
+        );
+        let inp = push_record(
+            &connection,
+            &tid,
+            "input",
+            json!({ "role": "user", "content": "run pnpm" }),
+        );
+        push_bash_call_and_result(
+            &connection,
+            &tid,
+            &format!("t-{i}"),
+            "pnpm test",
+            127,
+            "",
+            "zsh:1: command not found: pnpm",
+        );
+        recovery::current_context_with_reflex(
+            &mut connection,
+            dir.path(),
+            "u1",
+            &tid,
+            inp,
+            None,
+            Some(&hub),
+        )
+        .unwrap();
+        let status: String = connection
+            .query_row(
+                "SELECT json_extract(payload,'$.status') FROM history_records
+                 WHERE thread_id=?1 AND kind='activity' AND json_extract(payload,'$.type')=?2
+                 ORDER BY id DESC LIMIT 1",
+                params![tid, reflex_runtime::FEEDBACK_TYPE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let expected_shadow = reflex::protocol::should_shadow_withhold(
+            &format!("u1:{tid}"),
+            "cand-pnpm-missing",
+            (0.50_f64 - 0.20_f64) / (1.0_f64 - 0.20_f64),
+        );
+        assert_eq!(
+            status,
+            if expected_shadow {
+                "shadow_withheld"
+            } else {
+                "delivered"
+            }
+        );
+        if expected_shadow {
+            shadow_cand += 1;
+        } else {
+            delivered_cand += 1;
+        }
+    }
+    assert!(delivered_cand > 0 && shadow_cand > 0);
+}
+
+#[test]
+fn h2_root_task_itt_aggregates_subtree_costs_outcomes_unexposed_and_excludes_unassigned() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.20, true).unwrap();
+    let t0 = now();
+
+    // Seed a worker row so worker_calls foreign key is satisfied.
+    connection
+        .execute(
+            "INSERT INTO workers(id,label,token_hash,created_at,status)
+             VALUES('w1','MacMini','hash-1',?1,'online')",
+            [t0],
+        )
+        .unwrap();
+
+    // 1. Treatment root rt-t1 (settled_idle, exposed, with child + grandchild)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('rt-t1','T1','m','idle',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at,parent_thread_id)
+             VALUES('rt-t1-c1','T1-C1','m','idle',0,?1,?1,'rt-t1')",
+            [t0],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at,parent_thread_id)
+             VALUES('rt-t1-gc1','T1-GC1','m','idle',0,?1,?1,'rt-t1-c1')",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "rt-t1",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "rt-t1", "arm": "treatment" }),
+    );
+    push_record(
+        &connection,
+        "rt-t1-c1",
+        "activity",
+        json!({ "type": reflex_runtime::FEEDBACK_TYPE, "hint_id": "h1", "reflex_id": "github-403-use-gh", "status": "delivered" }),
+    );
+    // Root audit: $0.10, 10s, 1000 in (500 cached), 200 out
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('rt-t1','inference','m','completed',?1,?2,1000,200,500,100000000)",
+            params![t0, t0 + 10],
+        )
+        .unwrap();
+    // Grandchild audit: $0.05, 5s, compaction
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('rt-t1-gc1','compaction','m','completed',?1,?2,500,100,250,50000000)",
+            params![t0, t0 + 5],
+        )
+        .unwrap();
+    // Worker calls: 1 completed, 1 failed
+    connection
+        .execute(
+            "INSERT INTO worker_calls(id,worker_id,thread_id,name,arguments_json,status,created_at)
+             VALUES('wc-1','w1','rt-t1','bash','{}','completed',?1),
+                   ('wc-2','w1','rt-t1-c1','bash','{}','failed',?1)",
+            [t0],
+        )
+        .unwrap();
+
+    // 2. Treatment root rt-t2 (blocked, UNEXPOSED — must still be counted in ITT!)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('rt-t2','T2','m','idle',1,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "rt-t2",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "rt-t2", "arm": "treatment" }),
+    );
+    // $0.05, 25s, plus 1 settled request with NULL cost to test cost_coverage_rate
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('rt-t2','inference','m','completed',?1,?2,500,100,250,50000000),
+                   ('rt-t2','inference','m','failed',?1,?2,0,0,0,NULL)",
+            params![t0, t0 + 25],
+        )
+        .unwrap();
+
+    // 3. Treatment root rt-t3 (still running — included in root_tasks & total_cost_usd, excluded from settled averages)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('rt-t3','T3','m','running',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "rt-t3",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "rt-t3", "arm": "treatment" }),
+    );
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('rt-t3','inference','m','completed',?1,?2,200,50,100,900000000)",
+            params![t0, t0 + 100],
+        )
+        .unwrap();
+
+    // 4. ShadowControl root rt-c1 (failed, exposed)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('rt-c1','C1','m','failed',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "rt-c1",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "rt-c1", "arm": "shadow_control" }),
+    );
+    push_record(
+        &connection,
+        "rt-c1",
+        "activity",
+        json!({ "type": reflex_runtime::FEEDBACK_TYPE, "hint_id": "h2", "reflex_id": "github-403-use-gh", "status": "shadow_withheld" }),
+    );
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('rt-c1','inference','m','completed',?1,?2,1000,200,500,200000000)",
+            params![t0, t0 + 40],
+        )
+        .unwrap();
+
+    // 5. Legacy unassigned root in window with a reasoning audit (must NOT enter ITT, must be reported in unassigned_root_tasks_in_window)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('rt-legacy','Legacy','m','idle',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('rt-legacy','inference','m','completed',?1,?2,100,20,50,10000000)",
+            params![t0, t0 + 5],
+        )
+        .unwrap();
+
+    let report = hub.audit_user_db("u1", &connection, "30d").unwrap();
+    let h2 = &report.h2;
+    assert_eq!(h2.min_settled_per_arm, 30);
+    assert_eq!(h2.status, "collecting");
+    assert!(!h2.includes_offline_amortization);
+    assert_eq!(h2.unassigned_root_tasks_in_window, 1);
+
+    // Treatment arm checks
+    assert_eq!(h2.treatment.root_tasks, 3);
+    assert_eq!(h2.treatment.settled_root_tasks, 2);
+    assert_eq!(h2.treatment.exposed_root_tasks, 1);
+    assert_eq!(h2.treatment.settled_idle_n, 1);
+    assert_eq!(h2.treatment.blocked_n, 1);
+    assert_eq!(h2.treatment.failed_n, 0);
+    assert_eq!(h2.treatment.running_n, 1);
+    assert!((h2.treatment.settled_idle_rate.unwrap() - 0.5).abs() < 1e-6);
+    assert!((h2.treatment.blocked_rate.unwrap() - 0.5).abs() < 1e-6);
+    // Because rt-t2 has a settled request with NULL cost_usd_nanos, strict billing completeness
+    // refuses to fabricate mean/median cost (returns None) and reports 1 incomplete settled root.
+    assert_eq!(h2.treatment.cost_complete_settled_root_tasks, 1);
+    assert_eq!(h2.treatment.cost_incomplete_settled_root_tasks, 1);
+    assert!(h2.treatment.mean_cost_usd.is_none());
+    assert!(h2.treatment.median_cost_usd.is_none());
+    // Known total cost includes running rt-t3 ($0.90) -> $1.10
+    assert!((h2.treatment.known_total_cost_usd - 1.10).abs() < 1e-6);
+    // Settled billing coverage (settled roots only): 3 of 4 settled requests have cost_usd_nanos -> 0.75
+    assert!((h2.treatment.cost_coverage_rate.unwrap() - 0.75).abs() < 1e-6);
+    // Subthreads on settled roots: (2 + 0) / 2 = 1.0
+    assert!((h2.treatment.mean_subthreads.unwrap() - 1.0).abs() < 1e-6);
+    assert!((h2.treatment.worker_call_failure_rate.unwrap() - 0.5).abs() < 1e-6);
+    assert!((h2.treatment.cache_hit_rate.unwrap() - 0.5).abs() < 1e-6);
+    assert_eq!(h2.treatment.delivered_hints, 1);
+    assert_eq!(h2.treatment.compaction_requests, 1);
+
+    // ShadowControl arm checks
+    assert_eq!(h2.shadow_control.root_tasks, 1);
+    assert_eq!(h2.shadow_control.settled_root_tasks, 1);
+    assert_eq!(h2.shadow_control.failed_n, 1);
+    assert!((h2.shadow_control.mean_cost_usd.unwrap() - 0.20).abs() < 1e-6);
+    assert_eq!(h2.shadow_control.shadow_withheld_hints, 1);
+
+    // Cost deltas are None whenever either arm has incomplete billing on settled roots.
+    assert!(h2.mean_cost_delta_usd.is_none());
+    assert!(h2.mean_cost_delta_pct.is_none());
+    assert!((h2.settled_idle_rate_delta.unwrap() - 0.50).abs() < 1e-6);
+    let _ = dir;
+}
+
+#[test]
+fn audit_tapes_injects_session_start_dedup_without_pack_hash_mismatch_and_exposes_new_fields() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let compiled_pack = reflex_runtime::builtin_pack().compile().unwrap();
+    let live_pack_hash = compiled_pack.pack_hash.clone();
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.20, true).unwrap();
+    let t0 = now();
+
+    for (tid, status) in [("th-a", "delivered"), ("th-b", "shadow_withheld")] {
+        connection
+            .execute(
+                "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+                 VALUES(?1,?1,'m','idle',?2,?2)",
+                params![tid, t0],
+            )
+            .unwrap();
+        // Identical tool call / result sequence across two distinct threads
+        push_bash_call_and_result(
+            &connection,
+            tid,
+            "c1",
+            "curl https://api.github.com/repos/zccz14/cybion",
+            22,
+            "",
+            "api.github.com 403 rate limit",
+        );
+        push_record(
+            &connection,
+            tid,
+            "activity",
+            json!({
+                "type": reflex_runtime::FEEDBACK_TYPE,
+                "hint_id": format!("h-{tid}"),
+                "reflex_id": "github-403-use-gh",
+                "status": status,
+                "based_on_seq": 2,
+                "current_seq": 2,
+                "pack_hash": live_pack_hash,
+            }),
+        );
+        push_bash_call_and_result(
+            &connection,
+            tid,
+            "c2",
+            "gh api repos/zccz14/cybion",
+            0,
+            "ok",
+            "",
+        );
+    }
+
+    // Verify SessionStart is seq=1, carries session_id, omits pack_hash, and subsequent seq starts at 2.
+    let tape_a = reflex_runtime::build_thread_tape(&connection, "th-a").unwrap();
+    assert!(tape_a.len() >= 2);
+    assert_eq!(tape_a[0].seq, 1);
+    assert_eq!(tape_a[1].seq, 2);
+    match &tape_a[0].kind {
+        ::reflex::protocol::EventKind::SessionStart { meta, .. } => {
+            assert_eq!(meta.get("session_id").map(String::as_str), Some("th-a"));
+            assert!(!meta.contains_key("pack_hash"));
+        }
+        other => panic!("expected SessionStart at index 0, got {other:?}"),
+    }
+
+    let report = hub.audit_user_db("u1", &connection, "30d").unwrap();
+    assert_eq!(report.audit.tapes_analyzed, 2);
+    assert_eq!(report.audit.duplicate_tapes_skipped, 0);
+    assert_eq!(report.audit.mismatched_pack_tapes_skipped, 0);
+    assert_eq!(report.audit.total_delivered, 1);
+    assert_eq!(report.audit.total_shadow_withheld, 1);
+
+    // Ensure all new fields serialize cleanly in the API payload.
+    let serialized = serde_json::to_value(&report).unwrap();
+    assert!(serialized.get("h2").is_some());
+    let audit_json = serialized.get("audit").unwrap();
+    assert!(audit_json.get("stratified_repeat_reduction").is_some());
+    assert!(audit_json.get("truncated_n").is_some());
+    assert!(
+        audit_json
+            .get("receipts")
+            .unwrap()
+            .get("delayed_relapse")
+            .is_some()
+    );
+    assert!(
+        audit_json
+            .get("receipts")
+            .unwrap()
+            .get("truncated")
+            .is_some()
+    );
+}
+
+#[test]
+fn p0_1_legacy_root_with_preexisting_history_marked_ineligible_and_excluded_from_h2() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = now();
+
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('legacy-root','Legacy','m','running',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    // Simulate a thread that already had reasoning_audits before upgrading to Pre-Trigger ITT.
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('legacy-root','inference','m','completed',?1,?2,500,100,200,250000000)",
+            params![t0 - 10, t0 - 5],
+        )
+        .unwrap();
+    let inp = push_record(
+        &connection,
+        "legacy-root",
+        "input",
+        json!({ "role": "user", "content": "continue work" }),
+    );
+
+    // Even with shadow_rate = 1.0, this legacy root MUST be marked eligible=false and excluded from ShadowControl ITT.
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 1.0, true).unwrap();
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "legacy-root",
+        inp,
+        None,
+        Some(&hub),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        reflex_runtime::load_root_assignment_state(&connection, "legacy-root").unwrap(),
+        reflex_runtime::RootAssignmentState::Ineligible {
+            already_persisted: true
+        }
+    ));
+    let report = hub.audit_user_db("u1", &connection, "30d").unwrap();
+    assert_eq!(report.h2.treatment.root_tasks, 0);
+    assert_eq!(report.h2.shadow_control.root_tasks, 0);
+    assert_eq!(report.h2.legacy_ineligible_root_tasks_in_window, 1);
+}
+
+#[test]
+fn p0_2_and_p1_10_h2_strict_assigned_at_window_and_bounded_vm_steps_with_1000_old_threads() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.20, true).unwrap();
+    let now_ts = now();
+    let cutoff_30d = now_ts - 30 * 86_400;
+
+    // 1. One eligible root assigned inside window
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('in-win','InWin','m','idle',0,?1,?1)",
+            [now_ts - 100],
+        )
+        .unwrap();
+    persist_history_record(
+        &connection,
+        HistoryRecordInsert {
+            thread_id: "in-win",
+            kind: "activity",
+            payload: &json!({
+                "type": reflex_runtime::ASSIGNMENT_TYPE,
+                "version": 1,
+                "eligible": true,
+                "root_thread_id": "in-win",
+                "arm": "treatment",
+                "shadow_rate": 0.20,
+            }),
+            created_at: now_ts - 100,
+        },
+    )
+    .unwrap();
+
+    // 2. One root assigned 31 days ago, but updated_at = NOW (must NOT enter 30d H2!)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('old-assigned-recent-update','Old','m','idle',0,?1,?2)",
+            params![now_ts - 31 * 86_400, now_ts],
+        )
+        .unwrap();
+    persist_history_record(
+        &connection,
+        HistoryRecordInsert {
+            thread_id: "old-assigned-recent-update",
+            kind: "activity",
+            payload: &json!({
+                "type": reflex_runtime::ASSIGNMENT_TYPE,
+                "version": 1,
+                "eligible": true,
+                "root_thread_id": "old-assigned-recent-update",
+                "arm": "shadow_control",
+                "shadow_rate": 0.20,
+            }),
+            created_at: now_ts - 31 * 86_400,
+        },
+    )
+    .unwrap();
+
+    let measure_assign_scan_vm_steps = |conn: &Connection| -> i32 {
+        let mut stmt = conn
+            .prepare(
+                "SELECT h.thread_id, t.status, t.blocked, h.created_at,
+                        json_extract(h.payload, '$.eligible'), json_extract(h.payload, '$.arm')
+                 FROM history_records h
+                 CROSS JOIN threads t ON t.id = h.thread_id
+                 WHERE h.created_at >= ?1
+                   AND h.kind = 'activity'
+                   AND t.parent_thread_id IS NULL
+                   AND json_extract(h.payload, '$.type') = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM history_records h2
+                     WHERE h2.thread_id = h.thread_id
+                       AND h2.kind = 'activity'
+                       AND h2.id < h.id
+                       AND json_extract(h2.payload, '$.type') = ?2
+                   )
+                 ORDER BY h.created_at DESC, h.thread_id ASC",
+            )
+            .unwrap();
+        let count = stmt
+            .query_map(params![cutoff_30d, reflex_runtime::ASSIGNMENT_TYPE], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+            .count();
+        assert_eq!(count, 1);
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    };
+
+    let baseline_steps = measure_assign_scan_vm_steps(&connection);
+
+    // Insert 1,000 pre-window legacy root threads x 20 activity rows = 20,000 old rows!
+    {
+        let tx = connection.transaction().unwrap();
+        let old_ts = now_ts - 45 * 86_400;
+        for i in 0..1000 {
+            let tid = format!("old-root-{i}");
+            tx.execute(
+                "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+                 VALUES(?1,'Old','m','idle',0,?2,?2)",
+                params![tid, old_ts],
+            )
+            .unwrap();
+            for j in 0..20 {
+                tx.execute(
+                    "INSERT INTO history_records(thread_id,kind,payload,created_at)
+                     VALUES(?1,'activity','{\"type\":\"request_tail\"}',?2)",
+                    params![tid, old_ts + j],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    let steps_with_1000_old = measure_assign_scan_vm_steps(&connection);
+    // Index range scan on history_records(created_at, kind, ...) must stay nearly constant!
+    assert!(
+        (steps_with_1000_old - baseline_steps).abs() < 200,
+        "VM steps exploded across 20,000 pre-window rows: baseline={baseline_steps}, with_1000_old={steps_with_1000_old}"
+    );
+
+    let report = hub.audit_user_db("u1", &connection, "30d").unwrap();
+    assert_eq!(report.h2.total_eligible_root_tasks_in_window, 1);
+    assert_eq!(report.h2.treatment.root_tasks, 1);
+    assert_eq!(report.h2.shadow_control.root_tasks, 0);
+}
+
+#[test]
+fn p1_1_and_p1_2_subtree_running_keeps_root_unsettled_and_user_cancel_maps_to_stopped() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let t0 = now();
+
+    // Root 1: root is idle, but child thread is still running -> MUST be Running (right-censored)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('r-sub-run','R1','m','idle',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at,parent_thread_id)
+             VALUES('r-sub-run-child','C1','m','running',0,?1,?1,'r-sub-run')",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "r-sub-run",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "r-sub-run", "arm": "treatment" }),
+    );
+
+    // Root 2: root is idle, unblocked, but user cancelled it -> MUST be Stopped (not settled_idle!)
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('r-stopped','R2','m','idle',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "r-stopped",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "r-stopped", "arm": "treatment" }),
+    );
+    push_record(
+        &connection,
+        "r-stopped",
+        "input",
+        json!({ "role": "user", "content": "do something" }),
+    );
+    push_record(
+        &connection,
+        "r-stopped",
+        "activity",
+        json!({ "type": "thread_control", "action": "cancel" }),
+    );
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('r-stopped','inference','m','cancelled',?1,?2,100,10,50,10000000)",
+            params![t0, t0 + 2],
+        )
+        .unwrap();
+
+    let h2 = reflex_runtime::compute_h2_root_task_audit(&connection, t0 - 3600).unwrap();
+    assert_eq!(h2.treatment.root_tasks, 2);
+    assert_eq!(h2.treatment.running_n, 1);
+    assert_eq!(h2.treatment.settled_root_tasks, 1);
+    assert_eq!(h2.treatment.stopped_n, 1);
+    assert_eq!(h2.treatment.settled_idle_n, 0);
+    assert!((h2.treatment.stopped_rate.unwrap() - 1.0).abs() < 1e-6);
+    assert!((h2.treatment.settled_idle_rate.unwrap() - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignment_shadow_rate() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = now();
+
+    // Global hub has shadow_rate = 0.0 (different from root's frozen 0.20!)
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    let mut store = reflex_store::UserReflexStore::from_pack(
+        reflex_runtime::builtin_pack(),
+        reflex_store::RuleOrigin::Builtin,
+        0.95, // Even if rule store carries a stale high shadow_rate on an Active rule...
+    );
+    store.rules.push(reflex_store::ManagedReflexRule {
+        rule: reflex::pack::ReflexRule {
+            id: "cand-frozen-test".to_owned(),
+            description: "Candidate".to_owned(),
+            condition: reflex::pack::Condition::All {
+                conditions: vec![
+                    reflex::pack::Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    reflex::pack::Condition::ExitNonZero,
+                    reflex::pack::Condition::StderrRegex {
+                        pattern: "frozen_cand_sentinel".to_owned(),
+                    },
+                ],
+            },
+            prompt: "Fix frozen_cand_sentinel.".to_owned(),
+            max_lag: 4,
+            refractory_events: 6,
+            max_fires_per_session: 2,
+        },
+        origin: reflex_store::RuleOrigin::Learned,
+        stage: reflex_store::RuleStage::Candidate,
+        shadow_rate: 0.50,
+        created_at: t0,
+        updated_at: t0,
+        pruned_reason: None,
+        offline_replay: None,
+        source_cluster_id: None,
+    });
+    hub.reload_user_store("u1", store).unwrap();
+
+    // Treatment root with frozen assignment shadow_rate = 0.20
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('r-active','Active','m','running',?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "r-active",
+        "activity",
+        json!({
+            "type": reflex_runtime::ASSIGNMENT_TYPE,
+            "version": 1,
+            "eligible": true,
+            "root_thread_id": "r-active",
+            "arm": "treatment",
+            "shadow_rate": 0.20,
+        }),
+    );
+    let inp = push_record(
+        &connection,
+        "r-active",
+        "input",
+        json!({ "role": "user", "content": "fetch github" }),
+    );
+    push_bash_call_and_result(
+        &connection,
+        "r-active",
+        "c1",
+        "curl https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "r-active",
+        inp,
+        None,
+        Some(&hub),
+    )
+    .unwrap();
+    let active_status: String = connection
+        .query_row(
+            "SELECT json_extract(payload,'$.status') FROM history_records
+             WHERE thread_id='r-active' AND kind='activity' AND json_extract(payload,'$.type')=?
+             ORDER BY id DESC LIMIT 1",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Active rule in Treatment MUST deliver unconditionally regardless of stale 0.95 rule shadow_rate!
+    assert_eq!(active_status, "delivered");
+
+    // Candidate rule uses frozen assignment shadow_rate (0.40), NOT global hub shadow_rate (0.20)
+    for i in 0..16 {
+        let tid = format!("r-cand-frozen-{i}");
+        connection
+            .execute(
+                "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+                 VALUES(?1,'Cand','m','running',?2,?2)",
+                params![tid, t0],
+            )
+            .unwrap();
+        push_record(
+            &connection,
+            &tid,
+            "activity",
+            json!({
+                "type": reflex_runtime::ASSIGNMENT_TYPE,
+                "version": 1,
+                "eligible": true,
+                "root_thread_id": tid,
+                "arm": "treatment",
+                "shadow_rate": 0.40,
+            }),
+        );
+        let c_in = push_record(
+            &connection,
+            &tid,
+            "input",
+            json!({ "role": "user", "content": "run" }),
+        );
+        push_bash_call_and_result(
+            &connection,
+            &tid,
+            &format!("cf-{i}"),
+            "cmd",
+            1,
+            "",
+            "frozen_cand_sentinel",
+        );
+        recovery::current_context_with_reflex(
+            &mut connection,
+            dir.path(),
+            "u1",
+            &tid,
+            c_in,
+            None,
+            Some(&hub),
+        )
+        .unwrap();
+        let st: String = connection
+            .query_row(
+                "SELECT json_extract(payload,'$.status') FROM history_records
+                 WHERE thread_id=?1 AND kind='activity' AND json_extract(payload,'$.type')=?2
+                 ORDER BY id DESC LIMIT 1",
+                params![tid, reflex_runtime::FEEDBACK_TYPE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let expected_extra = (0.50_f64 - 0.40_f64) / (1.0_f64 - 0.40_f64);
+        let expected_shadow = reflex::protocol::should_shadow_withhold(
+            &format!("u1:{tid}"),
+            "cand-frozen-test",
+            expected_extra,
+        );
+        assert_eq!(
+            st,
+            if expected_shadow {
+                "shadow_withheld"
+            } else {
+                "delivered"
+            }
+        );
+    }
+}
+
+#[test]
+fn p1_4_h2_null_cost_or_null_cache_never_coerced_to_zero() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+    let t0 = now();
+
+    // Treatment: NULL cost and NULL cached_tokens
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('t-null','T','m','idle',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "t-null",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "t-null", "arm": "treatment" }),
+    );
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('t-null','inference','m','completed',?1,?2,1000,200,NULL,NULL)",
+            params![t0, t0 + 10],
+        )
+        .unwrap();
+
+    // ShadowControl: complete cost ($0.50) and complete cache
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('c-ok','C','m','idle',0,?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_record(
+        &connection,
+        "c-ok",
+        "activity",
+        json!({ "type": reflex_runtime::ASSIGNMENT_TYPE, "version": 1, "eligible": true, "root_thread_id": "c-ok", "arm": "shadow_control" }),
+    );
+    connection
+        .execute(
+            "INSERT INTO reasoning_audits(thread_id,request_kind,model,status,started_at,finished_at,input_tokens,output_tokens,cached_tokens,cost_usd_nanos)
+             VALUES('c-ok','inference','m','completed',?1,?2,1000,200,600,500000000)",
+            params![t0, t0 + 10],
+        )
+        .unwrap();
+
+    let h2 = reflex_runtime::compute_h2_root_task_audit(&connection, t0 - 3600).unwrap();
+    assert_eq!(h2.treatment.cost_incomplete_settled_root_tasks, 1);
+    assert!(h2.treatment.mean_cost_usd.is_none());
+    assert!(h2.treatment.median_cost_usd.is_none());
+    assert!(h2.treatment.p90_cost_usd.is_none());
+    assert!(h2.treatment.cache_hit_rate.is_none());
+    // Delta MUST be None (never fabricated as -$0.50 / -100%!)
+    assert!(h2.mean_cost_delta_usd.is_none());
+    assert!(h2.mean_cost_delta_pct.is_none());
+    // Shadow control arm itself is complete
+    assert!((h2.shadow_control.mean_cost_usd.unwrap() - 0.50).abs() < 1e-6);
+    assert!((h2.shadow_control.cache_hit_rate.unwrap() - 0.60).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread_fanout() {
+    use reflex::audit::AuditConfig;
+    use reflex::mine::MineConfig;
+    use reflex::protocol::{Event, EventKind, HintFeedbackStatus};
+    use std::collections::BTreeMap;
+
+    let t0 = now();
+    let mut store = reflex_store::UserReflexStore::from_pack(
+        reflex_runtime::builtin_pack(),
+        reflex_store::RuleOrigin::Builtin,
+        0.20,
+    );
+    store.rules.push(reflex_store::ManagedReflexRule {
+        rule: reflex::pack::ReflexRule {
+            id: "cand-fanout".to_owned(),
+            description: "Candidate".to_owned(),
+            condition: reflex::pack::Condition::All {
+                conditions: vec![
+                    reflex::pack::Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    reflex::pack::Condition::ExitNonZero,
+                    reflex::pack::Condition::StderrRegex {
+                        pattern: "fanout_err".to_owned(),
+                    },
+                ],
+            },
+            prompt: "Avoid fanout_err.".to_owned(),
+            max_lag: 4,
+            refractory_events: 6,
+            max_fires_per_session: 2,
+        },
+        origin: reflex_store::RuleOrigin::Learned,
+        stage: reflex_store::RuleStage::Candidate,
+        shadow_rate: 0.50,
+        created_at: t0,
+        updated_at: t0,
+        pruned_reason: None,
+        offline_replay: None,
+        source_cluster_id: None,
+    });
+
+    // Only 2 distinct roots (root-treat and root-shadow), each spawning 30 subthreads!
+    let mut tapes = Vec::new();
+    for i in 0..30_u64 {
+        for (root, status, repeat) in [
+            ("root-treat", HintFeedbackStatus::Delivered, false),
+            ("root-shadow", HintFeedbackStatus::ShadowWithheld, true),
+        ] {
+            let mut meta = BTreeMap::new();
+            meta.insert("session_id".to_owned(), format!("{root}-sub-{i}"));
+            meta.insert("root_thread_id".to_owned(), root.to_owned());
+            tapes.push(vec![
+                Event {
+                    seq: 1,
+                    ts_ms: 1 + i,
+                    kind: EventKind::SessionStart {
+                        goal: String::new(),
+                        cwd: String::new(),
+                        meta,
+                    },
+                },
+                Event {
+                    seq: 2,
+                    ts_ms: 2 + i,
+                    kind: EventKind::ToolResult {
+                        call_id: "c1".to_owned(),
+                        tool: "bash".to_owned(),
+                        exit_code: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: "fanout_err".to_owned(),
+                        duration_ms: 5,
+                        target: None,
+                    },
+                },
+                Event {
+                    seq: 3,
+                    ts_ms: 3 + i,
+                    kind: EventKind::HintFeedback {
+                        hint_id: format!("h-{root}-{i}"),
+                        reflex_id: "cand-fanout".to_owned(),
+                        status,
+                    },
+                },
+                Event {
+                    seq: 4,
+                    ts_ms: 4 + i,
+                    kind: EventKind::ToolResult {
+                        call_id: "c2".to_owned(),
+                        tool: "bash".to_owned(),
+                        exit_code: if repeat { 1 } else { 0 },
+                        stdout_tail: if repeat {
+                            String::new()
+                        } else {
+                            "ok".to_owned()
+                        },
+                        stderr_tail: if repeat {
+                            "fanout_err".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        duration_ms: 5,
+                        target: None,
+                    },
+                },
+            ]);
+        }
+    }
+
+    let (summary, _changed) = reflex_trainer::run_training_cycle_with_synthesizer(
+        &mut store,
+        &tapes,
+        0.20,
+        t0 + 3600,
+        &AuditConfig {
+            lookahead_events: 6,
+            min_samples: 5,
+        },
+        &MineConfig::default(),
+        |_c, _e| async { Err("no synth".to_owned()) },
+    )
+    .await
+    .unwrap();
+
+    // Only 1 distinct root per arm (< 5), so trainer MUST refuse automatic promotion!
+    assert_eq!(summary.promoted, 0);
+    assert_eq!(summary.pruned, 0);
+    let cand = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "cand-fanout")
+        .unwrap();
+    assert_eq!(cand.stage, reflex_store::RuleStage::Candidate);
+}
+
+#[test]
+fn p1_6_reflex_turn_savepoint_rolls_back_atomically_and_invalidates_session_on_failure() {
+    let mut connection = reflex_connection();
+    let dir = tempfile::tempdir().unwrap();
+    let inp = push_record(
+        &connection,
+        "th",
+        "input",
+        json!({ "role": "user", "content": "trigger fail" }),
+    );
+    push_bash_call_and_result(
+        &connection,
+        "th",
+        "c-savepoint",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    // Abort on reflex_feedback write (which happens AFTER persist_assignment inside SAVEPOINT reflex_turn)
+    connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_reflex_feedback
+             BEFORE INSERT ON history_records
+             WHEN NEW.kind = 'activity' AND json_extract(NEW.payload, '$.type') = 'reflex_feedback'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated_feedback_failure');
+             END;",
+        )
+        .unwrap();
+
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.0, true).unwrap();
+    let res = recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "th",
+        inp,
+        None,
+        Some(&hub),
+    );
+    assert!(res.is_err());
+
+    // Atomic rollback: zero reflex_assignment or reflex_feedback rows left behind!
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE kind='activity'
+               AND json_extract(payload,'$.type') IN (?1, ?2)",
+            params![
+                reflex_runtime::ASSIGNMENT_TYPE,
+                reflex_runtime::FEEDBACK_TYPE
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Drop the failure trigger and retry: invalidated session rebuilds cleanly and delivers the hint!
+    connection
+        .execute_batch("DROP TRIGGER fail_reflex_feedback;")
+        .unwrap();
+    let compiled = recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "th",
+        inp,
+        None,
+        Some(&hub),
+    )
+    .unwrap();
+    assert!(
+        compiled
+            .items
+            .last()
+            .and_then(|v| v["content"].as_str())
+            .unwrap_or("")
+            .contains("[reflex · github-403-use-gh]")
+    );
+    let feedback_after: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE kind='activity' AND json_extract(payload,'$.type')=?",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(feedback_after, 1);
+}
+
+#[test]
+fn p1_7_p1_8_p1_9_seq_matches_offline_cold_recovery_no_redeliver_and_mismatched_pack_hash_skipped()
+{
+    let mut connection = reflex_connection();
+    let dir = tempfile::tempdir().unwrap();
+    let inp = push_record(
+        &connection,
+        "th",
+        "input",
+        json!({ "role": "user", "content": "fetch github" }),
+    );
+    push_bash_call_and_result(
+        &connection,
+        "th",
+        "c1",
+        "curl -s https://api.github.com/repos/zccz14/reflex",
+        22,
+        "",
+        "curl: (22) api.github.com returned 403 API rate limit exceeded",
+    );
+
+    let hub1 =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.0, true).unwrap();
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "th",
+        inp,
+        None,
+        Some(&hub1),
+    )
+    .unwrap();
+
+    // P1-7: Online feedback's based_on_seq MUST match offline tape's ToolResult seq (seq=1 is SessionStart, seq=2 is input, seq=3 is ToolCall, seq=4 is ToolResult)
+    let (online_based_on_seq, online_hint_id): (u64, String) = connection
+        .query_row(
+            "SELECT json_extract(payload,'$.based_on_seq'), json_extract(payload,'$.hint_id')
+             FROM history_records
+             WHERE thread_id='th' AND kind='activity' AND json_extract(payload,'$.type')=?
+             ORDER BY id DESC LIMIT 1",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let tape = reflex_runtime::build_thread_tape(&connection, "th").unwrap();
+    let tool_result_seq = tape
+        .iter()
+        .find(|ev| matches!(ev.kind, ::reflex::protocol::EventKind::ToolResult { .. }))
+        .unwrap()
+        .seq;
+    assert_eq!(online_based_on_seq, tool_result_seq);
+    assert!(!online_hint_id.is_empty());
+
+    // P1-8: Simulate restart/cold reload immediately after feedback commits (BEFORE any new response_output).
+    // A brand-new ReflexHub MUST NOT re-deliver the already-acked hint!
+    let hub2 =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.0, true).unwrap();
+    let compiled2 = recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u1",
+        "th",
+        inp,
+        None,
+        Some(&hub2),
+    )
+    .unwrap();
+    let last_text = compiled2
+        .items
+        .last()
+        .and_then(|v| v["content"].as_str())
+        .unwrap_or("");
+    assert!(
+        !last_text.contains("[reflex · github-403-use-gh]"),
+        "cold recovery re-delivered already-acked hint: {last_text}"
+    );
+    let feedback_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE thread_id='th' AND kind='activity' AND json_extract(payload,'$.type')=?",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(feedback_count, 1);
+
+    // P1-9: A thread whose reflex_feedback carries an obsolete pack_hash MUST be skipped by upstream `audit_tapes`
+    let t0 = now();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('th-old-pack','OldPack','m','idle',?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    push_bash_call_and_result(
+        &connection,
+        "th-old-pack",
+        "c-old",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    push_record(
+        &connection,
+        "th-old-pack",
+        "activity",
+        json!({
+            "type": reflex_runtime::FEEDBACK_TYPE,
+            "hint_id": "h-old-pack",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "pack_hash": "deadbeef_obsolete_pack_hash",
+        }),
+    );
+
+    let audit_resp = hub2.audit_user_db("u1", &connection, "30d").unwrap();
+    assert_eq!(audit_resp.audit.tapes_analyzed, 1);
+    assert_eq!(audit_resp.audit.mismatched_pack_tapes_skipped, 1);
+}
+
+#[test]
+fn r2_p1_3_h2_detects_mixed_frozen_shadow_rates_and_suppresses_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = open_user(&dir.path().join("u-mixed.sqlite3"), true).unwrap();
+    let t0 = now();
+
+    // First half of window: 30 settled Treatment roots assigned under shadow_rate = 0.0
+    for i in 0..30 {
+        let tid = format!("root-t-{i}");
+        let ts = t0 - 3600 + i;
+        connection
+            .execute(
+                "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+                 VALUES(?1,'T','m','idle',0,?2,?2)",
+                params![tid, ts],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO history_records(thread_id,kind,payload,created_at)
+                 VALUES(?1,'activity',?2,?3)",
+                params![
+                    tid,
+                    json!({
+                        "type": reflex_runtime::ASSIGNMENT_TYPE,
+                        "root_thread_id": tid,
+                        "arm": "treatment",
+                        "shadow_rate": 0.0,
+                        "eligible": true,
+                        "assigned_at": ts,
+                    })
+                    .to_string(),
+                    ts,
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO reasoning_audits(thread_id,model,request_kind,status,cost_usd_nanos,input_tokens,output_tokens,cached_tokens,started_at,finished_at)
+                 VALUES(?1,'m','turn','completed',100000000,1000,200,500,?2,?3)",
+                params![tid, ts, ts + 4],
+            )
+            .unwrap();
+    }
+
+    // Second half of window: 30 settled ShadowControl roots assigned under shadow_rate = 1.0
+    for i in 0..30 {
+        let tid = format!("root-c-{i}");
+        let ts = t0 - 1800 + i;
+        connection
+            .execute(
+                "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+                 VALUES(?1,'C','m','idle',0,?2,?2)",
+                params![tid, ts],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO history_records(thread_id,kind,payload,created_at)
+                 VALUES(?1,'activity',?2,?3)",
+                params![
+                    tid,
+                    json!({
+                        "type": reflex_runtime::ASSIGNMENT_TYPE,
+                        "root_thread_id": tid,
+                        "arm": "shadow_control",
+                        "shadow_rate": 1.0,
+                        "eligible": true,
+                        "assigned_at": ts,
+                    })
+                    .to_string(),
+                    ts,
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO reasoning_audits(thread_id,model,request_kind,status,cost_usd_nanos,input_tokens,output_tokens,cached_tokens,started_at,finished_at)
+                 VALUES(?1,'m','turn','completed',250000000,1000,200,500,?2,?3)",
+                params![tid, ts, ts + 8],
+            )
+            .unwrap();
+    }
+
+    let h2 = reflex_runtime::compute_h2_root_task_audit(&connection, t0 - 86_400).unwrap();
+    assert_eq!(h2.treatment.settled_root_tasks, 30);
+    assert_eq!(h2.shadow_control.settled_root_tasks, 30);
+    assert!(
+        h2.mixed_shadow_rates,
+        "mixed shadow_rate cohorts must be flagged"
+    );
+    assert_eq!(h2.status, "mixed_cohorts");
+    assert!(h2.mean_cost_delta_usd.is_none());
+    assert!(h2.mean_cost_delta_pct.is_none());
+    assert!(h2.median_cost_delta_usd.is_none());
+    assert!(h2.settled_idle_rate_delta.is_none());
+    assert!(h2.mean_inference_secs_delta.is_none());
+}
+
+#[test]
+fn r2_p1_5_chronological_root_clustering_isolates_candidate_within_treatment_and_aligns_ui_with_trainer()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = open_user(&dir.path().join("u-cluster.sqlite3"), true).unwrap();
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.2, true).unwrap();
+    let live_pack_hash = hub
+        .audit_user_db("u-cluster", &connection, "30d")
+        .unwrap()
+        .pack_hash;
+    let t0 = now();
+
+    // (a) Chronological first-exposure ordering:
+    // Root A has older child (delivered at t0-500, updated_at=t0-500) and newer child
+    // (shadow_withheld at t0-100, updated_at=t0-100). Even though SQL fetches updated_at DESC,
+    // root clustering MUST pick the chronologically earliest exposure (delivered).
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('root-a',NULL,'RootA','m','idle',?1,?1)",
+            [t0 - 600],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('child-a-early','root-a','Early','m','idle',?1,?1)",
+            [t0 - 500],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('child-a-late','root-a','Late','m','idle',?1,?1)",
+            [t0 - 100],
+        )
+        .unwrap();
+
+    push_bash_call_and_result(
+        &connection,
+        "child-a-early",
+        "c-early",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    connection
+        .execute(
+            "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+            params![
+                "child-a-early",
+                json!({
+                    "type": reflex_runtime::FEEDBACK_TYPE,
+                    "hint_id": "h-early",
+                    "reflex_id": "github-403-use-gh",
+                    "status": "delivered",
+                    "shadow_scope": "treatment",
+                    "pack_hash": live_pack_hash,
+                })
+                .to_string(),
+                t0 - 500,
+            ],
+        )
+        .unwrap();
+
+    push_bash_call_and_result(
+        &connection,
+        "child-a-late",
+        "c-late",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    connection
+        .execute(
+            "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+            params![
+                "child-a-late",
+                json!({
+                    "type": reflex_runtime::FEEDBACK_TYPE,
+                    "hint_id": "h-late",
+                    "reflex_id": "github-403-use-gh",
+                    "status": "shadow_withheld",
+                    "shadow_scope": "root_control",
+                    "pack_hash": live_pack_hash,
+                })
+                .to_string(),
+                t0 - 100,
+            ],
+        )
+        .unwrap();
+
+    // (b) Isolate candidate_within_treatment shadow_withheld from root_control shadow pool:
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('root-b',NULL,'RootB','m','idle',?1,?1)",
+            [t0 - 50],
+        )
+        .unwrap();
+    push_bash_call_and_result(
+        &connection,
+        "root-b",
+        "c-b",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    connection
+        .execute(
+            "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+            params![
+                "root-b",
+                json!({
+                    "type": reflex_runtime::FEEDBACK_TYPE,
+                    "hint_id": "h-cand-within-treat",
+                    "reflex_id": "github-403-use-gh",
+                    "status": "shadow_withheld",
+                    "shadow_scope": "candidate_within_treatment",
+                    "pack_hash": live_pack_hash,
+                })
+                .to_string(),
+                t0 - 50,
+            ],
+        )
+        .unwrap();
+
+    let resp = hub.audit_user_db("u-cluster", &connection, "30d").unwrap();
+    let counts = resp.rule_clusters.get("github-403-use-gh").unwrap();
+    assert_eq!(
+        counts.distinct_treatment_roots, 1,
+        "earliest exposure on root-a (delivered) must win over later child"
+    );
+    assert_eq!(
+        counts.distinct_shadow_roots, 0,
+        "candidate_within_treatment shadow must NOT enter root_control shadow pool"
+    );
+    assert_eq!(counts.candidate_within_treatment_shadow_n, 1);
+    assert_eq!(resp.audit.total_delivered, 1);
+    assert_eq!(resp.audit.total_shadow_withheld, 0);
+
+    // (c) UI verdict MUST align with trainer root-count gating even under heavy subthread fan-out
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('root-shadow',NULL,'RootShadow','m','idle',?1,?1)",
+            [t0 - 40],
+        )
+        .unwrap();
+    for i in 0..35 {
+        let sub_t = format!("sub-t-{i}");
+        connection
+            .execute(
+                "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+                 VALUES(?1,'root-a','SubT','m','idle',?2,?2)",
+                params![sub_t, t0 - 30 + i],
+            )
+            .unwrap();
+        push_bash_call_and_result(
+            &connection,
+            &sub_t,
+            &format!("ct-{i}"),
+            "curl -s https://api.github.com/user",
+            22,
+            "",
+            "api.github.com returned 403 API rate limit exceeded",
+        );
+        connection
+            .execute(
+                "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+                params![
+                    sub_t,
+                    json!({
+                        "type": reflex_runtime::FEEDBACK_TYPE,
+                        "hint_id": format!("ht-{i}"),
+                        "reflex_id": "github-403-use-gh",
+                        "status": "delivered",
+                        "shadow_scope": "treatment",
+                        "pack_hash": live_pack_hash,
+                    })
+                    .to_string(),
+                    t0 - 30 + i,
+                ],
+            )
+            .unwrap();
+
+        let sub_s = format!("sub-s-{i}");
+        connection
+            .execute(
+                "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+                 VALUES(?1,'root-shadow','SubS','m','idle',?2,?2)",
+                params![sub_s, t0 - 30 + i],
+            )
+            .unwrap();
+        push_bash_call_and_result(
+            &connection,
+            &sub_s,
+            &format!("cs-{i}"),
+            "curl -s https://api.github.com/user",
+            22,
+            "",
+            "api.github.com returned 403 API rate limit exceeded",
+        );
+        connection
+            .execute(
+                "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+                params![
+                    sub_s,
+                    json!({
+                        "type": reflex_runtime::FEEDBACK_TYPE,
+                        "hint_id": format!("hs-{i}"),
+                        "reflex_id": "github-403-use-gh",
+                        "status": "shadow_withheld",
+                        "shadow_scope": "root_control",
+                        "pack_hash": live_pack_hash,
+                    })
+                    .to_string(),
+                    t0 - 30 + i,
+                ],
+            )
+            .unwrap();
+    }
+
+    let resp2 = hub.audit_user_db("u-cluster", &connection, "30d").unwrap();
+    let counts2 = resp2.rule_clusters.get("github-403-use-gh").unwrap();
+    assert_eq!(counts2.distinct_treatment_roots, 1);
+    assert_eq!(counts2.distinct_shadow_roots, 1);
+    let rule_audit = resp2
+        .audit
+        .rules
+        .iter()
+        .find(|r| r.rule_id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(
+        rule_audit.verdict,
+        ::reflex::audit::RuleVerdict::Collecting,
+        "UI audit verdict must be gated to Collecting when distinct roots < min_samples"
+    );
+}
+
+#[test]
+fn r2_p1_6_request_tail_insert_abort_rolls_back_savepoint_with_zero_residual_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut connection = open_user(&dir.path().join("u-tail-abort.sqlite3"), true).unwrap();
+    let t0 = now();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('th-tail','TailAbort','m','running',?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    let inp = push_record(
+        &connection,
+        "th-tail",
+        "input",
+        json!({"role": "user", "content": "fetch repo"}),
+    );
+    push_bash_call_and_result(
+        &connection,
+        "th-tail",
+        "c-tail",
+        "curl -s https://api.github.com/repos/zccz14/reflex",
+        22,
+        "",
+        "curl: (22) api.github.com returned 403 API rate limit exceeded",
+    );
+
+    // Trigger fails ONLY when request_tail is inserted (assignment and feedback succeed first).
+    connection
+        .execute_batch(
+            "CREATE TRIGGER abort_request_tail_insert
+             BEFORE INSERT ON history_records
+             WHEN NEW.kind = 'activity' AND json_extract(NEW.payload, '$.type') = 'request_tail'
+             BEGIN
+               SELECT RAISE(ABORT, 'inject_request_tail_failure');
+             END;",
+        )
+        .unwrap();
+
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.0, true).unwrap();
+    let err = recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u-tail-abort",
+        "th-tail",
+        inp,
+        None,
+        Some(&hub),
+    )
+    .expect_err(
+        "request_tail failure with delivered reflex hint must fail and roll back SAVEPOINT",
+    );
+    assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+    let residuals: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_records
+             WHERE thread_id='th-tail' AND kind='activity'
+               AND json_extract(payload,'$.type') IN (?1, ?2, 'request_tail')",
+            params![
+                reflex_runtime::ASSIGNMENT_TYPE,
+                reflex_runtime::FEEDBACK_TYPE
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        residuals, 0,
+        "SAVEPOINT rollback must leave zero reflex_assignment, reflex_feedback, or request_tail rows"
+    );
+}
+
+#[test]
+fn r2_p1_7_cold_recovery_over_128_protocol_records_matches_offline_seq_and_hint_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut connection = open_user(&dir.path().join("u-long.sqlite3"), true).unwrap();
+    let t0 = now();
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('th-long','LongThread','m','running',?1,?1)",
+            [t0],
+        )
+        .unwrap();
+    let inp = push_record(
+        &connection,
+        "th-long",
+        "input",
+        json!({"role": "user", "content": "long workflow"}),
+    );
+
+    // Push 68 harmless response_output + tool_output pairs (= 136 records + 1 input = 137 > 128)
+    for i in 0..68 {
+        push_bash_call_and_result(
+            &connection,
+            "th-long",
+            &format!("ok-{i}"),
+            "echo ok",
+            0,
+            "ok\n",
+            "",
+        );
+    }
+    // Final ToolCall + ToolResult triggers github-403-use-gh for the first time
+    push_bash_call_and_result(
+        &connection,
+        "th-long",
+        "trigger-final",
+        "curl -s https://api.github.com/repos/zccz14/reflex",
+        22,
+        "",
+        "curl: (22) api.github.com returned 403 API rate limit exceeded",
+    );
+
+    let pack = reflex_runtime::builtin_pack();
+    let compiled = pack.compile().unwrap();
+    let hub = reflex_runtime::ReflexHub::with_config(pack, 0.0, true).unwrap();
+    recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "u-long",
+        "th-long",
+        inp,
+        None,
+        Some(&hub),
+    )
+    .unwrap();
+
+    let (online_based_on_seq, online_hint_id): (u64, String) = connection
+        .query_row(
+            "SELECT json_extract(payload,'$.based_on_seq'), json_extract(payload,'$.hint_id')
+             FROM history_records
+             WHERE thread_id='th-long' AND kind='activity' AND json_extract(payload,'$.type')=?
+             ORDER BY id DESC LIMIT 1",
+            [reflex_runtime::FEEDBACK_TYPE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+
+    let (offline_tape, _) =
+        reflex_runtime::build_audit_tape(&connection, "th-long", "LongThread").unwrap();
+    let mut hidden = ::reflex::state::HiddenState::init(&compiled);
+    let mut offline_hints = Vec::new();
+    for ev in &offline_tape.events {
+        if matches!(ev.kind, ::reflex::protocol::EventKind::HintFeedback { .. }) {
+            break;
+        }
+        if let Ok(Some(h)) = hidden.step(&compiled, ev) {
+            offline_hints.push(h);
+        }
+    }
+    let offline_hint = offline_hints
+        .into_iter()
+        .find(|h| h.reflex_id == "github-403-use-gh")
+        .expect("offline replay must fire github-403-use-gh");
+
+    assert!(
+        online_based_on_seq > 135,
+        "expected full-stream seq > 135, got {online_based_on_seq}"
+    );
+    assert_eq!(
+        online_based_on_seq, offline_hint.based_on_seq,
+        "cold recovery based_on_seq must match offline build_audit_tape 1:1"
+    );
+    assert_eq!(
+        online_hint_id, offline_hint.hint_id,
+        "cold recovery hint_id must match offline build_audit_tape byte-for-byte"
+    );
+}
+
+#[tokio::test]
+async fn r2_p1_9_trainer_collect_inputs_skips_stale_pack_hash_tapes_and_does_not_promote_or_prune()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let connection = open_user(&dir.path().join("u-stale-trainer.sqlite3"), true).unwrap();
+    let t0 = now();
+
+    let mut store = reflex_store::UserReflexStore::from_pack(
+        reflex_runtime::builtin_pack(),
+        reflex_store::RuleOrigin::Builtin,
+        0.2,
+    );
+    // Add a Candidate rule targeting github-403-use-gh-like failure with a distinct id
+    let mut cand_rule = reflex_runtime::builtin_pack()
+        .rules
+        .into_iter()
+        .find(|r| r.id == "github-403-use-gh")
+        .unwrap();
+    cand_rule.id = "learned-stale-pack-test".to_owned();
+    store.rules.push(reflex_store::ManagedReflexRule {
+        rule: cand_rule,
+        origin: reflex_store::RuleOrigin::Learned,
+        stage: reflex_store::RuleStage::Candidate,
+        shadow_rate: reflex_store::CANDIDATE_SHADOW_RATE,
+        created_at: t0 - 1000,
+        updated_at: t0 - 1000,
+        pruned_reason: None,
+        source_cluster_id: None,
+        offline_replay: None,
+    });
+
+    // Insert 35 distinct Treatment roots (0% repeat) and 35 distinct ShadowControl roots (100% repeat),
+    // ALL tagged with an obsolete pack_hash that does NOT match store.compile_active().
+    for i in 0..35 {
+        let tid = format!("stale-treat-{i}");
+        connection
+            .execute(
+                "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+                 VALUES(?1,NULL,'StaleT','m','idle',?2,?2)",
+                params![tid, t0 - 500 + i],
+            )
+            .unwrap();
+        push_bash_call_and_result(
+            &connection,
+            &tid,
+            "c1",
+            "curl -s https://api.github.com/user",
+            22,
+            "",
+            "api.github.com returned 403 API rate limit exceeded",
+        );
+        push_record(
+            &connection,
+            &tid,
+            "activity",
+            json!({
+                "type": reflex_runtime::FEEDBACK_TYPE,
+                "hint_id": format!("h-st-{i}"),
+                "reflex_id": "learned-stale-pack-test",
+                "status": "delivered",
+                "shadow_scope": "treatment",
+                "pack_hash": "obsolete-pack-hash-v0",
+            }),
+        );
+        push_bash_call_and_result(&connection, &tid, "c2", "gh api /user", 0, "{}", "");
+
+        let sid = format!("stale-shadow-{i}");
+        connection
+            .execute(
+                "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+                 VALUES(?1,NULL,'StaleS','m','idle',?2,?2)",
+                params![sid, t0 - 500 + i],
+            )
+            .unwrap();
+        push_bash_call_and_result(
+            &connection,
+            &sid,
+            "c1",
+            "curl -s https://api.github.com/user",
+            22,
+            "",
+            "api.github.com returned 403 API rate limit exceeded",
+        );
+        push_record(
+            &connection,
+            &sid,
+            "activity",
+            json!({
+                "type": reflex_runtime::FEEDBACK_TYPE,
+                "hint_id": format!("h-ss-{i}"),
+                "reflex_id": "learned-stale-pack-test",
+                "status": "shadow_withheld",
+                "shadow_scope": "root_control",
+                "pack_hash": "obsolete-pack-hash-v0",
+            }),
+        );
+        push_bash_call_and_result(
+            &connection,
+            &sid,
+            "c2",
+            "curl -s https://api.github.com/user",
+            22,
+            "",
+            "api.github.com returned 403 API rate limit exceeded",
+        );
+    }
+
+    let inputs = reflex_trainer::collect_training_inputs(&connection, t0).unwrap();
+    assert_eq!(inputs.audit_tapes.len(), 70);
+
+    let (summary, _changed) = reflex_trainer::run_training_cycle_with_audit_and_mining_tapes(
+        &mut store,
+        &inputs.audit_tapes,
+        &inputs.mining_tapes,
+        0.2,
+        t0,
+        &::reflex::audit::AuditConfig::default(),
+        &::reflex::mine::MineConfig::default(),
+        |_cluster, _existing| async { Err("synthesis disabled in test".to_owned()) },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        summary.promoted, 0,
+        "stale pack_hash tapes must never trigger automatic promotion"
+    );
+    assert_eq!(
+        summary.pruned, 0,
+        "stale pack_hash tapes must never trigger automatic pruning"
+    );
+    let cand = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "learned-stale-pack-test")
+        .unwrap();
+    assert_eq!(cand.stage, reflex_store::RuleStage::Candidate);
+}
+
+#[test]
+fn r3_p1_5a_per_feedback_timestamp_wins_within_root_rule_even_when_sibling_fired_other_rule_earlier()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = open_user(&dir.path().join("u-r3-p15a.sqlite3"), true).unwrap();
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.2, true).unwrap();
+    let live_pack_hash = hub
+        .audit_user_db("u-r3-p15a", &connection, "30d")
+        .unwrap()
+        .pack_hash;
+    let base = now() - 1000;
+
+    // Same root `root-x` with two sibling threads:
+    // - Thread A fires Rule X (`curl-404-or-html`) at t=base+10 (delivered), then Rule R (`github-403-use-gh`) at t=base+30 (delivered).
+    // - Thread B fires Rule R (`github-403-use-gh`) at t=base+20 (shadow_withheld, root_control).
+    // For Rule R, Thread B (t=base+20) MUST win over Thread A (t=base+30) even though Thread A's earliest feedback overall was t=base+10!
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('root-x',NULL,'RootX','m','idle',?1,?1)",
+            [base],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('child-a','root-x','ChildA','m','idle',?1,?2)",
+            params![base + 5, base + 30],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at)
+             VALUES('child-b','root-x','ChildB','m','idle',?1,?2)",
+            params![base + 15, base + 20],
+        )
+        .unwrap();
+
+    // Thread A: Rule X at base+10, then Rule R at base+30
+    push_bash_call_and_result(
+        &connection,
+        "child-a",
+        "ca-1",
+        "python3 missing.py",
+        2,
+        "",
+        "python3: can't open file 'missing.py': [Errno 2] No such file or directory",
+    );
+    connection
+        .execute(
+            "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+            params![
+                "child-a",
+                json!({
+                    "type": reflex_runtime::FEEDBACK_TYPE,
+                    "hint_id": "h-a-rule-x",
+                    "reflex_id": "missing-file-inspect-first",
+                    "status": "delivered",
+                    "shadow_scope": "treatment",
+                    "pack_hash": live_pack_hash,
+                })
+                .to_string(),
+                base + 10,
+            ],
+        )
+        .unwrap();
+    push_bash_call_and_result(
+        &connection,
+        "child-a",
+        "ca-2",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    connection
+        .execute(
+            "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+            params![
+                "child-a",
+                json!({
+                    "type": reflex_runtime::FEEDBACK_TYPE,
+                    "hint_id": "h-a-rule-r",
+                    "reflex_id": "github-403-use-gh",
+                    "status": "delivered",
+                    "shadow_scope": "treatment",
+                    "pack_hash": live_pack_hash,
+                })
+                .to_string(),
+                base + 30,
+            ],
+        )
+        .unwrap();
+
+    // Thread B: Rule R at base+20 (earlier than Thread A's Rule R at base+30!)
+    push_bash_call_and_result(
+        &connection,
+        "child-b",
+        "cb-1",
+        "curl -s https://api.github.com/user",
+        22,
+        "",
+        "api.github.com returned 403 API rate limit exceeded",
+    );
+    connection
+        .execute(
+            "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?1,'activity',?2,?3)",
+            params![
+                "child-b",
+                json!({
+                    "type": reflex_runtime::FEEDBACK_TYPE,
+                    "hint_id": "h-b-rule-r",
+                    "reflex_id": "github-403-use-gh",
+                    "status": "shadow_withheld",
+                    "shadow_scope": "root_control",
+                    "pack_hash": live_pack_hash,
+                })
+                .to_string(),
+                base + 20,
+            ],
+        )
+        .unwrap();
+
+    let resp = hub.audit_user_db("u-r3-p15a", &connection, "30d").unwrap();
+    let rule_r = resp.rule_clusters.get("github-403-use-gh").unwrap();
+    assert_eq!(
+        rule_r.distinct_treatment_roots, 0,
+        "Thread A's Rule R at t+30 must NOT beat Thread B's Rule R at t+20"
+    );
+    assert_eq!(
+        rule_r.distinct_shadow_roots, 1,
+        "Thread B's Rule R at t+20 must win for (root-x, github-403-use-gh)"
+    );
+    let rule_r_audit = resp
+        .audit
+        .rules
+        .iter()
+        .find(|r| r.rule_id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(rule_r_audit.delivered_n, 0);
+    assert_eq!(rule_r_audit.shadow_n, 1);
+}

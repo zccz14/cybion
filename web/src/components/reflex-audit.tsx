@@ -19,6 +19,8 @@ type ReceiptCounts = {
   ignored: number
   backfire: number
   inconclusive: number
+  delayed_relapse?: number
+  truncated?: number
 }
 
 type RuleVerdict = "keep_proven" | "prune_no_lift" | "prune_harmful" | "collecting"
@@ -30,10 +32,17 @@ type RuleAudit = {
   delivered_n: number
   shadow_n: number
   dropped_stale_n: number
+  valid_treatment_n?: number
+  valid_shadow_n?: number
+  truncated_n?: number
   treatment_repeat_rate: number | null
   shadow_repeat_rate: number | null
+  treatment_short_repeat_rate?: number | null
+  shadow_short_repeat_rate?: number | null
+  delayed_relapse_rate?: number | null
   causal_lift: number | null
   z_score: number | null
+  fisher_p_value?: number | null
   estimated_prevented_repeats: number
   receipts: ReceiptCounts
   verdict: RuleVerdict
@@ -43,15 +52,87 @@ type AuditReport = {
   pack_id: string
   pack_hash: string
   tapes_analyzed: number
+  duplicate_tapes_skipped?: number
+  mismatched_pack_tapes_skipped?: number
+  unknown_rule_feedback_skipped?: number
+  invalid_feedback_skipped?: number
   total_delivered: number
   total_shadow_withheld: number
   total_dropped_stale: number
+  valid_treatment_n?: number
+  valid_shadow_n?: number
+  truncated_n?: number
   treatment_repeat_rate: number | null
   shadow_repeat_rate: number | null
+  treatment_short_repeat_rate?: number | null
+  shadow_short_repeat_rate?: number | null
+  delayed_relapse_rate?: number | null
   repeat_rate_reduction: number | null
+  stratified_repeat_reduction?: number | null
   estimated_prevented_repeats: number
   receipts: ReceiptCounts
   rules: RuleAudit[]
+}
+
+type RuleClusterCounts = {
+  distinct_treatment_roots: number
+  distinct_shadow_roots: number
+  candidate_within_treatment_shadow_n?: number
+}
+
+type H2ArmSummary = {
+  root_tasks: number
+  settled_root_tasks: number
+  exposed_root_tasks: number
+  delivered_root_tasks?: number
+  settled_idle_n: number
+  blocked_n: number
+  stopped_n?: number
+  failed_n: number
+  running_n: number
+  settled_idle_rate: number | null
+  blocked_rate: number | null
+  stopped_rate?: number | null
+  failed_rate: number | null
+  cost_complete_settled_root_tasks?: number
+  cost_incomplete_settled_root_tasks?: number
+  known_total_cost_usd?: number
+  total_cost_usd?: number
+  mean_cost_usd: number | null
+  median_cost_usd: number | null
+  p90_cost_usd: number | null
+  cost_coverage_rate: number | null
+  mean_requests: number | null
+  failed_requests?: number
+  compaction_requests?: number
+  mean_inference_secs: number | null
+  mean_subthreads: number | null
+  mean_worker_calls: number | null
+  worker_call_failure_rate: number | null
+  total_tokens: number
+  mean_tokens: number | null
+  cache_hit_rate: number | null
+  delivered_hints: number
+  shadow_withheld_hints: number
+  dropped_stale_hints: number
+}
+
+type H2RootTaskAudit = {
+  min_settled_per_arm: number
+  status: string
+  mixed_shadow_rates?: boolean
+  total_eligible_root_tasks_in_window?: number
+  truncated?: boolean
+  treatment: H2ArmSummary
+  shadow_control: H2ArmSummary
+  mean_cost_delta_usd: number | null
+  mean_cost_delta_pct: number | null
+  median_cost_delta_usd: number | null
+  settled_idle_rate_delta: number | null
+  mean_inference_secs_delta: number | null
+  unassigned_root_tasks_in_window: number
+  legacy_ineligible_root_tasks_in_window?: number
+  includes_offline_amortization: boolean
 }
 
 type CandidateReplaySummary = {
@@ -128,6 +209,8 @@ type ReflexAuditResponse = {
   pack_source: string
   rules: ReflexRuleSummary[]
   audit: AuditReport
+  rule_clusters?: Record<string, RuleClusterCounts>
+  h2?: H2RootTaskAudit
   recent_events: RecentReflexEvent[]
   evolution?: ReflexEvolutionSummary
 }
@@ -139,7 +222,7 @@ const copy = {
     w7d: "Last 7 days",
     w30d: "Last 30 days",
     refresh: "Refresh",
-    loading: "Loading Reflex causal audit…",
+    loading: "Loading Reflex experiment audit…",
     loadError: "Could not read Reflex audit",
     retry: "Retry",
     active: "Active",
@@ -154,18 +237,58 @@ const copy = {
     shadow: "Shadow withheld",
     stale: "Dropped stale",
     tapes: "Threads audited",
-    repeatReduction: "Repeat reduction",
-    prevented: "Prevented repeats",
-    receiptsTitle: "Honest 4-way receipts",
-    receiptsDesc: "Every delivered or shadow-withheld exposure is classified by the subsequent event window without claiming credit for noise.",
+    stratifiedReduction: "Stratified repeat reduction",
+    noSharedRule: "No shared rule",
+    crudeRef: "Crude: {value}",
+    prevented: "Net prevented repeats",
+    delayedRelapseRate: "Delayed relapse rate",
+    truncatedCount: "Window truncated",
+    filterAuditNote: "Filtered during audit:",
+    filterDuplicateTapes: "{n} duplicate tapes",
+    filterMismatchedPack: "{n} mismatched pack tapes",
+    filterUnknownRule: "{n} unknown-rule feedback",
+    filterInvalidFeedback: "{n} invalid feedback",
+    h2Title: "H2 Root-Task End-to-End ITT Comparison",
+    h2Desc: "Retained root-task ITT comparison (pre-trigger root assignment, including subthreads and unexposed root tasks). Compares hint injection vs. shadow withhold with sidecar active on both arms.",
+    h2StatusCollecting: "Collecting (need ≥ {n} settled/arm)",
+    h2StatusExploratory: "Exploratory root-task ITT comparison",
+    h2StatusMixedCohorts: "Mixed assignment rates (deltas suppressed)",
+    h2ColMetric: "Metric",
+    h2ColTreatment: "Treatment",
+    h2ColShadow: "Shadow Control",
+    h2ColDelta: "Delta (T − C)",
+    h2RowRootTasks: "ITT root tasks (total / settled / exposed / delivered)",
+    h2RowMeanCost: "Mean cost (settled complete-billing ITT)",
+    h2RowMedianCost: "Median cost (settled complete-billing ITT)",
+    h2RowP90Cost: "P90 cost (settled complete-billing ITT)",
+    h2RowCostCoverage: "Settled billing coverage (incomplete roots)",
+    h2RowSettledIdle: "Settled-idle rate (execution proxy, not human QA)",
+    h2RowBlocked: "Blocked rate",
+    h2RowStopped: "User-stopped rate (in ITT denominator)",
+    h2RowRunning: "In-flight / running (right-censored)",
+    h2RowFailed: "Failed rate",
+    h2RowMeanRequests: "Mean inference requests",
+    h2RowMeanInferenceSecs: "Mean cumulative inference secs (incl. compaction/title, not wall-clock)",
+    h2RowMeanSubthreads: "Mean subthreads",
+    h2RowWorkerFailure: "Local Worker call failure rate (excludes shared devices)",
+    h2RowCacheHit: "Prompt cache hit rate (complete settled reporting)",
+    h2NoteOfflineAmortization: "Compares hint injection vs. withhold (sidecar runs on both arms). Offline synthesis/maintenance costs are not amortized, and hard-deleted threads are not included in retained snapshots.",
+    h2NoteMixedCohorts: "This window mixes root tasks assigned under different frozen shadow_rate probabilities. Naive pooled deltas are suppressed to prevent Simpson's paradox; compare homogeneous cohorts instead.",
+    h2NoteTruncated: "Window truncated: showing latest {shown} of {total} eligible root tasks.",
+    h2NoteLegacyIneligible: "{n} legacy root tasks with pre-existing execution history were marked ineligible and excluded from ITT.",
+    h2NoteUnassigned: "{n} legacy root tasks in this window had no pre-trigger assignment and are excluded from ITT.",
+    receiptsTitle: "Honest 6-way receipts",
+    receiptsDesc: "Every delivered exposure is classified across both the immediate window and session tail without crediting truncated or relapsing runs.",
     breakOut: "Break out",
     ignored: "Ignored",
     backfire: "Backfire",
+    delayedRelapse: "Delayed relapse",
+    truncated: "Window truncated",
     inconclusive: "Inconclusive",
     evolutionTitle: "Autonomous learning & evolution",
-    evolutionDesc: "Background conditioning mines uncovered repeating failures, gates synthesized candidates via offline replay, hot-reloads trials at 50% Shadow RCT, and promotes or prunes rules automatically.",
+    evolutionDesc: "Background conditioning mines uncovered repeating failures, gates synthesized candidates via offline replay, hot-reloads trials targeting 50% shadow (effective rate bounded by max(root_shadow, target)), and promotes or prunes rules automatically.",
     metricActiveRules: "Active rules",
-    metricCandidates: "In trial (50% RCT)",
+    metricCandidates: "In trial (target 50% shadow)",
     metricLearned: "Auto-learned",
     metricPruned: "Auto-pruned",
     lastTrainRun: "Last patrol",
@@ -183,14 +306,18 @@ const copy = {
     evPrunedNoLift: "Pruned (no lift)",
     evPrunedHarmful: "Pruned (harmful)",
     evRejected: "Gate rejected",
-    rulesTableTitle: "Rule causal P&L",
-    rulesTableDesc: "Treatment vs. Shadow Holdout comparison per rule. Verdicts settle once both arms reach minimum sample size.",
+    rulesTableTitle: "Rule exploratory comparison",
+    rulesTableDesc: "Exploratory local signal (use root-task H2 ITT as the product-level criterion). Exact Fisher test requires sufficient valid non-truncated samples per arm.",
     colRule: "Rule",
     colDelivered: "Delivered",
     colShadow: "Shadow",
+    colValidSamples: "Valid (T / S)",
+    colDistinctRoots: "Distinct roots (T / S)",
     colTreatRepeat: "Treat repeat",
     colShadowRepeat: "Shadow repeat",
-    colLift: "Causal lift",
+    colDelayedRelapse: "Delayed relapse",
+    colLift: "Exploratory lift",
+    colFisherP: "p (benefit)",
     colVerdict: "Verdict",
     recentTitle: "Recent reflex firings",
     recentDesc: "Latest delivered, shadow-withheld, and stale-dropped events across your Threads.",
@@ -209,7 +336,7 @@ const copy = {
     stageActive: "Active",
     stageCandidate: "Trial",
     stagePruned: "Pruned",
-    verdictKeep: "KEEP PROVEN",
+    verdictKeep: "KEEP (EXPLORATORY)",
     verdictPruneNoLift: "PRUNE NO LIFT",
     verdictPruneHarmful: "PRUNE HARMFUL",
     verdictCollecting: "COLLECTING",
@@ -224,7 +351,7 @@ const copy = {
     w7d: "最近 7 天",
     w30d: "最近 30 天",
     refresh: "刷新",
-    loading: "正在读取条件反射因果审计…",
+    loading: "正在读取条件反射实验审计…",
     loadError: "读取条件反射审计失败",
     retry: "重试",
     active: "运行中",
@@ -239,18 +366,58 @@ const copy = {
     shadow: "阴影对照憋住",
     stale: "过时丢弃",
     tapes: "审计线程数",
-    repeatReduction: "复犯率下降",
-    prevented: "估计止损复犯",
-    receiptsTitle: "诚实四分类收据",
-    receiptsDesc: "对每次触发后的真实事件窗口进行客观归类，不把噪音或无效提醒算作功劳。",
+    stratifiedReduction: "分层复犯率下降",
+    noSharedRule: "无共同可比较规则",
+    crudeRef: "粗汇总：{value}",
+    prevented: "估计净止损复犯",
+    delayedRelapseRate: "延迟复发率",
+    truncatedCount: "窗口截断数",
+    filterAuditNote: "审计过滤项：",
+    filterDuplicateTapes: "去重跳过 {n} 条磁带",
+    filterMismatchedPack: "规则包不匹配跳过 {n} 条",
+    filterUnknownRule: "未知规则反馈 {n} 条",
+    filterInvalidFeedback: "无效反馈 {n} 条",
+    h2Title: "H2 根任务级端到端 ITT 对比",
+    h2Desc: "保留根任务 ITT 观察对比（触发前根线程预分配，含整棵子线程树与未触发根任务）。衡量均运行 sidecar 时提示注入 vs 留空的边际差异。",
+    h2StatusCollecting: "样本收集中（每臂需 ≥ {n} 已结算根任务）",
+    h2StatusExploratory: "根任务级 ITT 观察对比",
+    h2StatusMixedCohorts: "混合分配率队列（已隐藏净差）",
+    h2ColMetric: "指标",
+    h2ColTreatment: "实验臂 (Treatment)",
+    h2ColShadow: "阴影对照臂 (Shadow)",
+    h2ColDelta: "净差 (实验 − 对照)",
+    h2RowRootTasks: "ITT 根任务数（总 / 已结算 / 曾触发 / 实际送达）",
+    h2RowMeanCost: "均值成本（已结算完整账单 ITT）",
+    h2RowMedianCost: "中位数成本（已结算完整账单 ITT）",
+    h2RowP90Cost: "P90 成本（已结算完整账单 ITT）",
+    h2RowCostCoverage: "已结算账单覆盖率（缺费根任务数）",
+    h2RowSettledIdle: "已完成未受阻率（执行态代理，非人工验收率）",
+    h2RowBlocked: "受阻率",
+    h2RowStopped: "用户取消率（保留在 ITT 分母中）",
+    h2RowRunning: "运行中右删失根任务数",
+    h2RowFailed: "失败率",
+    h2RowMeanRequests: "平均推理请求数",
+    h2RowMeanInferenceSecs: "平均累计推理请求耗时（含压缩/标题等，非墙钟时间）",
+    h2RowMeanSubthreads: "平均子线程数",
+    h2RowWorkerFailure: "本地 Worker 调用失败率（不含共享设备）",
+    h2RowCacheHit: "缓存命中率（仅完整上报已结算请求）",
+    h2NoteOfflineAmortization: "注：比较的是均运行 sidecar 时的提示注入 vs 留空边际差异；未含离线合成与维护摊销；基于仍保留的根任务快照（已硬删除线程不计入）。",
+    h2NoteMixedCohorts: "注意：当前窗口混合了不同冻结分配率（shadow_rate）下入组的根任务，为避免辛普森悖论已隐藏直接汇总净差，请按单一分配率队列分别对照。",
+    h2NoteTruncated: "窗口已截断：仅统计最近 {shown} / {total} 个合格根任务。",
+    h2NoteLegacyIneligible: "窗口内有 {n} 个存在既有执行历史的旧根任务已标记为不入组（legacy_ineligible），未混入 ITT。",
+    h2NoteUnassigned: "窗口内另有 {n} 个尚未写入触发前分配账本的旧根任务，未混入 ITT 统计。",
+    receiptsTitle: "诚实六分类收据",
+    receiptsDesc: "同时核对短期窗口与会话尾部，不把窗口截断或延迟复发错算作有效破局。",
     breakOut: "成功破局",
     ignored: "无视继续",
     backfire: "反效果",
+    delayedRelapse: "延迟复发",
+    truncated: "窗口截断",
     inconclusive: "样本不足",
     evolutionTitle: "自动学习与演化闭环",
-    evolutionDesc: "后台自动挖掘未覆盖复犯痛点、合成最小候选规则并经历史磁带离线回放门禁防误报，通过后以 50% 阴影对照热加载试跑，样本达标后自动晋升或淘汰，无需人工运维。",
+    evolutionDesc: "后台自动挖掘未覆盖复犯痛点、合成最小候选规则并经历史磁带离线回放门禁防误报，通过后以目标 50% 阴影留空热加载试跑（实际留空率受 max(root_shadow, target) 约束），样本达标后自动晋升或淘汰，无需人工运维。",
     metricActiveRules: "正式生效规则",
-    metricCandidates: "试跑中（50% 对照）",
+    metricCandidates: "试跑中（目标 50% 留空）",
     metricLearned: "自动习得规则",
     metricPruned: "已自动淘汰",
     lastTrainRun: "上次巡检",
@@ -268,14 +435,18 @@ const copy = {
     evPrunedNoLift: "无增益自动淘汰",
     evPrunedHarmful: "有害自动淘汰",
     evRejected: "离线门禁拦截",
-    rulesTableTitle: "规则级因果损益表（Treatment vs. Shadow）",
-    rulesTableDesc: "每条规则对比实际送达组与阴影对照组（憋住不发但施加对称不应期）的后续复犯率，样本达标后自动执行晋升或淘汰。",
+    rulesTableTitle: "规则探索性对照表（Treatment vs. Shadow）",
+    rulesTableDesc: "探索性局部信号（以根任务级 H2 ITT 为产品级判据）。每条规则使用精确 Fisher 检验对比有效非截断样本。",
     colRule: "规则",
     colDelivered: "送达",
     colShadow: "对照",
+    colValidSamples: "有效样本 (T/S)",
+    colDistinctRoots: "独立根任务 (T/S)",
     colTreatRepeat: "送达复犯率",
     colShadowRepeat: "对照复犯率",
-    colLift: "因果净增益",
+    colDelayedRelapse: "延迟复发率",
+    colLift: "探索性净差",
+    colFisherP: "p (改善单侧)",
     colVerdict: "裁决",
     recentTitle: "最近条件反射记录",
     recentDesc: "近期在各 Thread 中发生的实际送达、阴影对照与过时丢弃记录。",
@@ -294,7 +465,7 @@ const copy = {
     stageActive: "正式生效",
     stageCandidate: "试跑中",
     stagePruned: "已淘汰",
-    verdictKeep: "有效保留",
+    verdictKeep: "探索性通过",
     verdictPruneNoLift: "无增益淘汰",
     verdictPruneHarmful: "有害淘汰",
     verdictCollecting: "收集中",
@@ -311,15 +482,55 @@ type Props = {
   request: <T>(path: string, init?: RequestInit) => Promise<T>
 }
 
-function fmtPct(value: number | null) {
-  if (value === null || Number.isNaN(value)) return "—"
+function fmtPct(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
   return `${(value * 100).toFixed(1)}%`
 }
 
-function fmtSignedPp(value: number | null) {
-  if (value === null || Number.isNaN(value)) return "—"
+function fmtSignedPp(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
   const pp = value * 100
   return `${pp >= 0 ? "+" : ""}${pp.toFixed(1)} pp`
+}
+
+function fmtSignedNum(value: number, digits = 1) {
+  if (Number.isNaN(value)) return "—"
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`
+}
+
+function fmtUsd(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
+  return `$${value.toFixed(4)}`
+}
+
+function fmtSignedUsd(value: number | null | undefined, pct?: number | null) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
+  const sign = value >= 0 ? "+" : "-"
+  const base = `${sign}$${Math.abs(value).toFixed(4)}`
+  if (pct !== null && pct !== undefined && !Number.isNaN(pct)) {
+    return `${base} (${pct >= 0 ? "+" : ""}${(pct * 100).toFixed(1)}%)`
+  }
+  return base
+}
+
+function fmtNum(value: number | null | undefined, digits = 1) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
+  return value.toFixed(digits)
+}
+
+function fmtSecs(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
+  return `${value.toFixed(1)}s`
+}
+
+function fmtSignedSecs(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
+  return `${value >= 0 ? "+" : ""}${value.toFixed(1)}s`
+}
+
+function fmtPValue(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—"
+  return value < 0.001 ? "<0.001" : value.toFixed(3)
 }
 
 export function ReflexAudit({ language, sessionId, request }: Props) {
@@ -355,7 +566,22 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
 
   const data = query.data
   const audit = data.audit
+  const h2 = data.h2
   const evolution = data.evolution
+  const filterItems: string[] = []
+  if ((audit.duplicate_tapes_skipped ?? 0) > 0) {
+    filterItems.push(t.filterDuplicateTapes.replace("{n}", String(audit.duplicate_tapes_skipped)))
+  }
+  if ((audit.mismatched_pack_tapes_skipped ?? 0) > 0) {
+    filterItems.push(t.filterMismatchedPack.replace("{n}", String(audit.mismatched_pack_tapes_skipped)))
+  }
+  if ((audit.unknown_rule_feedback_skipped ?? 0) > 0) {
+    filterItems.push(t.filterUnknownRule.replace("{n}", String(audit.unknown_rule_feedback_skipped)))
+  }
+  if ((audit.invalid_feedback_skipped ?? 0) > 0) {
+    filterItems.push(t.filterInvalidFeedback.replace("{n}", String(audit.invalid_feedback_skipped)))
+  }
+  const ruleClusters = data.rule_clusters ?? {}
 
   const packSourceLabel =
     data.pack_source === "evolved"
@@ -421,17 +647,183 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
       </Card>
 
       <Card>
-        <CardContent className="pt-6">
-          <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 lg:grid-cols-6">
+        <CardContent className="flex flex-col gap-4 pt-6">
+          <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4 lg:grid-cols-8">
             <div><dt className="text-xs text-muted-foreground">{t.tapes}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.tapes_analyzed}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.delivered}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.total_delivered}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.shadow}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.total_shadow_withheld}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.stale}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.total_dropped_stale}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">{t.repeatReduction}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{fmtSignedPp(audit.repeat_rate_reduction)}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">{t.prevented}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.estimated_prevented_repeats.toFixed(1)}</dd></div>
+            <div>
+              <dt className="text-xs text-muted-foreground">{t.stratifiedReduction}</dt>
+              <dd className="mt-1 font-mono text-lg font-medium tabular-nums">{fmtSignedPp(audit.stratified_repeat_reduction)}</dd>
+              <p className="text-[11px] text-muted-foreground tabular-nums">
+                {audit.stratified_repeat_reduction === null || audit.stratified_repeat_reduction === undefined
+                  ? `${t.noSharedRule} · ${t.crudeRef.replace("{value}", fmtSignedPp(audit.repeat_rate_reduction))}`
+                  : t.crudeRef.replace("{value}", fmtSignedPp(audit.repeat_rate_reduction))}
+              </p>
+            </div>
+            <div><dt className="text-xs text-muted-foreground">{t.prevented}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{fmtSignedNum(audit.estimated_prevented_repeats, 1)}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.delayedRelapseRate}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{fmtPct(audit.delayed_relapse_rate)}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.truncatedCount}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.truncated_n ?? audit.receipts.truncated ?? 0}</dd></div>
           </dl>
+          {filterItems.length > 0 && (
+            <p className="border-t pt-3 text-xs text-muted-foreground tabular-nums">
+              {t.filterAuditNote} {filterItems.join(" · ")}
+            </p>
+          )}
         </CardContent>
       </Card>
+
+      {h2 && (
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle>{t.h2Title}</CardTitle>
+              <Badge
+                variant={
+                  h2.status === "mixed_cohorts" || h2.mixed_shadow_rates
+                    ? "destructive"
+                    : h2.status === "collecting"
+                      ? "outline"
+                      : "secondary"
+                }
+              >
+                {h2.status === "mixed_cohorts" || h2.mixed_shadow_rates
+                  ? t.h2StatusMixedCohorts
+                  : h2.status === "collecting"
+                    ? t.h2StatusCollecting.replace("{n}", String(h2.min_settled_per_arm))
+                    : t.h2StatusExploratory}
+              </Badge>
+            </div>
+            <CardDescription>{t.h2Desc}</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[44rem] text-left text-sm">
+                <thead className="border-b text-xs text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">{t.h2ColMetric}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.h2ColTreatment}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.h2ColShadow}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.h2ColDelta}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowRootTasks}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{h2.treatment.root_tasks} / {h2.treatment.settled_root_tasks} / {h2.treatment.exposed_root_tasks} / {h2.treatment.delivered_root_tasks ?? 0}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{h2.shadow_control.root_tasks} / {h2.shadow_control.settled_root_tasks} / {h2.shadow_control.exposed_root_tasks} / {h2.shadow_control.delivered_root_tasks ?? 0}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowMeanCost}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtUsd(h2.treatment.mean_cost_usd)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtUsd(h2.shadow_control.mean_cost_usd)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSignedUsd(h2.mean_cost_delta_usd, h2.mean_cost_delta_pct)}</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowMedianCost}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtUsd(h2.treatment.median_cost_usd)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtUsd(h2.shadow_control.median_cost_usd)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSignedUsd(h2.median_cost_delta_usd)}</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowP90Cost}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtUsd(h2.treatment.p90_cost_usd)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtUsd(h2.shadow_control.p90_cost_usd)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowCostCoverage}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.cost_coverage_rate)} ({h2.treatment.cost_incomplete_settled_root_tasks ?? 0})</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.cost_coverage_rate)} ({h2.shadow_control.cost_incomplete_settled_root_tasks ?? 0})</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowSettledIdle}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.settled_idle_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.settled_idle_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSignedPp(h2.settled_idle_rate_delta)}</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowBlocked}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.blocked_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.blocked_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowStopped}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.stopped_rate)} ({h2.treatment.stopped_n ?? 0})</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.stopped_rate)} ({h2.shadow_control.stopped_n ?? 0})</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowFailed}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.failed_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.failed_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowRunning}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{h2.treatment.running_n}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{h2.shadow_control.running_n}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowMeanRequests}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtNum(h2.treatment.mean_requests, 1)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtNum(h2.shadow_control.mean_requests, 1)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowMeanInferenceSecs}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSecs(h2.treatment.mean_inference_secs)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSecs(h2.shadow_control.mean_inference_secs)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSignedSecs(h2.mean_inference_secs_delta)}</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowMeanSubthreads}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtNum(h2.treatment.mean_subthreads, 2)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtNum(h2.shadow_control.mean_subthreads, 2)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowWorkerFailure}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.worker_call_failure_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.worker_call_failure_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2 text-xs">{t.h2RowCacheHit}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.treatment.cache_hit_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(h2.shadow_control.cache_hit_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted-foreground">—</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+              {(h2.status === "mixed_cohorts" || h2.mixed_shadow_rates) && (
+                <p className="text-destructive">{t.h2NoteMixedCohorts}</p>
+              )}
+              {!h2.includes_offline_amortization && <p>{t.h2NoteOfflineAmortization}</p>}
+              {h2.truncated && (
+                <p>
+                  {t.h2NoteTruncated
+                    .replace("{shown}", String(h2.treatment.root_tasks + h2.shadow_control.root_tasks))
+                    .replace("{total}", String(h2.total_eligible_root_tasks_in_window ?? 0))}
+                </p>
+              )}
+              {(h2.legacy_ineligible_root_tasks_in_window ?? 0) > 0 && (
+                <p>{t.h2NoteLegacyIneligible.replace("{n}", String(h2.legacy_ineligible_root_tasks_in_window))}</p>
+              )}
+              {h2.unassigned_root_tasks_in_window > 0 && (
+                <p>{t.h2NoteUnassigned.replace("{n}", String(h2.unassigned_root_tasks_in_window))}</p>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {evolution && (
         <Card>
@@ -504,10 +896,12 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
           <CardDescription>{t.receiptsDesc}</CardDescription>
         </CardHeader>
         <CardContent>
-          <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
             <div><dt className="text-xs text-muted-foreground">{t.breakOut}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.receipts.break_out}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.ignored}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.receipts.ignored}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.backfire}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.receipts.backfire}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.delayedRelapse}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.receipts.delayed_relapse ?? 0}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.truncated}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.receipts.truncated ?? 0}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.inconclusive}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{audit.receipts.inconclusive}</dd></div>
           </dl>
         </CardContent>
@@ -520,15 +914,19 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[48rem] text-left text-sm">
+            <table className="w-full min-w-[60rem] text-left text-sm">
               <thead className="border-b text-xs text-muted-foreground">
                 <tr>
                   <th className="px-3 py-2 font-medium">{t.colRule}</th>
                   <th className="px-3 py-2 text-right font-medium">{t.colDelivered}</th>
                   <th className="px-3 py-2 text-right font-medium">{t.colShadow}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t.colValidSamples}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t.colDistinctRoots}</th>
                   <th className="px-3 py-2 text-right font-medium">{t.colTreatRepeat}</th>
                   <th className="px-3 py-2 text-right font-medium">{t.colShadowRepeat}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t.colDelayedRelapse}</th>
                   <th className="px-3 py-2 text-right font-medium">{t.colLift}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t.colFisherP}</th>
                   <th className="px-3 py-2 font-medium">{t.colVerdict}</th>
                 </tr>
               </thead>
@@ -538,9 +936,19 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                     <td className="px-3 py-2 font-mono text-xs">{rule.rule_id}</td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">{rule.delivered_n}</td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">{rule.shadow_n}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {rule.valid_treatment_n ?? rule.delivered_n} / {rule.valid_shadow_n ?? rule.shadow_n}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {ruleClusters[rule.rule_id]
+                        ? `${ruleClusters[rule.rule_id].distinct_treatment_roots} / ${ruleClusters[rule.rule_id].distinct_shadow_roots}`
+                        : "—"}
+                    </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(rule.treatment_repeat_rate)}</td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(rule.shadow_repeat_rate)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPct(rule.delayed_relapse_rate)}</td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtSignedPp(rule.causal_lift)}</td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">{fmtPValue(rule.fisher_p_value)}</td>
                     <td className="px-3 py-2">{verdictBadge(rule.verdict)}</td>
                   </tr>
                 ))}
@@ -612,7 +1020,7 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                 {stageBadge(rule.stage)}
                 <Badge variant="outline">{rule.origin === "learned" ? t.originLearned : t.originBuiltin}</Badge>
                 {typeof rule.shadow_rate === "number" && (
-                  <Badge variant="outline">shadow {Math.round(rule.shadow_rate * 100)}%</Badge>
+                  <Badge variant="outline">target shadow {Math.round(rule.shadow_rate * 100)}%</Badge>
                 )}
                 <Badge variant="outline">lag ≤ {rule.max_lag}</Badge>
                 <Badge variant="outline">refractory {rule.refractory_events}</Badge>

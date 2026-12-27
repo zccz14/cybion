@@ -135,35 +135,87 @@ pub(super) fn current_context_with_reflex(
     // Non-blocking Reflex poll at turn boundary: record causal feedback
     // (`delivered` / `shadow_withheld` / `dropped_stale`) inside the same
     // transaction and inject delivered hints into the append-only tail.
-    let reflex_decision = reflex.and_then(|hub| hub.prepare_for_request(&tx, user_id, thread));
-    let mut persisted_feedback_id = None;
-    if let Some(decision) = reflex_decision.as_ref()
-        && !decision.feedback.is_empty()
-    {
-        match reflex_runtime::persist_feedback(
-            &tx,
-            thread,
-            &decision.pack_id,
-            &decision.pack_hash,
-            &decision.feedback,
-        ) {
-            Ok(last_id) => persisted_feedback_id = last_id,
+    let reflex_decision = match reflex {
+        Some(hub) => match hub.prepare_for_request(&tx, user_id, thread) {
+            Ok(decision) => decision,
             Err(error) => {
-                tracing::warn!(error = %error.message, "could not persist reflex feedback");
+                hub.invalidate_session(user_id, thread);
+                return Err(error);
             }
-        }
-    }
+        },
+        None => None,
+    };
+    let mut persisted_reflex_record_id: Option<i64> = None;
     let delivered_hint = reflex_decision
         .as_ref()
         .and_then(|decision| decision.delivered_hint.as_ref());
-    // Freeze the request tail last, so it is the record the model reads last and
-    // the compiled range stays a pure function of its records.
-    let tail =
-        request_tail::append_with_reflex(&tx, thread, nudge, delivered_hint)?.unwrap_or(tail);
-    let manual = compile_thread_context(&tx, data_dir, thread, tail)?;
-    tx.commit()?;
-    if let (Some(hub), Some(last_id)) = (reflex, persisted_feedback_id) {
-        hub.advance_last_record_id(user_id, thread, last_id);
+
+    // Wrap assignment, feedback, and request_tail inside one SAVEPOINT so they
+    // commit atomically or roll back completely with zero partial ledger state.
+    tx.execute_batch("SAVEPOINT reflex_turn")?;
+    let reflex_write_result: Result<Option<i64>, ApiError> = (|| {
+        if let Some(decision) = reflex_decision.as_ref() {
+            if let Some(assignment) = decision.new_assignment.as_ref()
+                && let Some(record_id) = reflex_runtime::persist_assignment(&tx, assignment)?
+                && assignment.root_thread_id == thread
+            {
+                persisted_reflex_record_id =
+                    Some(persisted_reflex_record_id.map_or(record_id, |prev| prev.max(record_id)));
+            }
+            if !decision.feedback.is_empty()
+                && let Some(last_id) = reflex_runtime::persist_feedback(
+                    &tx,
+                    thread,
+                    &decision.root_thread_id,
+                    decision.experiment_arm_label,
+                    &decision.pack_id,
+                    &decision.pack_hash,
+                    &decision.feedback,
+                )?
+            {
+                persisted_reflex_record_id =
+                    Some(persisted_reflex_record_id.map_or(last_id, |prev| prev.max(last_id)));
+            }
+        }
+        let appended = request_tail::append_with_reflex(&tx, thread, nudge, delivered_hint)?;
+        if delivered_hint.is_some() && appended.is_none() {
+            return Err(ApiError::internal(
+                "delivered reflex hint was not frozen into request_tail",
+            ));
+        }
+        Ok(appended)
+    })();
+    let tail = match reflex_write_result {
+        Ok(appended) => {
+            tx.execute_batch("RELEASE SAVEPOINT reflex_turn")?;
+            appended.unwrap_or(tail)
+        }
+        Err(error) => {
+            let _ = tx
+                .execute_batch("ROLLBACK TO SAVEPOINT reflex_turn; RELEASE SAVEPOINT reflex_turn");
+            if let Some(hub) = reflex {
+                hub.invalidate_session(user_id, thread);
+            }
+            return Err(error);
+        }
+    };
+    let manual = match compile_thread_context(&tx, data_dir, thread, tail) {
+        Ok(manual) => manual,
+        Err(error) => {
+            if let Some(hub) = reflex {
+                hub.invalidate_session(user_id, thread);
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = tx.commit() {
+        if let Some(hub) = reflex {
+            hub.invalidate_session(user_id, thread);
+        }
+        return Err(error.into());
+    }
+    if let (Some(hub), Some(decision)) = (reflex, reflex_decision.as_ref()) {
+        hub.commit_decision(user_id, thread, decision, persisted_reflex_record_id);
     }
     Ok(manual)
 }

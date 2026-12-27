@@ -518,3 +518,18 @@ test("audio_transcription activity folds into the process group in both normal a
   assert.deepEqual(minimal.map((entry) => entry.type), ["message", "process", "message"])
   assert.deepEqual(minimal[1].type === "process" && minimal[1].records.map((item) => item.id), [2])
 })
+
+test("reflex_assignment activity folds into the process group in both normal and minimal modes", () => {
+  const records = [
+    record(1, "input", { role: "user", content: "hello" }, 10),
+    record(2, "activity", { type: "reflex_assignment", root_thread_id: "root-1", arm: "treatment", shadow_rate: 0.2 }, 11),
+    record(3, "response_output", { type: "message", content: [{ type: "output_text", text: "hi" }] }, 12),
+  ]
+  const normal = groupThreadHistory(records)
+  assert.deepEqual(normal.map((entry) => entry.type), ["message", "process", "message"])
+  assert.deepEqual(normal[1].type === "process" && normal[1].records.map((item) => item.id), [2])
+
+  const minimal = groupThreadHistoryMinimal(records)
+  assert.deepEqual(minimal.map((entry) => entry.type), ["message", "process", "message"])
+  assert.deepEqual(minimal[1].type === "process" && minimal[1].records.map((item) => item.id), [2])
+})

@@ -11,13 +11,16 @@
 //!    replay gating (`verify_candidate_rule`), and hot-reloads passing candidates
 //!    into `ReflexHub` at 50% Shadow RCT.
 
-use super::reflex_runtime::build_thread_tape;
+use super::reflex_runtime::{
+    AUDIT_MAX_THREADS, AuditTape, RuleClusterCounts, audit_tapes_root_clustered, build_thread_tape,
+    collect_audit_tapes_in_window,
+};
 use super::reflex_store::{
     CANDIDATE_SHADOW_RATE, CandidateReplaySummary, MAX_PAIN_POINT_SNAPSHOTS, ManagedReflexRule,
     PainPointSnapshot, RuleOrigin, RuleStage, UserReflexStore, save_user_store_atomic,
 };
 use super::*;
-use ::reflex::audit::{AuditConfig, AuditReport, RuleVerdict, audit_tapes};
+use ::reflex::audit::{AuditConfig, AuditReport, RuleVerdict};
 use ::reflex::mine::{
     CandidateGate, MineConfig, PainPointCluster, mine_tapes, verify_candidate_rule,
 };
@@ -32,7 +35,6 @@ const MIN_USER_CYCLE_INTERVAL_SECS: i64 = 10 * 60;
 const CONSOLIDATE_INTERVAL_SECS: i64 = 24 * 3600;
 const CLUSTER_COOLDOWN_SECS: i64 = 7 * 24 * 3600;
 const TRAIN_WINDOW_SECS: i64 = 30 * 86_400;
-const TRAIN_MAX_THREADS: i64 = 120;
 const MAX_MANAGED_ACTIVE_RULES: usize = 32;
 const MAX_CONCURRENT_CANDIDATES: usize = 6;
 const MAX_SYNTHESIS_PER_DAY: usize = 3;
@@ -69,10 +71,11 @@ Hard rules:
 - Keep `prompt` concrete, concise, and focused on breaking the repeat loop.
 - Return ONLY the single JSON object.";
 
-struct UserTrainingInputs {
-    tapes: Vec<Vec<Event>>,
-    upstream: Option<upstreams::Upstream>,
-    model: Option<String>,
+pub(super) struct UserTrainingInputs {
+    pub(super) audit_tapes: Vec<AuditTape>,
+    pub(super) mining_tapes: Vec<Vec<Event>>,
+    pub(super) upstream: Option<upstreams::Upstream>,
+    pub(super) model: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -147,7 +150,7 @@ async fn train_user_once(
         })
         .await?;
 
-    if inputs.tapes.is_empty() {
+    if inputs.audit_tapes.is_empty() && inputs.mining_tapes.is_empty() {
         store.trainer.last_run_at = Some(now_ts);
         return Ok(TrainingCycleSummary::default());
     }
@@ -157,9 +160,10 @@ async fn train_user_once(
     let state_ref = state.clone();
     let default_shadow = state.reflex.default_shadow_rate();
 
-    let (summary, changed) = run_training_cycle_with_synthesizer(
+    let (summary, changed) = run_training_cycle_with_audit_and_mining_tapes(
         &mut store,
-        &inputs.tapes,
+        &inputs.audit_tapes,
+        &inputs.mining_tapes,
         default_shadow,
         now_ts,
         &AuditConfig::default(),
@@ -210,29 +214,32 @@ async fn train_user_once(
     Ok(summary)
 }
 
-fn collect_training_inputs(
+pub(super) fn collect_training_inputs(
     connection: &Connection,
     now_ts: i64,
 ) -> Result<UserTrainingInputs, ApiError> {
     let cutoff = now_ts.saturating_sub(TRAIN_WINDOW_SECS);
+    let (audit_tapes, _) = collect_audit_tapes_in_window(connection, cutoff)?;
+
     let mut stmt = connection
         .prepare("SELECT id FROM threads WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?")?;
     let thread_ids: Vec<String> = stmt
-        .query_map(params![cutoff, TRAIN_MAX_THREADS], |row| row.get(0))?
+        .query_map(params![cutoff, AUDIT_MAX_THREADS], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut tapes = Vec::with_capacity(thread_ids.len());
+    let mut mining_tapes = Vec::with_capacity(thread_ids.len());
     for thread_id in thread_ids {
-        let tape = build_thread_tape(connection, &thread_id)?;
-        if !tape.is_empty() {
-            tapes.push(tape);
+        let mining_tape = build_thread_tape(connection, &thread_id)?;
+        if !mining_tape.is_empty() {
+            mining_tapes.push(mining_tape);
         }
     }
 
     let upstream = upstreams::account(connection)?;
     let model = resolve_training_model(connection)?;
     Ok(UserTrainingInputs {
-        tapes,
+        audit_tapes,
+        mining_tapes,
         upstream,
         model,
     })
@@ -266,9 +273,43 @@ fn resolve_training_model(connection: &Connection) -> Result<Option<String>, Api
     Ok(latest_model.filter(|m| !m.trim().is_empty()))
 }
 
+#[cfg(test)]
 pub(super) async fn run_training_cycle_with_synthesizer<F, Fut>(
     store: &mut UserReflexStore,
     tapes: &[Vec<Event>],
+    default_shadow_rate: f64,
+    now_ts: i64,
+    audit_config: &AuditConfig,
+    mine_config: &MineConfig,
+    synthesize: F,
+) -> Result<(TrainingCycleSummary, bool), ApiError>
+where
+    F: FnMut(&PainPointCluster, &[String]) -> Fut,
+    Fut: std::future::Future<Output = Result<ReflexRule, String>>,
+{
+    let audit_tapes: Vec<AuditTape> = tapes
+        .iter()
+        .enumerate()
+        .map(|(idx, events)| AuditTape::from_raw(idx, events.clone()))
+        .collect();
+    run_training_cycle_with_audit_and_mining_tapes(
+        store,
+        &audit_tapes,
+        tapes,
+        default_shadow_rate,
+        now_ts,
+        audit_config,
+        mine_config,
+        synthesize,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_training_cycle_with_audit_and_mining_tapes<F, Fut>(
+    store: &mut UserReflexStore,
+    audit_tapes: &[AuditTape],
+    mining_tapes: &[Vec<Event>],
     default_shadow_rate: f64,
     now_ts: i64,
     audit_config: &AuditConfig,
@@ -282,13 +323,22 @@ where
     let mut summary = TrainingCycleSummary::default();
     let mut changed = false;
 
-    // 1. Apply Shadow Holdout RCT promotion and pruning verdicts
+    // 1. Apply Shadow Holdout RCT promotion and pruning verdicts using
+    // pack_hash-verified, chronologically root-clustered first-exposure tapes
+    // so stale rule packs and subthread fan-out cannot distort verdicts.
     let (_, active_compiled, _) = store
         .compile_active()
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let audit = audit_tapes(&active_compiled, tapes, audit_config)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let (promoted, pruned) = apply_rct_verdicts(store, &audit, default_shadow_rate, now_ts);
+    let (audit, rule_clusters) =
+        audit_tapes_root_clustered(&active_compiled, audit_tapes, audit_config)?;
+    let (promoted, pruned) = apply_rct_verdicts(
+        store,
+        &audit,
+        &rule_clusters,
+        audit_config.min_samples,
+        default_shadow_rate,
+        now_ts,
+    );
     summary.promoted = promoted;
     summary.pruned = pruned;
     if promoted > 0 || pruned > 0 {
@@ -299,7 +349,7 @@ where
     let (_, post_verdict_compiled, _) = store
         .compile_active()
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let mined = mine_tapes(&post_verdict_compiled, tapes, mine_config)
+    let mined = mine_tapes(&post_verdict_compiled, mining_tapes, mine_config)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     summary.uncovered_clusters = mined.clusters.len();
 
@@ -337,7 +387,7 @@ where
                         &current_compiled,
                         candidate,
                         &cluster,
-                        tapes,
+                        mining_tapes,
                         now_ts,
                     ) {
                         summary.learned += 1;
@@ -368,6 +418,8 @@ where
 fn apply_rct_verdicts(
     store: &mut UserReflexStore,
     audit: &AuditReport,
+    rule_clusters: &std::collections::BTreeMap<String, RuleClusterCounts>,
+    min_distinct_roots: usize,
     default_shadow_rate: f64,
     now_ts: i64,
 ) -> (usize, usize) {
@@ -388,13 +440,39 @@ fn apply_rct_verdicts(
         let Some(rule_audit) = verdict_by_id.get(managed.rule.id.as_str()) else {
             continue;
         };
+        let clusters = rule_clusters
+            .get(&managed.rule.id)
+            .copied()
+            .unwrap_or_default();
+        // Gate every automatic promotion/pruning verdict on independent root
+        // task counts so same-root subthread fan-out cannot manufacture lift.
+        if clusters.distinct_treatment_roots < min_distinct_roots
+            || clusters.distinct_shadow_roots < min_distinct_roots
+        {
+            continue;
+        }
+        let p_str = rule_audit
+            .fisher_p_value
+            .map(|p| {
+                if p < 0.001 {
+                    "p_benefit<0.001".to_owned()
+                } else {
+                    format!("p_benefit={p:.3}")
+                }
+            })
+            .unwrap_or_else(|| "p_benefit=n/a".to_owned());
         match rule_audit.verdict {
             RuleVerdict::PruneHarmful => {
                 managed.stage = RuleStage::Pruned;
                 managed.updated_at = now_ts;
+                let lift_pp = rule_audit.causal_lift.unwrap_or(0.0) * 100.0;
                 let reason = format!(
-                    "RCT prune_harmful (delivered={}, shadow={}, backfire={})",
-                    rule_audit.delivered_n, rule_audit.shadow_n, rule_audit.receipts.backfire
+                    "RCT prune_harmful (roots={}/{}, valid={}/{}, lift={lift_pp:+.1}pp, backfire={})",
+                    clusters.distinct_treatment_roots,
+                    clusters.distinct_shadow_roots,
+                    rule_audit.valid_treatment_n,
+                    rule_audit.valid_shadow_n,
+                    rule_audit.receipts.backfire
                 );
                 managed.pruned_reason = Some(reason.clone());
                 events.push(("pruned_harmful", managed.rule.id.clone(), reason));
@@ -405,8 +483,12 @@ fn apply_rct_verdicts(
                 managed.updated_at = now_ts;
                 let lift_pp = rule_audit.causal_lift.unwrap_or(0.0) * 100.0;
                 let reason = format!(
-                    "RCT prune_no_lift (delivered={}, shadow={}, lift={lift_pp:+.1}pp)",
-                    rule_audit.delivered_n, rule_audit.shadow_n
+                    "RCT prune_no_lift (roots={}/{}, valid={}/{}, {}, lift={lift_pp:+.1}pp)",
+                    clusters.distinct_treatment_roots,
+                    clusters.distinct_shadow_roots,
+                    rule_audit.valid_treatment_n,
+                    rule_audit.valid_shadow_n,
+                    p_str
                 );
                 managed.pruned_reason = Some(reason.clone());
                 events.push(("pruned_no_lift", managed.rule.id.clone(), reason));
@@ -418,9 +500,12 @@ fn apply_rct_verdicts(
                 managed.updated_at = now_ts;
                 let lift_pp = rule_audit.causal_lift.unwrap_or(0.0) * 100.0;
                 let summary = format!(
-                    "RCT keep_proven (delivered={}, shadow={}, lift={lift_pp:+.1}pp) -> active ({:.0}% shadow)",
-                    rule_audit.delivered_n,
-                    rule_audit.shadow_n,
+                    "RCT keep_proven (roots={}/{}, valid={}/{}, {}, lift={lift_pp:+.1}pp) -> active ({:.0}% shadow)",
+                    clusters.distinct_treatment_roots,
+                    clusters.distinct_shadow_roots,
+                    rule_audit.valid_treatment_n,
+                    rule_audit.valid_shadow_n,
+                    p_str,
                     managed.shadow_rate * 100.0
                 );
                 events.push(("promoted_active", managed.rule.id.clone(), summary));
@@ -538,7 +623,7 @@ fn admit_candidate_through_gate(
     ) {
         Ok(verification) if verification.gate_passed => {
             let summary = format!(
-                "offline replay passed (hit={}/{}, fp={}/{}) -> candidate ({:.0}% shadow)",
+                "offline replay passed (hit={}/{}, fp={}/{}) -> candidate (target {:.0}% shadow)",
                 verification.target_hits,
                 verification.target_tapes,
                 verification.clean_fp_tapes,
