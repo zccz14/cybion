@@ -47,6 +47,18 @@ async function fixture(page: Page) {
       }
       return route.fulfill({ json: null })
     }
+    if (path.startsWith("/api/workers/") && request.method() === "PATCH") {
+      const id = path.split("/").at(-1)!
+      const body = JSON.parse(request.postData() ?? "{}")
+      const label = typeof body.label === "string" ? body.label.trim() : ""
+      if (!label || label === "FAIL_RENAME") {
+        return route.fulfill({ status: 400, json: { error: "label must contain 1-80 visible characters" } })
+      }
+      const existing = devices.find((device) => device.worker_id === id)
+      if (!existing) return route.fulfill({ status: 404, json: { error: "owned Worker not found" } })
+      devices = devices.map((device) => device.worker_id === id ? { ...device, label } : device)
+      return route.fulfill({ json: { id, label, kind: "exe", address: existing.address, status: existing.status, access: "owner", owner_user_id: "stable-owner", created_at: 1_770_000_000, last_seen_at: existing.last_seen_at, version: existing.version, can_upgrade: false, upgrade_target: null, upgrade: null } })
+    }
     if (path.startsWith("/api/workers/") && request.method() === "DELETE") {
       const id = path.split("/").at(-1)!
       devices = devices.filter((device) => device.worker_id !== id)
@@ -122,4 +134,45 @@ test("stays readable in English, dark mode and a narrow viewport", async ({ page
   await expect(card.getByText(ADDRESS, { exact: true }).first()).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   await page.screenshot({ path: "test-results/exe-devices-mobile-en-dark.png", fullPage: true })
+  await card.getByRole("button", { name: "Rename" }).first().click()
+  await expect(card.getByLabel("Device name", { exact: true })).toHaveValue("客厅 Mac mini")
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await page.screenshot({ path: "test-results/exe-devices-mobile-en-dark-rename.png", fullPage: true })
+})
+
+test("renames an eXe device inline, handles Escape/cancel, and surfaces errors inline", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1100 })
+  const state = await fixture(page)
+  await page.goto("/e2e/exe-devices.html#/workers")
+  const card = page.getByRole("region", { name: "eXe 设备" })
+  await card.getByRole("button", { name: "重命名" }).first().click()
+  const input = card.getByLabel("设备名称", { exact: true })
+  await expect(input).toHaveValue("客厅 Mac mini")
+  await page.screenshot({ path: "test-results/exe-devices-rename-editing.png", fullPage: true })
+
+  // Escape exits editing without sending a PATCH request.
+  await input.press("Escape")
+  await expect(card.getByLabel("设备名称", { exact: true })).toHaveCount(0)
+  expect(state.requests.some((request) => request.method === "PATCH")).toBe(false)
+
+  // Blank input disables Save; server failure renders inline inside the row and Cancel clears it.
+  await card.getByRole("button", { name: "重命名" }).first().click()
+  await input.fill("   ")
+  await expect(card.getByRole("button", { name: "保存" })).toBeDisabled()
+  await input.fill("FAIL_RENAME")
+  await card.getByRole("button", { name: "保存" }).click()
+  await expect(card.getByText("label must contain 1-80 visible characters")).toBeVisible()
+  await page.screenshot({ path: "test-results/exe-devices-rename-error.png", fullPage: true })
+  await card.getByRole("button", { name: "取消" }).click()
+  await expect(card.getByText("label must contain 1-80 visible characters")).toHaveCount(0)
+
+  // Valid rename trims, sends PATCH /api/workers/{id}, and updates the list.
+  await card.getByRole("button", { name: "重命名" }).first().click()
+  await card.getByLabel("设备名称", { exact: true }).fill("  书房 Mac mini  ")
+  await card.getByRole("button", { name: "保存" }).click()
+  await expect(card.getByText("书房 Mac mini")).toBeVisible()
+  await expect(card.getByLabel("设备名称", { exact: true })).toHaveCount(0)
+  const patched = state.requests.filter((request) => request.path === "/api/workers/exe-1" && request.method === "PATCH").at(-1)
+  expect(JSON.parse(patched!.body!)).toEqual({ label: "书房 Mac mini" })
+  await page.screenshot({ path: "test-results/exe-devices-renamed.png", fullPage: true })
 })

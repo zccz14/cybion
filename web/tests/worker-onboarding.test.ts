@@ -120,3 +120,15 @@ test("eXe release manifest drives proxied desktop and CLI downloads and trust in
   assert.throws(() => exeDownloadUrl(exeRelease, "exe-plan9-x86_64.tar.gz", origin))
   assert.throws(() => exeDownloadUrl({ ...exeRelease, version: "0.12.1" }, exeRelease.desktop[0].asset, origin))
 })
+
+test("eXe devices support bilingual inline renaming via PATCH /api/workers/{id}", () => {
+  const exeSource = readFileSync(new URL("../src/components/exe-devices.tsx", import.meta.url), "utf8")
+  assert.match(exeSource, /method: "PATCH"/)
+  assert.match(exeSource, /`\/api\/workers\/\$\{id\}`/)
+  assert.match(exeSource, /rename: "重命名"/)
+  assert.match(exeSource, /rename: "Rename"/)
+  assert.match(exeSource, /save: "保存"/)
+  assert.match(exeSource, /save: "Save"/)
+  assert.match(exeSource, /cancel: "取消"/)
+  assert.match(exeSource, /cancel: "Cancel"/)
+})
