@@ -192,7 +192,9 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-const USER_SCHEMA_VERSION: i64 = 78;
+// 79 adds `history_records_reflex_activity` so Reflex H2 audit and trainer
+// probes never scan the full `history_records` table on multi-gigabyte user DBs.
+const USER_SCHEMA_VERSION: i64 = 79;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2745,6 +2747,11 @@ CREATE TABLE IF NOT EXISTS stats_view_day (
 );
 CREATE INDEX IF NOT EXISTS history_records_insight_range
   ON history_records(created_at,kind,thread_id,length(CAST(payload AS BLOB)));
+CREATE INDEX IF NOT EXISTS history_records_reflex_activity
+  ON history_records(json_extract(payload, '$.type'),thread_id,id,created_at)
+  WHERE kind='activity'
+    AND json_valid(payload)
+    AND json_extract(payload, '$.type') IN ('reflex_assignment','reflex_feedback');
 CREATE INDEX IF NOT EXISTS worker_calls_insight_range
   ON worker_calls(created_at,worker_id,thread_id,caller_user_id,input_record_id,completed_at,worker_label,length(CAST(arguments_json AS BLOB)),length(CAST(COALESCE(result_json, '') AS BLOB)));
 "#;
@@ -5872,7 +5879,7 @@ SELECT sub.root_id AS thread_id,
        COALESCE(SUM(a.cost_usd_nanos),0) AS cost_usd_nanos,
        SUM(CASE WHEN a.cost_usd_nanos IS NOT NULL THEN 1 ELSE 0 END) AS cost_settled_requests
 FROM sub
-JOIN reasoning_audits a ON a.thread_id=sub.id
+CROSS JOIN reasoning_audits a ON a.thread_id=sub.id
 GROUP BY sub.root_id
 "#;
 
@@ -5880,7 +5887,7 @@ fn load_thread(connection: &Connection, id: &str) -> Result<ThreadView, ApiError
     connection
         .query_row(
             &format!(
-                "WITH RECURSIVE sub(root_id,id) AS (
+                "WITH RECURSIVE sub(root_id,id) AS MATERIALIZED (
                    SELECT ?1,?1
                    UNION ALL
                    SELECT sub.root_id,c.id FROM sub JOIN threads c ON c.parent_thread_id=sub.id
@@ -6217,7 +6224,7 @@ async fn list_threads_for(
                  SELECT t.id FROM threads t WHERE {}
                  ORDER BY t.updated_at DESC,t.id DESC LIMIT ?
              ),
-             sub(root_id,id) AS (
+             sub(root_id,id) AS MATERIALIZED (
                  SELECT id,id FROM page
                  UNION ALL
                  SELECT sub.root_id,c.id FROM sub JOIN threads c ON c.parent_thread_id=sub.id

@@ -10,7 +10,8 @@ data_dir="/root/.cybion"
 installed_binary="$data_dir/bin/cybion"
 release_dir="$data_dir/releases/$tag"
 backup_dir="$data_dir/backups/cybion.before-${tag}-$(date -u +%Y%m%dT%H%M%SZ)"
-backup_keep=5
+backup_keep=3
+release_keep=10
 temporary_dir="$(mktemp -d)"
 previous_binary="$backup_dir/cybion"
 
@@ -44,6 +45,16 @@ install -d -m 0755 "$data_dir/bin" "$data_dir/releases" "$backup_dir" "$release_
 if [ -f "$installed_binary" ]; then
   install -m 0755 "$installed_binary" "$previous_binary"
 fi
+# Retention: free older snapshots before writing a fresh backup so a deploy
+# never spikes disk usage past `backup_keep` copies of the user databases.
+# `$backup_dir` was already created above, so it occupies slot 1 in `ls -1dt`.
+if [ "$backup_keep" -gt 0 ]; then
+  ls -1dt "$data_dir"/backups/cybion.before-*/ 2>/dev/null |
+    tail -n "+$((backup_keep + 1))" |
+    while IFS= read -r old_backup; do
+      rm -rf "$old_backup"
+    done
+fi
 # Keep consistent, private SQLite snapshots before a schema upgrade.
 # Binary rollback deliberately does not restore these snapshots or discard newer history.
 python3 - "$data_dir" "$backup_dir/databases" <<'PYBACKUP'
@@ -60,14 +71,13 @@ for source in sorted([*root.glob("*.sqlite3"), *root.joinpath("users").glob("*.s
         src.backup(dst)
     os.chmod(target, 0o600)
 PYBACKUP
-# Retention: keep the most recent snapshots; older ones only consume disk.
-ls -1dt "$data_dir"/backups/cybion.before-*/ |
-  tail -n "+$((backup_keep + 1))" |
-  while IFS= read -r old_backup; do
-    rm -rf "$old_backup"
-  done
 install -m 0755 "$new_binary" "$release_dir/cybion"
 install -m 0755 "$release_dir/cybion" "$installed_binary"
+ls -1dt "$data_dir"/releases/v*/ 2>/dev/null |
+  tail -n "+$((release_keep + 1))" |
+  while IFS= read -r old_release; do
+    rm -rf "$old_release"
+  done
 
 if ! systemctl restart cybion.service; then
   rollback

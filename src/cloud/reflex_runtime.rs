@@ -880,12 +880,14 @@ pub(super) fn load_root_assignment_state(
 ) -> Result<RootAssignmentState, ApiError> {
     let existing: Option<(String, i64)> = connection
         .query_row(
-            "SELECT payload, created_at FROM history_records
+            "SELECT payload, created_at FROM history_records INDEXED BY history_records_reflex_activity
              WHERE thread_id = ?1
                AND kind = 'activity'
-               AND json_extract(payload, '$.type') = ?2
+               AND json_valid(payload)
+               AND json_extract(payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(payload, '$.type') = 'reflex_assignment'
              ORDER BY id ASC LIMIT 1",
-            params![root_thread_id, ASSIGNMENT_TYPE],
+            [root_thread_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?;
@@ -946,7 +948,7 @@ pub(super) fn load_root_assignment_state(
     // or reflex_feedback). Legacy pre-existing roots must NOT be retroactively
     // enrolled into the Pre-Trigger ITT cohort.
     let has_preexisting: bool = connection.query_row(
-        "WITH RECURSIVE sub(id, depth) AS (
+        "WITH RECURSIVE sub(id, depth) AS MATERIALIZED (
            SELECT id, 0 FROM threads WHERE id = ?1
            UNION ALL
            SELECT t.id, sub.depth + 1
@@ -959,11 +961,19 @@ pub(super) fn load_root_assignment_state(
            OR EXISTS(
              SELECT 1 FROM history_records h
              WHERE h.thread_id IN (SELECT id FROM sub)
-               AND (h.kind IN ('response_output', 'tool_output')
-                    OR (h.kind = 'activity' AND json_extract(h.payload, '$.type') = ?2))
+               AND h.kind IN ('response_output', 'tool_output')
+             LIMIT 1
+           )
+           OR EXISTS(
+             SELECT 1 FROM history_records h INDEXED BY history_records_reflex_activity
+             WHERE h.thread_id IN (SELECT id FROM sub)
+               AND h.kind = 'activity'
+               AND json_valid(h.payload)
+               AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(h.payload, '$.type') = 'reflex_feedback'
              LIMIT 1
            )",
-        params![root_thread_id, FEEDBACK_TYPE],
+        [root_thread_id],
         |row| row.get(0),
     )?;
     if has_preexisting {
@@ -981,13 +991,15 @@ pub(super) fn persist_assignment(
 ) -> Result<Option<i64>, ApiError> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(
-           SELECT 1 FROM history_records
+           SELECT 1 FROM history_records INDEXED BY history_records_reflex_activity
            WHERE thread_id = ?1
              AND kind = 'activity'
-             AND json_extract(payload, '$.type') = ?2
+             AND json_valid(payload)
+             AND json_extract(payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+             AND json_extract(payload, '$.type') = 'reflex_assignment'
            LIMIT 1
          )",
-        params![record.root_thread_id, ASSIGNMENT_TYPE],
+        [record.root_thread_id.as_str()],
         |row| row.get(0),
     )?;
     if exists {
@@ -1128,6 +1140,25 @@ pub(super) fn build_thread_tape(
     Ok(tape)
 }
 
+pub(super) fn thread_has_reflex_feedback(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<bool, ApiError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM history_records INDEXED BY history_records_reflex_activity
+           WHERE thread_id = ?1
+             AND kind = 'activity'
+             AND json_valid(payload)
+             AND json_extract(payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+             AND json_extract(payload, '$.type') = 'reflex_feedback'
+           LIMIT 1
+         )",
+        [thread_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Shared audit-tape sampling entrypoint used by both `/api/reflex/audit`
 /// (`audit_user_db`) and the offline trainer (`reflex_trainer`) so both see
 /// the exact same thread window (`AUDIT_MAX_THREADS`) and `pack_hash`-verified
@@ -1149,15 +1180,7 @@ pub(super) fn collect_audit_tapes_in_window(
     let mut recent_events: Vec<RecentReflexEvent> = Vec::new();
 
     for (thread_id, thread_title) in candidate_threads {
-        let has_feedback: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM history_records
-             WHERE thread_id=? AND kind='activity'
-               AND json_extract(payload,'$.type')=?
-             LIMIT 1)",
-            params![thread_id, FEEDBACK_TYPE],
-            |row| row.get(0),
-        )?;
-        if !has_feedback {
+        if !thread_has_reflex_feedback(connection, &thread_id)? {
             continue;
         }
         let (tape, thread_events) = build_audit_tape(connection, &thread_id, &thread_title)?;
@@ -2086,9 +2109,9 @@ pub(super) fn compute_h2_root_task_audit(
     connection: &Connection,
     cutoff: i64,
 ) -> Result<H2RootTaskAudit, ApiError> {
-    // 1. Scan strictly inside the window via `history_records_insight_range`
-    //    (created_at >= cutoff AND kind = 'activity'), never touching pre-window
-    //    legacy threads. Keep only the earliest assignment record per root.
+    // 1. Scan strictly inside the partial index `history_records_reflex_activity`
+    //    (only `reflex_assignment` activity rows), never scanning unrelated
+    //    history payloads. Keep only the earliest assignment record per root.
     let mut assign_stmt = connection.prepare(
         "SELECT
            h.thread_id,
@@ -2098,18 +2121,22 @@ pub(super) fn compute_h2_root_task_audit(
            json_extract(h.payload, '$.eligible') AS eligible,
            json_extract(h.payload, '$.arm') AS arm,
            json_extract(h.payload, '$.shadow_rate') AS shadow_rate
-         FROM history_records h
+         FROM history_records h INDEXED BY history_records_reflex_activity
          CROSS JOIN threads t ON t.id = h.thread_id
          WHERE h.created_at >= ?1
            AND h.kind = 'activity'
            AND t.parent_thread_id IS NULL
-           AND json_extract(h.payload, '$.type') = ?2
+           AND json_valid(h.payload)
+           AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+           AND json_extract(h.payload, '$.type') = 'reflex_assignment'
            AND NOT EXISTS (
-             SELECT 1 FROM history_records h2
+             SELECT 1 FROM history_records h2 INDEXED BY history_records_reflex_activity
              WHERE h2.thread_id = h.thread_id
                AND h2.kind = 'activity'
                AND h2.id < h.id
-               AND json_extract(h2.payload, '$.type') = ?2
+               AND json_valid(h2.payload)
+               AND json_extract(h2.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(h2.payload, '$.type') = 'reflex_assignment'
            )
          ORDER BY h.created_at DESC, h.thread_id ASC",
     )?;
@@ -2125,7 +2152,7 @@ pub(super) fn compute_h2_root_task_audit(
     let mut eligible_roots: Vec<SelectedRoot> = Vec::new();
     let mut legacy_ineligible_root_tasks_in_window = 0usize;
 
-    for row in assign_stmt.query_map(params![cutoff, ASSIGNMENT_TYPE], |row| {
+    for row in assign_stmt.query_map([cutoff], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -2162,22 +2189,28 @@ pub(super) fn compute_h2_root_task_audit(
         eligible_roots.truncate(max_roots);
     }
 
-    // Unassigned root tasks in window: created within window, have at least one
-    // reasoning audit (never count untouched blank threads), and no assignment.
+    // Unassigned root tasks in window: drive from `threads` so each root is
+    // checked once instead of once per `reasoning_audits` row, and check
+    // assignment absence via the partial index `history_records_reflex_activity`.
     let unassigned_root_tasks_in_window: i64 = connection.query_row(
-        "SELECT COUNT(DISTINCT t.id)
-         FROM reasoning_audits a
-         CROSS JOIN threads t ON t.id = a.thread_id
-         WHERE a.started_at >= ?1
+        "SELECT COUNT(*)
+         FROM threads t
+         WHERE t.parent_thread_id IS NULL
            AND t.created_at >= ?1
-           AND t.parent_thread_id IS NULL
+           AND EXISTS (
+             SELECT 1 FROM reasoning_audits a
+             WHERE a.thread_id = t.id
+               AND a.started_at >= ?1
+           )
            AND NOT EXISTS (
-             SELECT 1 FROM history_records h
+             SELECT 1 FROM history_records h INDEXED BY history_records_reflex_activity
              WHERE h.thread_id = t.id
                AND h.kind = 'activity'
-               AND json_extract(h.payload, '$.type') = ?2
+               AND json_valid(h.payload)
+               AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(h.payload, '$.type') = 'reflex_assignment'
            )",
-        params![cutoff, ASSIGNMENT_TYPE],
+        [cutoff],
         |row| row.get(0),
     )?;
 
@@ -2207,7 +2240,7 @@ pub(super) fn compute_h2_root_task_audit(
     let cte_prefix = format!(
         "WITH RECURSIVE
            roots(root_id) AS (VALUES {placeholders}),
-           sub(root_id, id, depth) AS (
+           sub(root_id, id, depth) AS MATERIALIZED (
              SELECT root_id, root_id, 0 FROM roots
              UNION ALL
              SELECT sub.root_id, t.id, sub.depth + 1
@@ -2227,7 +2260,7 @@ pub(super) fn compute_h2_root_task_audit(
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN t.status = 'running' THEN 1 ELSE 0 END), 0)
              FROM sub
-             JOIN threads t ON t.id = sub.id
+             CROSS JOIN threads t ON t.id = sub.id
              GROUP BY sub.root_id"
         );
         let mut stmt = connection.prepare(&sql)?;
@@ -2285,7 +2318,7 @@ pub(super) fn compute_h2_root_task_audit(
                     COALESCE(SUM(CASE WHEN a.finished_at IS NOT NULL AND a.finished_at >= a.started_at
                                       THEN a.finished_at - a.started_at ELSE 0 END), 0)
              FROM sub
-             JOIN reasoning_audits a ON a.thread_id = sub.id
+             CROSS JOIN reasoning_audits a ON a.thread_id = sub.id
              GROUP BY sub.root_id"
         );
         let mut stmt = connection.prepare(&sql)?;
@@ -2355,7 +2388,7 @@ pub(super) fn compute_h2_root_task_audit(
                     COALESCE(SUM(CASE WHEN w.status IN ('completed', 'failed') THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN w.status = 'failed' THEN 1 ELSE 0 END), 0)
              FROM sub
-             JOIN worker_calls w ON w.thread_id = sub.id
+             CROSS JOIN worker_calls w ON w.thread_id = sub.id
              WHERE w.machine_id IS NULL
              GROUP BY sub.root_id"
         );
@@ -2398,8 +2431,10 @@ pub(super) fn compute_h2_root_task_audit(
                  COALESCE(json_extract(h.payload, '$.hint_id'), '') AS hint_id,
                  COALESCE(json_extract(h.payload, '$.status'), '') AS status
                FROM sub
-               JOIN history_records h ON h.thread_id = sub.id
+               CROSS JOIN history_records h INDEXED BY history_records_reflex_activity ON h.thread_id = sub.id
                WHERE h.kind = 'activity'
+                 AND json_valid(h.payload)
+                 AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
                  AND json_extract(h.payload, '$.type') = 'reflex_feedback'
              ) d
              GROUP BY d.root_id"
@@ -2437,11 +2472,13 @@ pub(super) fn compute_h2_root_task_audit(
                       ORDER BY a.id DESC LIMIT 1
                     ), ''),
                     COALESCE((
-                      SELECT MAX(h.id) FROM history_records h
+                      SELECT h.id FROM history_records h
                       WHERE h.thread_id = r.root_id
                         AND h.kind = 'activity'
+                        AND json_valid(h.payload)
                         AND json_extract(h.payload, '$.type') = 'thread_control'
                         AND json_extract(h.payload, '$.action') = 'cancel'
+                      ORDER BY h.id DESC LIMIT 1
                     ), 0),
                     COALESCE((
                       SELECT MAX(h.id) FROM history_records h

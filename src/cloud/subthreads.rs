@@ -527,12 +527,12 @@ fn branch_spend(
     root_id: &str,
 ) -> Result<HashMap<String, (Option<String>, i64)>, ApiError> {
     let mut statement = connection.prepare(
-        "WITH RECURSIVE sub(id) AS (
+        "WITH RECURSIVE sub(id) AS MATERIALIZED (
            SELECT id FROM threads WHERE id=?1
            UNION ALL SELECT t.id FROM sub JOIN threads t ON t.parent_thread_id=sub.id
          )
          SELECT s.id,t.parent_thread_id,COALESCE(SUM(a.cost_usd_nanos),0)
-           FROM sub s JOIN threads t ON t.id=s.id
+           FROM sub s CROSS JOIN threads t ON t.id=s.id
            LEFT JOIN reasoning_audits a ON a.thread_id=s.id
           GROUP BY s.id,t.parent_thread_id",
     )?;
