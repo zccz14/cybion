@@ -49,6 +49,8 @@ mod notes;
 mod objects;
 mod recovery;
 mod reflex_audit_rollup;
+mod reflex_bayesian;
+mod reflex_eval;
 mod reflex_runtime;
 mod reflex_scan_cache;
 mod reflex_store;

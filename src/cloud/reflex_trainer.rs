@@ -11,15 +11,16 @@
 //!    replay gating (`verify_candidate_rule`), and hot-reloads passing candidates
 //!    into `ReflexHub` at 50% Shadow RCT.
 
-use super::reflex_audit_rollup::{
-    ThreadAuditSummary, aggregate_cached_audit_summaries, evaluate_thread_audit_summary,
+use super::reflex_audit_rollup::{ThreadAuditSummary, evaluate_thread_audit_summary};
+use super::reflex_bayesian::BayesianRuleState;
+use super::reflex_eval::{
+    MAX_EVALS_PER_PATROL, evaluate_cooled_exposures_once, resolve_cooldown_secs,
 };
 use super::reflex_runtime::{
-    AUDIT_MAX_THREADS, RuleClusterCounts, build_audit_tape, build_thread_tape,
-    thread_has_reflex_feedback,
+    AUDIT_MAX_THREADS, build_audit_tape, build_thread_tape, thread_has_reflex_feedback,
 };
 #[cfg(test)]
-use super::reflex_runtime::{AuditTape, audit_tapes_root_clustered};
+use super::reflex_runtime::{AuditTape, RuleClusterCounts, audit_tapes_root_clustered};
 use super::reflex_scan_cache::{
     ThreadMineSummary, ThreadScanEntry, WindowThreadWatermark, aggregate_cached_mine_summaries,
     evaluate_thread_mine_summary, list_window_thread_watermarks, query_max_history_record_id,
@@ -29,7 +30,9 @@ use super::reflex_store::{
     PainPointSnapshot, RuleOrigin, RuleStage, UserReflexStore, save_user_store_atomic,
 };
 use super::*;
-use ::reflex::audit::{AuditConfig, AuditReport, RuleVerdict};
+use ::reflex::audit::AuditConfig;
+#[cfg(test)]
+use ::reflex::audit::{AuditReport, RuleVerdict};
 #[cfg(test)]
 use ::reflex::mine::mine_tapes;
 use ::reflex::mine::{CandidateGate, MineConfig, PainPointCluster, verify_candidate_rule};
@@ -99,6 +102,8 @@ pub(super) struct TrainingCycleSummary {
     pub(super) short_circuited: bool,
     pub(super) audit_threads_scanned: usize,
     pub(super) mine_threads_scanned: usize,
+    pub(super) evaluated: usize,
+    pub(super) pending_cooldown: usize,
 }
 
 pub(super) async fn supervise(state: AppState) {
@@ -184,7 +189,7 @@ pub(super) async fn train_user_once_at(
         })
         .await?;
     let mut scan_cache = state.reflex.take_or_load_scan_cache(user_id);
-    if scan_cache.can_short_circuit_trainer(&active_compiled.pack_hash, max_history_id) {
+    if scan_cache.can_short_circuit_trainer(&active_compiled.pack_hash, max_history_id, now_ts) {
         return Ok(TrainingCycleSummary {
             short_circuited: true,
             ..Default::default()
@@ -280,26 +285,37 @@ pub(super) async fn train_user_once_at(
         .reflex
         .record_scan_counts(summary.audit_threads_scanned, summary.mine_threads_scanned);
 
-    let default_shadow = state.reflex.default_shadow_rate();
     let mut changed = false;
+    let mut next_cooldown_due_at: Option<i64> = None;
 
     if !window_thread_ids.is_empty() {
-        // 1. Apply Shadow Holdout RCT promotion and pruning verdicts using cached
-        //    per-thread summaries (exact equivalence with full replay).
-        let audit_summaries = scan_cache.audit_summaries_for(&window_thread_ids);
-        let (audit, rule_clusters) =
-            aggregate_cached_audit_summaries(&active_compiled, &audit_summaries, &audit_cfg);
-        let (promoted, pruned) = apply_rct_verdicts(
+        // 1. Run Reflex v1 24h-cooldown blinded decision evaluation & two-arm
+        //    Bayesian posterior updates + automatic pruning/promotion.
+        let cutoff = now_ts.saturating_sub(TRAIN_WINDOW_SECS);
+        let mut eval_ledger = state.reflex.take_or_load_eval_ledger(user_id);
+        let eval_summary = evaluate_cooled_exposures_once(
+            state,
+            user_id,
+            db_path,
             &mut store,
-            &audit,
-            &rule_clusters,
-            audit_cfg.min_samples,
-            default_shadow,
+            &mut eval_ledger,
+            plan.upstream.as_ref(),
+            cutoff,
             now_ts,
-        );
-        summary.promoted = promoted;
-        summary.pruned = pruned;
-        if promoted > 0 || pruned > 0 {
+            resolve_cooldown_secs(),
+            MAX_EVALS_PER_PATROL,
+        )
+        .await?;
+        if eval_summary.ledger_dirty {
+            state.reflex.store_eval_ledger(user_id, eval_ledger, true)?;
+        }
+        summary.evaluated = eval_summary.evaluated_new;
+        summary.pending_cooldown = eval_summary.pending_cooldown;
+        summary.promoted = eval_summary.promoted;
+        summary.pruned = eval_summary.pruned;
+        next_cooldown_due_at = eval_summary.next_cooldown_due_at;
+        let pruned = eval_summary.pruned;
+        if eval_summary.store_dirty || eval_summary.promoted > 0 || eval_summary.pruned > 0 {
             changed = true;
         }
 
@@ -442,9 +458,11 @@ pub(super) async fn train_user_once_at(
 
     if scan_cache.pack_hash == final_compiled.pack_hash {
         scan_cache.last_trainer_history_id = Some(max_history_id);
+        scan_cache.next_cooldown_due_at = next_cooldown_due_at;
         scan_cache.prune_older_than(now_ts);
     } else {
         scan_cache.reset_if_pack_mismatch(&final_compiled.pack_hash);
+        scan_cache.next_cooldown_due_at = next_cooldown_due_at;
     }
     state.reflex.store_scan_cache(user_id, scan_cache, true)?;
 
@@ -811,6 +829,7 @@ where
     Ok((summary, changed))
 }
 
+#[cfg(test)]
 fn apply_rct_verdicts(
     store: &mut UserReflexStore,
     audit: &AuditReport,
@@ -1037,6 +1056,7 @@ fn admit_candidate_through_gate(
                 source_cluster_id: Some(cluster.cluster_id.clone()),
                 offline_replay: Some(CandidateReplaySummary::from(&verification)),
                 pruned_reason: None,
+                bayesian: BayesianRuleState::default(),
             });
             store.push_evolution(now_ts, "learned_candidate", rule_id, summary);
             true

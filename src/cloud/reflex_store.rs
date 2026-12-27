@@ -5,6 +5,7 @@
 //! `<data_dir>/users/<user_id>.reflex-pack.json` using atomic rename writes —
 //! requiring zero SQLite schema migrations.
 
+use super::reflex_bayesian::BayesianRuleState;
 use super::*;
 use ::reflex::mine::{CandidateVerification, PainPointCluster};
 use ::reflex::pack::{CompiledPack, Condition, ReflexPack, ReflexRule};
@@ -68,6 +69,18 @@ pub(super) struct ManagedReflexRule {
     pub(super) offline_replay: Option<CandidateReplaySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pruned_reason: Option<String>,
+    #[serde(default)]
+    pub(super) bayesian: BayesianRuleState,
+}
+
+impl ManagedReflexRule {
+    pub(super) fn effective_apply_prob(&self) -> f64 {
+        if self.stage == RuleStage::Pruned {
+            0.0
+        } else {
+            self.bayesian.apply_prob()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +137,8 @@ pub(super) struct UserReflexStore {
     pub(super) trainer: TrainerState,
     #[serde(default)]
     pub(super) evolution_log: Vec<EvolutionEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) decision_model: Option<String>,
 }
 
 impl UserReflexStore {
@@ -142,6 +157,7 @@ impl UserReflexStore {
                 source_cluster_id: None,
                 offline_replay: None,
                 pruned_reason: None,
+                bayesian: BayesianRuleState::default(),
             })
             .collect();
         Self {
@@ -150,6 +166,7 @@ impl UserReflexStore {
             rules,
             trainer: TrainerState::default(),
             evolution_log: Vec::new(),
+            decision_model: None,
         }
     }
 
@@ -205,9 +222,16 @@ impl UserReflexStore {
     /// rates). Trainer-only metadata (`last_run_at`, `uncovered_pain_points`,
     /// watermarks) is intentionally excluded so metadata refreshes never evict
     /// live `AsyncReflexWorker` sessions.
+    pub(super) fn apply_probs(&self) -> HashMap<String, f64> {
+        self.rules
+            .iter()
+            .map(|r| (r.rule.id.clone(), r.effective_apply_prob()))
+            .collect()
+    }
+
     pub(super) fn runtime_policy_fingerprint(&self) -> Result<String, ::reflex::pack::PackError> {
         let (_pack, compiled, _rates) = self.compile_active()?;
-        let mut entries: Vec<(&str, RuleStage, u64)> = self
+        let mut entries: Vec<(&str, RuleStage, u64, u64)> = self
             .rules
             .iter()
             .map(|r| {
@@ -215,6 +239,7 @@ impl UserReflexStore {
                     r.rule.id.as_str(),
                     r.stage,
                     r.shadow_rate.clamp(0.0, 1.0).to_bits(),
+                    (r.effective_apply_prob() * 10_000.0).round() as u64,
                 )
             })
             .collect();

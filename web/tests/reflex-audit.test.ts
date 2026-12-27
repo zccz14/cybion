@@ -400,3 +400,170 @@ test("reflex audit displays mixed_cohorts badge, warning note, and updated trial
     await server.close()
   }
 })
+
+test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3+1 outcomes, and read-only decision engine badge in en & zh", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  try {
+    const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
+    const flow = {
+      total_triggered: 25,
+      dropped_stale: 2,
+      delivered_t: 14,
+      withheld_c: 9,
+      withheld_root_control: 4,
+      withheld_bayesian: 5,
+      t_pending_cooldown: 2,
+      t_unobservable: 1,
+      t_resolved: 9,
+      t_stuck: 1,
+      t_derailed: 1,
+      c_pending_cooldown: 1,
+      c_unobservable: 1,
+      c_resolved: 2,
+      c_stuck: 4,
+      c_derailed: 1,
+      bayesian_updated_t: 11,
+      bayesian_updated_c: 7,
+    }
+    client.setQueryData(["reflex-audit", "sess-bayes", "30d"], {
+      enabled: true,
+      shadow_rate: 0.2,
+      window: "30d",
+      generated_at: 1789373448,
+      pack_id: "cybion-builtin-reflexes-v1",
+      pack_hash: "abc",
+      pack_source: "evolved",
+      rules: [
+        {
+          id: "github-403-use-gh",
+          description: "Switch curl to gh api",
+          prompt: "Use gh api instead.",
+          max_lag: 4,
+          refractory_events: 8,
+          max_fires_per_session: 1,
+          origin: "builtin",
+          stage: "active",
+          shadow_rate: 0.2,
+          apply_prob: 0.824,
+          p_better: 0.824,
+        },
+      ],
+      audit: {
+        pack_id: "cybion-builtin-reflexes-v1",
+        pack_hash: "abc",
+        tapes_analyzed: 20,
+        total_delivered: 14,
+        total_shadow_withheld: 9,
+        total_dropped_stale: 2,
+        treatment_repeat_rate: 0.1,
+        shadow_repeat_rate: 0.5,
+        repeat_rate_reduction: 0.4,
+        stratified_repeat_reduction: 0.4,
+        estimated_prevented_repeats: 5.0,
+        receipts: { break_out: 9, ignored: 1, backfire: 1, inconclusive: 0, delayed_relapse: 0, truncated: 0 },
+        rules: [],
+      },
+      recent_events: [],
+      bayesian_audit: {
+        engine: {
+          configured_model: "jev-1.16",
+          fallback_model: "gemini-decision-1",
+          last_model_used: "jev-1.16",
+          norm_configured: true,
+          cooldown_secs: 86400,
+          total_decision_calls: 18,
+          total_cost_usd: 0.0042,
+        },
+        sankey: flow,
+        rules: [
+          {
+            rule_id: "github-403-use-gh",
+            stage: "active",
+            origin: "builtin",
+            apply_prob: 0.824,
+            prior_apply_prob: 0.5,
+            p_better: 0.824,
+            p_derail_t_gt_c: 0.21,
+            alpha_t: 10.5,
+            beta_t: 4.5,
+            alpha_c: 4.0,
+            beta_c: 7.0,
+            n_t: 11,
+            n_c: 7,
+            resolved_rate_t: 9 / 11,
+            resolved_rate_c: 2 / 7,
+            derail_rate_t: 1 / 11,
+            derail_rate_c: 1 / 7,
+            window_delivered_t: 14,
+            window_withheld_c: 9,
+            window_pending_cooldown: 3,
+            window_unobservable: 2,
+            window_resolved: 11,
+            window_stuck: 5,
+            window_derailed: 2,
+            resolved_sum: 11.0,
+            stuck_sum: 5.0,
+            derailed_sum: 2.0,
+            unobservable_n: 2,
+            sankey: flow,
+          },
+          {
+            rule_id: "bad-harmful-rule",
+            stage: "pruned",
+            origin: "learned",
+            apply_prob: 0,
+            prior_apply_prob: 0.5,
+            p_better: 0.02,
+            p_derail_t_gt_c: 0.96,
+            alpha_t: 2.2,
+            beta_t: 14.0,
+            alpha_c: 6.0,
+            beta_c: 3.0,
+            n_t: 5,
+            n_c: 5,
+            resolved_rate_t: 0.1,
+            resolved_rate_c: 0.8,
+            derail_rate_t: 0.45,
+            derail_rate_c: 0.04,
+            window_delivered_t: 0,
+            window_withheld_c: 0,
+            window_pending_cooldown: 0,
+            window_unobservable: 0,
+            window_resolved: 0,
+            window_stuck: 0,
+            window_derailed: 0,
+            resolved_sum: 4.5,
+            stuck_sum: 2.0,
+            derailed_sum: 2.5,
+            unobservable_n: 0,
+            pruned_reason: "Bayesian auto-prune harmful",
+            sankey: { ...flow, total_triggered: 0 },
+          },
+        ],
+      },
+    })
+
+    for (const language of ["en", "zh"] as const) {
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(MemoryRouter, { initialEntries: ["/reflex"] },
+          createElement(ReflexAudit, { language, sessionId: "sess-bayes", request: () => { throw new Error("cached") } }),
+        ),
+      ))
+      assert.ok(html.includes("<svg"))
+      assert.ok(html.includes("<path"))
+      assert.ok(html.includes("jev-1.16"))
+      assert.ok(html.includes("$0.0042"))
+      assert.ok(html.includes("24h"))
+      assert.ok(html.includes("50% → 82.4%"))
+      assert.ok(html.includes("11 / 7"))
+      assert.ok(html.includes("11 / 5 / 2 / 2 / 3"))
+      assert.ok(html.includes(language === "en" ? "0% (Pruned)" : "0%（已淘汰）"))
+      assert.ok(html.includes(language === "en" ? "Bayesian Evaluation Flow (Sankey)" : "贝叶斯自适应评估流向（桑基图）"))
+      assert.ok(!html.includes("NaN"))
+    }
+  } finally {
+    client.clear()
+    await server.close()
+  }
+})

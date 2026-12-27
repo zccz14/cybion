@@ -67,6 +67,8 @@ pub(super) struct UserReflexScanCache {
     pub(super) pack_hash: String,
     #[serde(default)]
     pub(super) last_trainer_history_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_cooldown_due_at: Option<i64>,
     #[serde(default)]
     pub(super) threads: BTreeMap<String, ThreadScanEntry>,
 }
@@ -95,14 +97,21 @@ impl UserReflexScanCache {
         self.version = SCAN_CACHE_VERSION;
         self.pack_hash = pack_hash.to_owned();
         self.last_trainer_history_id = None;
+        self.next_cooldown_due_at = None;
         self.threads.clear();
         true
     }
 
-    pub(super) fn can_short_circuit_trainer(&self, pack_hash: &str, max_history_id: i64) -> bool {
+    pub(super) fn can_short_circuit_trainer(
+        &self,
+        pack_hash: &str,
+        max_history_id: i64,
+        now_ts: i64,
+    ) -> bool {
         self.version == SCAN_CACHE_VERSION
             && self.pack_hash == pack_hash
             && self.last_trainer_history_id == Some(max_history_id)
+            && self.next_cooldown_due_at.is_none_or(|due| now_ts < due)
     }
 
     pub(super) fn prune_older_than(&mut self, now_ts: i64) -> bool {
