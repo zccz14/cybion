@@ -192,9 +192,11 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 64 repairs the databases 63 stamped without its table: 63's upgrade only
 // altered `threads` and never ran `USER_SCHEMA`, so `thread_presets` was missing
 // on every account that upgraded from 0.6.115 while fresh databases had it.
-// 79 adds `history_records_reflex_activity` so Reflex H2 audit and trainer
-// probes never scan the full `history_records` table on multi-gigabyte user DBs.
-const USER_SCHEMA_VERSION: i64 = 79;
+// 79/80 add `history_records_reflex_activity` unconditionally during migration
+// so Reflex H2 audit and trainer probes never scan `history_records` on
+// multi-gigabyte user DBs (79 placed the index inside `USER_STATS_SCHEMA`, which
+// only ran below schema 53; 80 repairs databases stamped at 79).
+const USER_SCHEMA_VERSION: i64 = 80;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2747,11 +2749,6 @@ CREATE TABLE IF NOT EXISTS stats_view_day (
 );
 CREATE INDEX IF NOT EXISTS history_records_insight_range
   ON history_records(created_at,kind,thread_id,length(CAST(payload AS BLOB)));
-CREATE INDEX IF NOT EXISTS history_records_reflex_activity
-  ON history_records(json_extract(payload, '$.type'),thread_id,id,created_at)
-  WHERE kind='activity'
-    AND json_valid(payload)
-    AND json_extract(payload, '$.type') IN ('reflex_assignment','reflex_feedback');
 CREATE INDEX IF NOT EXISTS worker_calls_insight_range
   ON worker_calls(created_at,worker_id,thread_id,caller_user_id,input_record_id,completed_at,worker_label,length(CAST(arguments_json AS BLOB)),length(CAST(COALESCE(result_json, '') AS BLOB)));
 "#;
@@ -2858,7 +2855,12 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
         "CREATE INDEX IF NOT EXISTS worker_calls_exe_pending ON worker_calls(created_at,id)
          WHERE status IN ('queued','delivered') OR (cancel_requested_at IS NOT NULL AND cancel_notified_at IS NULL);
          CREATE INDEX IF NOT EXISTS threads_unread ON threads(updated_at DESC, id DESC)
-         WHERE unread=1 AND archived_at IS NULL AND parent_thread_id IS NULL;",
+         WHERE unread=1 AND archived_at IS NULL AND parent_thread_id IS NULL;
+         CREATE INDEX IF NOT EXISTS history_records_reflex_activity
+           ON history_records(json_extract(payload, '$.type'),thread_id,id,created_at)
+           WHERE kind='activity'
+             AND json_valid(payload)
+             AND json_extract(payload, '$.type') IN ('reflex_assignment','reflex_feedback');",
     )?;
     // Unconditional on purpose: this is the only place an upgrading database
     // runs `USER_SCHEMA`. `migrate_user_schema_through_53` executes it too, but
