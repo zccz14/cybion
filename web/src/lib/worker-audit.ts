@@ -1,6 +1,5 @@
 export type WorkerCallAudit = {
   id: string
-  caller_user_id: string
   has_details: boolean
   worker_id: string
   worker_label: string | null
@@ -24,8 +23,4 @@ export type WorkerCallAuditPage = {
   total: number
   page: number
   page_size: number
-}
-
-export function ownWorkerCall(item: WorkerCallAudit, userId: string | undefined) {
-  return Boolean(userId && item.caller_user_id === userId)
 }

@@ -257,7 +257,7 @@ fn summary(
 }
 
 const RUNNING_THREADS: &str = r#"
-SELECT t.id, t.updated_at, inference.since, device.since, shared.since
+SELECT t.id, t.updated_at, inference.since, device.since
 FROM threads t
 LEFT JOIN (
   SELECT thread_id, MAX(started_at) AS since FROM reasoning_audits
@@ -266,30 +266,13 @@ LEFT JOIN (
 ) inference ON inference.thread_id=t.id
 LEFT JOIN (
   SELECT thread_id, MAX(COALESCE(started_at,created_at)) AS since FROM worker_calls
-   WHERE caller_user_id IS NULL AND machine_id IS NULL
+   WHERE machine_id IS NULL
      AND status IN ('queued','delivered')
    GROUP BY thread_id
 ) device ON device.thread_id=t.id
-LEFT JOIN (
-  SELECT thread_id, MAX(created_at) AS since FROM history_records
-   WHERE worker_call_id IS NOT NULL AND worker_output_phase IS NULL
-     AND worker_owner_user_id IS NOT NULL AND worker_owner_user_id<>''
-   GROUP BY thread_id
-) shared ON shared.thread_id=t.id
 WHERE t.status='running'
 "#;
 
-// Each probe aggregates the rows that can produce the evidence — in-flight
-// audits, unsettled local calls, pending shared intents — and joins them to the
-// running Threads. Probing per Thread instead (`MAX(...) WHERE thread_id=?`)
-// walks that Thread's whole audit / call / history history: on a 5.6 GB database
-// the correlated form took ~125 ms and this one ~0.3 ms, and the poll runs every
-// five seconds for every account.
-//
-// A Thread that just started, or that the scan caught just as it finished, can
-// miss the live snapshot by the width of one pass; the recovery supervisor
-// re-registers a real run every five seconds, so only a Thread that stayed
-// without an executor longer than this grace counts as unattended.
 const UNATTENDED_GRACE_SECONDS: i64 = 30;
 
 // ASSUMPTION: a running Thread without a process-local request is reported as
@@ -309,18 +292,17 @@ fn running(
             row.get::<_, i64>(1)?,
             row.get::<_, Option<i64>>(2)?,
             row.get::<_, Option<i64>>(3)?,
-            row.get::<_, Option<i64>>(4)?,
         ))
     })?;
     // INVARIANT: every running Thread lands in exactly one phase, so the three
     // buckets always add up to `total`.
     let mut running = Running::default();
     for row in rows {
-        let (thread, updated_at, inference_since, device_since, shared_since) = row?;
+        let (thread, updated_at, inference_since, device_since) = row?;
         let key = (user_id.to_owned(), thread);
         let (phase, since) = match live.get(&key) {
             Some(&(phase, since)) => (phase, since),
-            None => durable_phase(inference_since, device_since, shared_since, updated_at),
+            None => durable_phase(inference_since, device_since, updated_at),
         };
         let unattended = !live.contains_key(&key) && now() - updated_at >= UNATTENDED_GRACE_SECONDS;
         running.add(phase, since, unattended);
@@ -334,10 +316,9 @@ fn running(
 fn durable_phase(
     inference_since: Option<i64>,
     device_since: Option<i64>,
-    shared_since: Option<i64>,
     updated_at: i64,
 ) -> (Phase, i64) {
-    match (inference_since, device_since.max(shared_since)) {
+    match (inference_since, device_since) {
         (Some(since), _) => (Phase::Inference, since),
         (None, Some(since)) => (Phase::Device, since),
         (None, None) => (Phase::Kernel, updated_at),

@@ -32,7 +32,7 @@ Cybion 是 Agent Harness 平台产品，底层由 **Norm**（`norm.ntnl.io`）�
 
 ## 终极机器 UM: Ultimate Machine
 
-终极机器起源于贝尔实验室的一个玩笑盒子，平时什么都不做，只在检查失败时现身，也称为无用机器。在 Cybion 中，终极机器是一种主动启动线程的机制：它可以设置一条检查命令，按固定周期在用户自有的设备（Cybion Worker 或 eXe，不支持共享设备）上运行；一旦命令返回非零退出码或者失败，就会把错误现场送入专属修复线程（`终极机器 · <name>`），尝试排查和修复问题，直到命令重新返回零退出码为止。终极机器的设计理念是让系统能够自我监控和自我修复，减少人工干预，提高稳定性与可靠性。检查命令正常退出时，完全不消耗 Token。
+终极机器起源于贝尔实验室的一个玩笑盒子，平时什么都不做，只在检查失败时现身，也称为无用机器。在 Cybion 中，终极机器是一种主动启动线程的机制：它可以设置一条检查命令，按固定周期在用户的设备（Cybion Worker 或 eXe）上运行；一旦命令返回非零退出码或者失败，就会把错误现场送入专属修复线程（`终极机器 · <name>`），尝试排查和修复问题，直到命令重新返回零退出码为止。终极机器的设计理念是让系统能够自我监控和自我修复，减少人工干预，提高稳定性与可靠性。检查命令正常退出时，完全不消耗 Token。
 
 经典例子：
 
@@ -56,4 +56,4 @@ Cybion 是 Agent Harness 平台产品，底层由 **Norm**（`norm.ntnl.io`）�
 
 ## Cybion Thread Token
 
-Cybion 作为 Agent Harness 基础设施，提供了统一的 API 接口，方便 Agent 开发者调用和集成。反过来说，当前线程有可能是通过 API 创建和管理的。当本线程需要调用外部服务时，需要鉴权。出于安全原因，Cybion 使用短时线程令牌（EdDSA JWT，`sub` 为本线程 ID，`user_id` 为所属用户 ID，`iss` 为 `https://cybion.ntnl.io`，公钥发布在 `/.well-known/jwks.json`）证明本线程身份。在自有设备（`access: "owner"`）上执行 `bash` 时，控制器会在派发瞬间自动签发并注入环境变量 `$CYBION_THREAD_TOKEN`（有效期随 `timeout_seconds` 对齐，60–600 秒），命令或 CLI 直接读取 `$CYBION_THREAD_TOKEN` 即可，不必再先调 `create_thread_token`。共享设备（`access: "shared"`）不会自动注入；仅在共享设备、对话中直接展示或长脚本续签时，再调用 `create_thread_token` 手动签发（60 秒有效）。
+Cybion 作为 Agent Harness 基础设施，提供了统一的 API 接口，方便 Agent 开发者调用和集成。反过来说，当前线程有可能是通过 API 创建和管理的。当本线程需要调用外部服务时，需要鉴权。出于安全原因，Cybion 使用短时线程令牌（EdDSA JWT，`sub` 为本线程 ID，`user_id` 为所属用户 ID，`iss` 为 `https://cybion.ntnl.io`，公钥发布在 `/.well-known/jwks.json`）证明本线程身份。执行 `bash` 时，控制器会在派发瞬间自动签发并注入环境变量 `$CYBION_THREAD_TOKEN`（有效期随 `timeout_seconds` 对齐，60–600 秒），命令或 CLI 直接读取 `$CYBION_THREAD_TOKEN` 即可，不必再先调 `create_thread_token`。仅在对话中直接展示或长脚本续签时，再调用 `create_thread_token` 手动签发（60 秒有效）。

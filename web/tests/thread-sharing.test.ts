@@ -21,7 +21,7 @@ test("only authentication and authorization failures end the reader, temporary f
   assert.equal(sharingAccessLost(new Error("offline")), false)
 })
 test("both sharing surfaces pick recipients through the package-owned Linkit user picker", () => {
-  for (const file of ["../src/components/worker-sharing.tsx", "../src/components/thread-sharing.tsx"]) {
+  for (const file of ["../src/components/thread-sharing.tsx"]) {
     const source = readFileSync(new URL(file, import.meta.url), "utf8")
     assert.match(source, /import \{ (?:LinkitUserInfo, )?LinkitUserPicker \} from "linkit-react-components"/)
     assert.match(source, /<LinkitUserPicker lang=\{language === "zh" \? "zh-CN" : "en-US"\} label=\{t\.recipient\} value=\{recipient\} onValueChange=\{\(next\) => \{ setRecipient\(next\); setConsent\(false\); grant\.reset\(\) \}\} \/>/)

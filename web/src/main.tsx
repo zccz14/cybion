@@ -476,7 +476,7 @@ const copy = {
     routePerformanceDescription: "Requests, latency percentiles and outcomes per API route, measured while serving from the shared database. Only an administrator reads this page, because it covers every account's traffic without naming a caller.",
     sqlPerformance: "SQL performance",
     sqlPerformanceDescription: "Every statement the user databases run, timed inside SQLite with the rows it scanned. A statement that walks a table holds up every request queued behind it, so this page ranks by cumulative time and scan steps, not by average. Only an administrator reads it, because a statement is not attributable to one account.",
-    workerAuditDescription: "Calls on Workers you own, including calls from people you granted access to. Shared Worker results remain in your Threads.",
+    workerAuditDescription: "Calls on your connected devices.",
     workerAuditEmpty: "No Worker calls yet.",
     workerCall: "Call",
     workerArguments: "Arguments",
@@ -779,7 +779,7 @@ const copy = {
     routePerformanceDescription: "按接口路由统计请求量、延迟分位与结果，数据来自公共数据库。这个页面覆盖所有账号的流量且不标注调用者，因此仅管理员可见。",
     sqlPerformance: "SQL 性能",
     sqlPerformanceDescription: "用户数据库执行的每一条语句，在 SQLite 内部计量，连同它扫过的行数。一条走全表的语句会把它后面排队的请求一起按住，所以这个页面按累计耗时与扫描步数排序，而不是按平均值。语句无法归属到某个账号，因此仅管理员可见。",
-    workerAuditDescription: "展示自有 Worker 上的调用，包括被授权用户发起的任务。使用他人共享设备的结果请在对应 Thread 中查看。",
+    workerAuditDescription: "展示已连接设备上的调用记录。",
     workerAuditEmpty: "尚无 Worker 调用。",
     workerCall: "调用",
     workerArguments: "参数",
@@ -2875,7 +2875,7 @@ function ApiKeysPage({ sdk }: { sdk: AuthMiniApi }) {
 
 function WorkersPage({ sdk, userId }: { sdk: AuthMiniApi; userId: string }) {
   const { language } = useUi()
-  return <WorkerConnections key={sdk.session.getState().sessionId} language={language} sessionId={sdk.session.getState().sessionId} userId={userId} request={(path, init) => api(sdk, path, init)} />
+  return <WorkerConnections key={sdk.session.getState().sessionId} language={language} sessionId={sdk.session.getState().sessionId} request={(path, init) => api(sdk, path, init)} />
 }
 
 // INVARIANT: every built-in and Worker tool in tools.json needs a label here;

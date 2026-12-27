@@ -70,7 +70,7 @@ mod voice_metrics;
 mod voice_session;
 mod worker_onboarding;
 mod worker_protocol;
-mod worker_sharing;
+mod workers;
 
 use run_phase::Phase;
 use thread_controls::{RequestOperation, latest_request_record_id, request_superseded};
@@ -198,7 +198,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // so Reflex H2 audit and trainer probes never scan `history_records` on
 // multi-gigabyte user DBs (79 placed the index inside `USER_STATS_SCHEMA`, which
 // only ran below schema 53; 80 repairs databases stamped at 79).
-const USER_SCHEMA_VERSION: i64 = 80;
+const USER_SCHEMA_VERSION: i64 = 81;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -1538,16 +1538,11 @@ fn app(state: AppState) -> Router {
         .route("/api/history/{id}", get(history::read))
         .route("/api/reasoning-audits", get(reasoning_audits))
         .route("/api/worker-calls", get(worker_call_audits))
-        .route("/api/worker-calls/{id}", get(worker_sharing::call_detail))
+        .route("/api/worker-calls/{id}", get(workers::call_detail))
         .route("/api/route-performance", get(route_performance_view))
         .route(
             "/api/sql-performance",
             get(sql_performance_view).post(set_sql_performance),
-        )
-        .route("/api/workers/{id}/grants", get(worker_sharing::list_grants))
-        .route(
-            "/api/workers/{id}/grants/{grantee}",
-            axum::routing::put(worker_sharing::grant).delete(worker_sharing::revoke),
         )
         .route("/api/manuals", get(list_manuals).post(create_manual))
         .route("/api/manual-summaries", get(list_manual_summaries))
@@ -2501,19 +2496,6 @@ CREATE INDEX IF NOT EXISTS reasoning_audits_cost_pending
   WHERE cost_usd_nanos IS NULL AND request_id IS NOT NULL AND finished_at IS NOT NULL;
 "#;
 
-// The administrator snapshot asks, per running Thread, whether a shared
-// device still owes a tool result. A local call answers from `worker_calls`
-// (through the status-first `worker_calls_status_created` the sharing migration
-// owns), but a shared call is only a pending intent row in the caller's
-// history; without this partial index that probe walks the Thread's whole
-// history. Pending shared intents are few, so the index stays small.
-const USER_RUNNING_INDEXES: &str = r#"
-CREATE INDEX IF NOT EXISTS history_shared_intent_thread
-  ON history_records(thread_id) WHERE worker_call_id IS NOT NULL
-    AND worker_output_phase IS NULL
-    AND worker_owner_user_id IS NOT NULL AND worker_owner_user_id<>'';
-"#;
-
 // The administrator snapshot reports per-user request, token and row counts for
 // every user database on every five-second refresh. Counting them from
 // `reasoning_audits` and `history_records` scans both tables in full, so the
@@ -2852,6 +2834,9 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     }
     if version < 78 {
         migrate_thread_unread(&transaction)?;
+    }
+    if version < 81 {
+        workers::retire_worker_sharing(&transaction)?;
     }
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS worker_calls_exe_pending ON worker_calls(created_at,id)
@@ -3795,13 +3780,13 @@ fn migrate_user_schema_through_53(
         migrate_legacy_upstream(transaction)?;
     }
     if version < 22 {
-        worker_sharing::migrate(transaction)?;
+        workers::migrate_v22(transaction)?;
     }
     if version < 23 {
         // COMPATIBILITY: databases before 23 reject the cancelled Worker call
         // status. Retire this rebuild once every user database is audited at
         // schema 23+; retain the preservation test.
-        worker_sharing::migrate_cancelled(transaction)?;
+        workers::migrate_cancelled(transaction)?;
     }
     if version < 24 {
         // COMPATIBILITY: deployed schema 23 has no Thread grants. Retire this
@@ -3860,20 +3845,6 @@ fn migrate_user_schema_through_53(
     transaction
         .execute_batch(USER_LATEST_AUDIT_INDEXES)
         .map_err(ApiError::internal)?;
-    // A database that has never been through the sharing upgrade has no
-    // history intent columns yet; the index starts existing once they do, and
-    // every production database passes through that migration on its first
-    // open (worker_sharing::migrate owns the columns).
-    let shared_intent: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_records') WHERE name='worker_owner_user_id')",
-        [],
-        |row| row.get(0),
-    )?;
-    if shared_intent {
-        transaction
-            .execute_batch(USER_RUNNING_INDEXES)
-            .map_err(ApiError::internal)?;
-    }
     // A database that jumps from a pre-sharing version straight to the current
     // one creates `workers` fresh and skips the gated sharing migration that
     // owns this column, but the rollup counts non-deleted Workers. Add it here,
@@ -4224,7 +4195,6 @@ struct InsightDimensions {
 
 #[derive(Clone, Serialize)]
 struct WorkerCallAuditView {
-    caller_user_id: String,
     has_details: bool,
     id: String,
     worker_id: String,
@@ -4555,8 +4525,6 @@ struct UpdateWorkerInput {
 
 #[derive(Clone, Serialize)]
 struct WorkerView {
-    owner_user_id: String,
-    access: String,
     /// `worker` or `exe`: one device layer, two kinds of hand.
     kind: String,
     /// The eXe address, for an eXe device; a Worker has no address to trust.
@@ -4657,14 +4625,10 @@ struct WorkerCall {
     input_record_id: Option<i64>,
     name: String,
     arguments: Value,
-    #[serde(skip)]
-    is_shared: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct WorkerSummary {
-    owner_user_id: String,
-    access: String,
     id: String,
     label: String,
     kind: String,
@@ -6552,7 +6516,7 @@ async fn reasoning_audits(
     .map(Json)
 }
 
-use worker_sharing::worker_call_audits;
+use workers::worker_call_audits;
 
 #[derive(Deserialize)]
 struct ListThreadsQuery {
@@ -7517,7 +7481,7 @@ async fn delete_api_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
-use worker_sharing::list_workers;
+use workers::list_workers;
 
 /// Moves the Manuals table to schema 37: adds the fractional `sort_key`
 /// column, swaps the sibling index, and backfills keys in the name order the
@@ -8072,7 +8036,7 @@ async fn create_worker_pairing(
     }))
 }
 
-use worker_sharing::{delete_worker, read_worker, update_worker};
+use workers::{delete_worker, read_worker, update_worker};
 
 fn hash_secret(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -9259,7 +9223,7 @@ fn screenshot_output_record_ids(
 ) -> Result<HashSet<i64>, ApiError> {
     let mut statement = connection.prepare(
         "SELECT output_record_id FROM worker_calls
-         WHERE caller_user_id IS NULL AND thread_id=?1 AND output_record_id IS NOT NULL
+         WHERE thread_id=?1 AND output_record_id IS NOT NULL
            AND name IN ('browser_control','computer_use')
            AND json_extract(arguments_json,'$.action')='screenshot' UNION SELECT id FROM history_records WHERE thread_id=?1 AND worker_screenshot=1",
     )?;
@@ -9577,25 +9541,18 @@ fn is_assistant_turn_item(item: &Value) -> bool {
 }
 
 fn registered_workers(connection: &Connection) -> Result<Vec<WorkerSummary>, ApiError> {
-    let owner = connection
-        .path()
-        .and_then(|p| Path::new(p).file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
     // An eXe device lives in the same list as a Worker: `kind` is what tells
     // the two apart, and `exe_address` is its only routing data.
     let mut statement = connection.prepare(
-        "SELECT id,label,?,'owner',kind,exe_address,CASE WHEN last_seen_at IS NOT NULL AND last_seen_at>=? THEN 'online' ELSE 'offline' END FROM workers WHERE deleted_at IS NULL UNION ALL SELECT worker_id,label,owner_user_id,'shared','worker',NULL,'unknown' FROM shared_workers WHERE revoked_at IS NULL ORDER BY 2,1",
+        "SELECT id,label,kind,exe_address,CASE WHEN last_seen_at IS NOT NULL AND last_seen_at>=? THEN 'online' ELSE 'offline' END FROM workers WHERE deleted_at IS NULL ORDER BY 2,1",
     )?;
-    let rows = statement.query_map(params![owner, now() - WORKER_ONLINE_SECONDS], |row| {
+    let rows = statement.query_map([now() - WORKER_ONLINE_SECONDS], |row| {
         Ok(WorkerSummary {
-            owner_user_id: row.get(2)?,
-            access: row.get(3)?,
             id: row.get(0)?,
             label: row.get(1)?,
-            kind: row.get(4)?,
-            address: row.get(5)?,
-            status: row.get(6)?,
+            kind: row.get(2)?,
+            address: row.get(3)?,
+            status: row.get(4)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -10007,7 +9964,6 @@ async fn append_response_output_items(
                 },
             )?;
             if !superseded {
-                worker_sharing::bind_intent(&transaction, record, &thread_id, input_record_id, &payload)?;
                 enqueue_output_call(&transaction, &thread_id, input_record_id, &payload)?;
             }
             ids.push(record);
@@ -10031,7 +9987,6 @@ async fn append_response_output_items(
             }
         }
     }
-    worker_sharing::dispatch_committed(state, user, ids.clone()).await?;
     Ok(ids)
 }
 
@@ -10047,14 +10002,17 @@ async fn append_tool_output_item(
     let created_at = now();
     let (id, superseded) = user_db(state, user, false, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let call=payload.get("call_id").and_then(Value::as_str);
-        let shared: Option<(String,String)> = transaction.query_row("SELECT worker_owner_user_id,worker_call_id FROM history_records WHERE thread_id=? AND worker_input_id=? AND worker_owner_user_id IS NOT NULL AND worker_owner_user_id<>'' AND worker_output_phase IS NULL AND json_extract(payload,'$.call_id')=? LIMIT 1",params![thread_id,input_record_id,call],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((owner,id))=&shared {
-            let existing:Option<i64>=transaction.query_row("SELECT id FROM history_records WHERE worker_owner_user_id=? AND worker_call_id=? AND worker_output_phase='primary'",params![owner,id],|r|r.get(0)).optional()?;
-            if let Some(id)=existing {return Ok((id, true));}
+        let call = payload.get("call_id").and_then(Value::as_str);
+        let existing: Option<i64> = transaction
+            .query_row(
+                "SELECT output_record_id FROM worker_calls WHERE thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NOT NULL",
+                params![thread_id, input_record_id, call],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok((id, true));
         }
-        let existing:Option<i64>=transaction.query_row("SELECT output_record_id FROM worker_calls WHERE caller_user_id IS NULL AND thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NOT NULL",params![thread_id,input_record_id,call],|r|r.get(0)).optional()?;
-        if let Some(id)=existing {return Ok((id, true));}
         let superseded = request_superseded(&transaction, &thread_id, input_record_id)?;
         let kind = if superseded {
             "activity"
@@ -10070,10 +10028,10 @@ async fn append_tool_output_item(
                 created_at,
             },
         )?;
-        if let Some((owner,call))=shared {
-            transaction.execute("UPDATE history_records SET worker_owner_user_id=?,worker_call_id=?,worker_output_phase='primary' WHERE id=?",params![owner,call,id])?;
-        }
-        transaction.execute("UPDATE worker_calls SET output_record_id=? WHERE caller_user_id IS NULL AND thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NULL",params![id,thread_id,input_record_id,call])?;
+        transaction.execute(
+            "UPDATE worker_calls SET output_record_id=? WHERE thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NULL",
+            params![id, thread_id, input_record_id, call],
+        )?;
         transaction.commit()?;
         Ok((id, superseded))
     })
@@ -12461,8 +12419,6 @@ async fn list_workers_tool_output(state: &AppState, user: &User) -> Result<Value
             let mut view = json!({
                 "worker_id": worker.id,
                 "label": worker.label,
-                "owner_user_id": worker.owner_user_id,
-                "access": worker.access,
                 "kind": worker.kind,
                 "status": worker.status,
             });
@@ -13161,11 +13117,6 @@ async fn enqueue_worker_call(
     name: String,
     arguments: Value,
 ) -> Result<String, ApiError> {
-    if let Some(id) =
-        worker_sharing::enqueue(state, user, thread_id, input_record_id, &responses_call_id).await?
-    {
-        return Ok(id);
-    }
     // The gate below refuses a call on the stored status, and that stored status
     // is only a mirror of what the relay last said. Re-probe this device first so
     // a stale mirror cannot turn a live device into a refusal.
@@ -13207,7 +13158,7 @@ fn enqueue_worker_call_tx(
         return Err(ApiError::cancelled());
     }
     let arguments_json = serde_json::to_string(arguments).map_err(ApiError::internal)?;
-    let existing:Option<(String,String,String,String)>=c.query_row("SELECT id,worker_id,name,arguments_json FROM worker_calls WHERE caller_user_id IS NULL AND thread_id=? AND input_record_id=? AND responses_call_id=? LIMIT 1",params![thread_id,input_record_id,responses_call_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let existing:Option<(String,String,String,String)>=c.query_row("SELECT id,worker_id,name,arguments_json FROM worker_calls WHERE thread_id=? AND input_record_id=? AND responses_call_id=? LIMIT 1",params![thread_id,input_record_id,responses_call_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     if let Some((id, previous_worker, previous_name, previous_args)) = existing {
         if previous_worker != worker_id || previous_name != name || previous_args != arguments_json
         {
@@ -13276,7 +13227,11 @@ fn enqueue_output_call(
     else {
         return Ok(());
     };
-    let local: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM workers WHERE id=? AND deleted_at IS NULL) AND NOT EXISTS(SELECT 1 FROM shared_workers WHERE worker_id=? AND revoked_at IS NULL)", params![worker,worker], |r|r.get(0))?;
+    let local: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workers WHERE id=? AND deleted_at IS NULL)",
+        [&worker],
+        |r| r.get(0),
+    )?;
     if !local {
         return Ok(());
     }
@@ -13316,16 +13271,14 @@ async fn wait_worker_result(
     call_id: &str,
     cancellation: &mut watch::Receiver<bool>,
 ) -> Result<(Value, Option<i64>), ApiError> {
-    let owner = worker_sharing::call_owner(state, user, call_id).await?;
     let call_id = call_id.to_owned();
     loop {
-        worker_sharing::deliver(state, &owner, &call_id).await?;
         if *cancellation.borrow() {
             cancel_worker_call(state, user, &call_id).await;
             return Err(ApiError::cancelled());
         }
         let id = call_id.clone();
-        let call = user_db(state, &owner, false, move |connection| {
+        let call = user_db(state, user, false, move |connection| {
             worker_call_wait(connection, &id)
         })
         .await?
@@ -13333,7 +13286,7 @@ async fn wait_worker_result(
         if let Some(settled) = settled_worker_result(&call)? {
             return Ok(settled);
         }
-        if let Some(settled) = advance_worker_call_timeout(state, &owner, &call).await? {
+        if let Some(settled) = advance_worker_call_timeout(state, user, &call).await? {
             return Ok(settled);
         }
         tokio::select! {
@@ -13466,15 +13419,8 @@ async fn answer_unconfirmed_timeout(
 }
 
 async fn cancel_worker_call(state: &AppState, user: &User, call_id: &str) {
-    let owner = match worker_sharing::call_owner(state, user, call_id).await {
-        Ok(owner) => owner,
-        Err(error) => {
-            tracing::warn!(error=%error.message,"cannot resolve cancelled call owner");
-            return;
-        }
-    };
     let call_id = call_id.to_owned();
-    let result = user_db(state, &owner, false, move |connection| {
+    let result = user_db(state, user, false, move |connection| {
         // An eXe call is running on a device that has no notice channel, so the
         // driver needs the request written down to forward it at the relay.
         connection.execute(
@@ -13703,7 +13649,6 @@ async fn worker_result(
         .error
         .clone()
         .or_else(|| input.failed.then(|| input.result.to_string()));
-    let delivery_id = call_id.clone();
     let machine_effect = user_db(&state, &user, false, {
         let worker_id = worker_id.clone();
         let call_id = call_id.clone();
@@ -13740,9 +13685,6 @@ async fn worker_result(
         )
     })
     .await?;
-    if let Err(error) = worker_sharing::deliver(&state, &user, &delivery_id).await {
-        tracing::warn!(error=%error.message,"durable Worker result delivery deferred");
-    }
     Ok(Json(json!({"ok":true})))
 }
 
@@ -13782,17 +13724,6 @@ fn settle_worker_call_result(
         result
     };
     let result_json = serde_json::to_string(&result).map_err(ApiError::internal)?;
-    if worker_sharing::save_foreign_result(
-        &transaction,
-        worker_id,
-        call_id,
-        &result_json,
-        status,
-        error_text.as_deref(),
-    )? {
-        transaction.commit()?;
-        return Ok(());
-    }
     let call: Option<WorkerCallResultRow> = transaction
             .query_row(
                 "SELECT thread_id,input_record_id,status,output_record_id,responses_call_id,responses_output_type,created_at FROM worker_calls

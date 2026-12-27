@@ -872,7 +872,6 @@ struct PendingCall {
     id: String,
     worker_id: String,
     thread_id: String,
-    is_shared: bool,
     address: String,
     name: String,
     arguments_json: String,
@@ -885,7 +884,7 @@ struct PendingCall {
 
 fn pending_calls(c: &Connection) -> Result<Vec<PendingCall>, ApiError> {
     let mut statement = c.prepare(
-        "SELECT c.id,c.worker_id,c.thread_id,c.caller_user_id IS NOT NULL,w.exe_address,c.name,c.arguments_json,c.status,c.exe_call_id,c.exe_envelope,c.cancel_requested_at,c.cancel_notified_at
+        "SELECT c.id,c.worker_id,c.thread_id,w.exe_address,c.name,c.arguments_json,c.status,c.exe_call_id,c.exe_envelope,c.cancel_requested_at,c.cancel_notified_at
          FROM worker_calls c INDEXED BY worker_calls_exe_pending JOIN workers w ON w.id=c.worker_id
          WHERE w.kind='exe' AND w.deleted_at IS NULL
            AND (c.status IN ('queued','delivered') OR (c.cancel_requested_at IS NOT NULL AND c.cancel_notified_at IS NULL))
@@ -896,15 +895,14 @@ fn pending_calls(c: &Connection) -> Result<Vec<PendingCall>, ApiError> {
             id: r.get(0)?,
             worker_id: r.get(1)?,
             thread_id: r.get(2)?,
-            is_shared: r.get(3)?,
-            address: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            name: r.get(5)?,
-            arguments_json: r.get(6)?,
-            status: r.get(7)?,
-            exe_call_id: r.get(8)?,
-            envelope: r.get(9)?,
-            cancel_requested_at: r.get(10)?,
-            cancel_notified_at: r.get(11)?,
+            address: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            name: r.get(4)?,
+            arguments_json: r.get(5)?,
+            status: r.get(6)?,
+            exe_call_id: r.get(7)?,
+            envelope: r.get(8)?,
+            cancel_requested_at: r.get(9)?,
+            cancel_notified_at: r.get(10)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1037,7 +1035,7 @@ impl Driver {
         call: &PendingCall,
         identity: &Identity,
     ) -> Result<(), ApiError> {
-        let thread_token = if call.name == "bash" && !call.is_shared && !call.thread_id.is_empty() {
+        let thread_token = if call.name == "bash" && !call.thread_id.is_empty() {
             Some(
                 thread_tokens::issue_for_bash(
                     state,

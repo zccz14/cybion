@@ -508,24 +508,10 @@ async fn doctor_authenticates_without_overwriting_the_live_process_version() {
 }
 
 #[tokio::test]
-async fn upgrade_drain_includes_foreign_callers() {
-    let (_root, state, user, _thread, worker, _input) = fixture().await;
-    user_db(&state,&user,false,move|c| {
-        register(c,&worker,Some("fixture-boot"),Some("0.2.0"))?;
-        c.execute("INSERT INTO worker_calls(id,worker_id,thread_id,caller_user_id,grant_id,input_record_id,name,arguments_json,status,created_at,started_at) VALUES('foreign',?,'foreign-thread','recipient','cycle',500,'bash','{}','delivered',1,1)",[&worker])?;
-        queue_upgrade(c,&worker,"0.3.0")?;
-        assert!(ready_upgrade(c,&worker,Some("fixture-boot"))?.is_none());
-        c.execute("UPDATE worker_calls SET status='completed' WHERE id='foreign'",[])?;
-        assert!(ready_upgrade(c,&worker,Some("fixture-boot"))?.is_some());
-        Ok(())
-    }).await.unwrap();
-}
-
-#[tokio::test]
-async fn outbound_owned_bash_gets_a_fresh_thread_token_without_persisting_it() {
+async fn outbound_bash_gets_a_fresh_thread_token_without_persisting_it() {
     let (_root, state, user, thread, worker, input) = fixture().await;
     let boot = "boot-token-test";
-    let (owned_call, shared_call, image_call) = user_db(&state, &user, false, {
+    let (owned_call, image_call) = user_db(&state, &user, false, {
         let worker = worker.clone();
         let thread_id = thread.id.clone();
         move |c| {
@@ -535,33 +521,20 @@ async fn outbound_owned_bash_gets_a_fresh_thread_token_without_persisting_it() {
                 params![worker, thread_id, input, r#"{"command":"echo ok","timeout_seconds":90}"#],
             )?;
             c.execute(
-                "INSERT INTO worker_calls(id,worker_id,thread_id,caller_user_id,grant_id,input_record_id,name,arguments_json,status,created_at) VALUES('shared-bash',?,?,?,'grant-1',?,'bash',?,'queued',2)",
-                params![worker, "foreign-thread", "other-user", input, r#"{"command":"echo shared"}"#],
-            )?;
-            c.execute(
                 "INSERT INTO worker_calls(id,worker_id,thread_id,input_record_id,name,arguments_json,status,created_at) VALUES('owned-img',?,?,?,'view_image',?,'queued',3)",
                 params![worker, thread_id, input, r#"{"path":"/tmp/a.png"}"#],
             )?;
             let owned = claim(c, &worker, Some(boot))?.expect("owned bash claimed");
-            // Manually construct shared call row as call_row would load it (bypassing foreign caller DB check).
-            let shared = c.query_row(
-                "SELECT id,thread_id,input_record_id,name,arguments_json,caller_user_id IS NOT NULL FROM worker_calls WHERE id='shared-bash'",
-                [],
-                call_row,
-            )?;
             let img = c.query_row(
-                "SELECT id,thread_id,input_record_id,name,arguments_json,caller_user_id IS NOT NULL FROM worker_calls WHERE id='owned-img'",
+                "SELECT id,thread_id,input_record_id,name,arguments_json FROM worker_calls WHERE id='owned-img'",
                 [],
                 call_row,
             )?;
-            Ok((owned, shared, img))
+            Ok((owned, img))
         }
     })
     .await
     .unwrap();
-
-    assert!(!owned_call.is_shared);
-    assert!(shared_call.is_shared);
 
     let prepared_owned = prepare_outbound_call(&state, &user, owned_call).await;
     let token = prepared_owned.arguments["env"][thread_tokens::ENV_VAR]
@@ -596,10 +569,7 @@ async fn outbound_owned_bash_gets_a_fresh_thread_token_without_persisting_it() {
     assert!(!stored_args.contains(thread_tokens::ENV_VAR));
     assert!(!stored_args.contains(token));
 
-    // Shared workers and non-bash tools never receive a Thread token.
-    let prepared_shared = prepare_outbound_call(&state, &user, shared_call).await;
-    assert!(prepared_shared.arguments.get("env").is_none());
-
+    // Non-bash tools never receive a Thread token.
     let prepared_image = prepare_outbound_call(&state, &user, image_call).await;
     assert!(prepared_image.arguments.get("env").is_none());
 }

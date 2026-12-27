@@ -3,19 +3,16 @@ export type Release = { version: string; release_url: string; platforms: Platfor
 export type ExeDesktopPlatform = { id: string; label: string; stack: string; asset: string }
 export type ExeCliPlatform = { id: string; label: string; asset: string }
 export type ExeRelease = { version: string; release_url: string; desktop: ExeDesktopPlatform[]; cli: ExeCliPlatform[] }
-export type Device = { id: string; label: string; created_at: number; last_seen_at?: number | null; status: "online" | "offline" | "unknown"; owner_user_id?: string; access?: "owner" | "shared"; kind?: "worker" | "exe"; address?: string | null; version?: string | null; can_upgrade?: boolean; upgrade_target?: string | null; upgrade?: { version: string; status: "queued" | "installing" | "completed" | "failed"; error: string | null } | null }
+export type Device = { id: string; label: string; created_at: number; last_seen_at?: number | null; status: "online" | "offline"; kind?: "worker" | "exe"; address?: string | null; version?: string | null; can_upgrade?: boolean; upgrade_target?: string | null; upgrade?: { version: string; status: "queued" | "installing" | "completed" | "failed"; error: string | null } | null }
 export type Pairing = { id: string; user_code: string; hostname: string; platform: string; version: string; expires_at: number; status: "pending" | "approving" | "approved" | "expired" | "cancelled"; worker_id: string }
 export type Capability = { status: "ready" | "failed" | "not_checked" | "missing_dependency" | "unsupported"; detail: string }
 export type Check = { id: string; worker_id: string; status: "queued" | "delivered" | "completed" | "timed_out"; created_at: number; completed_at: number | null; result: { shell?: Capability; browser?: Capability; desktop?: Capability; version?: string; platform?: string; arch?: string } | null }
 
 export function normalizeCode(value: string) { return value.trim().replace(/[-\s]/g, "").toUpperCase().match(/.{1,4}/g)?.join("-") ?? "" }
 export function validCode(value: string) { return /^[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/.test(normalizeCode(value)) }
-// COMPATIBILITY: frontend fixtures predating sharing omit access. Remove this
-// fallback once all typed fixtures declare access; production rows always include it.
-export function ownedDevice(device: Device) { return device.access === "owner" || device.access === undefined }
-export function deviceStatus(device: Device) { return !ownedDevice(device) || device.status === "unknown" ? device.status : device.last_seen_at == null ? "waiting" : device.status }
+export function deviceStatus(device: Device) { return device.last_seen_at == null ? "waiting" : device.status }
 export function checkReady(check: Check | null | undefined, device: Device | undefined) {
-  return Boolean(device && ownedDevice(device) && device.status === "online" && check?.worker_id === device.id && check.status === "completed" && check.result?.shell?.status === "ready")
+  return Boolean(device && device.status === "online" && check?.worker_id === device.id && check.status === "completed" && check.result?.shell?.status === "ready")
 }
 // The Android app ships from cybion-worker-for-android on its own version line,
 // so it joins the selector as one more platform backed by release.android.
@@ -68,7 +65,7 @@ export function upgradeTargetVersion(device: Device, release: Release | undefine
 }
 export function upgradeAvailable(device: Device, release: Release | undefined) {
   const recommendation = upgradeTargetVersion(device, release)
-  if (!ownedDevice(device) || !recommendation || !device.can_upgrade || device.status !== "online" || ["queued", "installing"].includes(device.upgrade?.status ?? "")) return false
+  if (!recommendation || !device.can_upgrade || device.status !== "online" || ["queued", "installing"].includes(device.upgrade?.status ?? "")) return false
   const parse = (v: string) => /^v?\d+\.\d+\.\d+$/.test(v) ? v.replace(/^v/, "").split(".").map(Number) : null
   const current = parse(device.version ?? "")
   const target = parse(recommendation)

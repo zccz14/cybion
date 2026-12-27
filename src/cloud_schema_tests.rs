@@ -475,13 +475,13 @@ pub(super) fn remove_sharing_fixture(c: &Connection) {
     // to detach them, exactly as a migration does before it rebuilds a table.
     c.execute_batch(USER_ROLLUP_TRIGGERS_DROP).unwrap();
     c.execute_batch(
-        "DROP TABLE worker_grants; DROP TABLE shared_workers;
-        DROP INDEX history_worker_origin; DROP INDEX history_worker_intent;
-        DROP INDEX history_shared_intent_thread;
-        DROP INDEX worker_calls_foreign_origin; DROP INDEX worker_calls_queued;
-        DROP INDEX worker_calls_pending_output; DROP INDEX worker_calls_created;
-        DROP INDEX worker_calls_status_created; DROP INDEX worker_calls_worker_created;
-        DROP INDEX worker_calls_insight_range; DROP INDEX history_records_insight_range;
+        "DROP TABLE IF EXISTS worker_grants; DROP TABLE IF EXISTS shared_workers;
+        DROP INDEX IF EXISTS history_worker_origin; DROP INDEX IF EXISTS history_worker_intent;
+        DROP INDEX IF EXISTS history_shared_intent_thread;
+        DROP INDEX IF EXISTS worker_calls_foreign_origin; DROP INDEX IF EXISTS worker_calls_queued;
+        DROP INDEX IF EXISTS worker_calls_pending_output; DROP INDEX IF EXISTS worker_calls_created;
+        DROP INDEX IF EXISTS worker_calls_status_created; DROP INDEX IF EXISTS worker_calls_worker_created;
+        DROP INDEX IF EXISTS worker_calls_insight_range; DROP INDEX IF EXISTS history_records_insight_range;
         ALTER TABLE workers DROP COLUMN deleted_at;",
     )
     .unwrap();
@@ -591,12 +591,6 @@ async fn cancelled_status_upgrade_rebuilds_worker_calls_and_preserves_rows() {
             |r| r.get(0),
         )?;
         assert_eq!(notice, 1);
-        let pending: String = connection.query_row(
-            "SELECT sql FROM sqlite_schema WHERE name='worker_calls_pending_output'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert!(pending.contains("'cancelled'"), "{pending}");
         connection.execute(
             "UPDATE worker_calls SET status='cancelled',error='kept-cancellable',completed_at=6 WHERE id='kept'",
             [],

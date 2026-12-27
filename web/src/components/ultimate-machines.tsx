@@ -5,7 +5,7 @@ import { PencilIcon, PlayIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucid
 
 import { formattedTime } from "@zccz14/cybion-components/internal"
 import { formatInterval, machineDraftValid, machinePayload, machineStatus, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, type Machine, type MachineDraft, type MachineStatus } from "@/lib/ultimate-machines"
-import { ownedDevice, type Device } from "@/lib/worker-onboarding"
+import { type Device } from "@/lib/worker-onboarding"
 
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -204,7 +204,7 @@ function UltimateMachinesSession({ language, sessionId, request }: Props) {
 
   const canCreate = machineDraftValid(draft) && !create.isPending
   const canEdit = editDraft != null && machineDraftValid(editDraft) && !update.isPending
-  const ownedWorkers = (workers.data ?? []).filter(ownedDevice)
+  const ownedWorkers = workers.data ?? []
   const mutationError = (toggle.error ?? run.error) as Error | null
   const items = machines.data ?? []
 

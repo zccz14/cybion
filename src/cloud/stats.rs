@@ -262,12 +262,10 @@ fn fold_hour_workers(connection: &Connection, hour: i64, end: i64) -> Result<(),
     let mut statement = connection.prepare(
         "SELECT c.worker_id,
                 COALESCE((SELECT a.model FROM reasoning_audits a
-                          WHERE c.caller_user_id IS NULL
-                            AND a.thread_id=c.thread_id AND a.input_record_id=c.input_record_id
+                          WHERE a.thread_id=c.thread_id AND a.input_record_id=c.input_record_id
                           ORDER BY a.id LIMIT 1),''),
                 COALESCE((SELECT a.request_kind FROM reasoning_audits a
-                          WHERE c.caller_user_id IS NULL
-                            AND a.thread_id=c.thread_id AND a.input_record_id=c.input_record_id
+                          WHERE a.thread_id=c.thread_id AND a.input_record_id=c.input_record_id
                           ORDER BY a.id LIMIT 1),''),
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN c.completed_at IS NOT NULL THEN c.completed_at - c.created_at ELSE 0 END),0),
@@ -2451,58 +2449,6 @@ mod tests {
         assert_eq!(filtered.worker.duration_seconds, 30);
         assert_eq!(filtered.dimensions.models.len(), 2);
         assert_eq!(filtered.activity.days.len(), 1);
-    }
-
-    #[test]
-    fn worker_snapshot_counts_foreign_executions_without_attributing_them() {
-        let (_directory, mut connection) = open_db();
-        insert_thread(&connection, "t1");
-        let base = base_hour();
-        let h = base + HOUR;
-        connection
-            .execute(
-                "INSERT INTO reasoning_audits(input_record_id,thread_id,request_kind,model,status,started_at,finished_at)
-                 VALUES(7,'t1','inference','owner-model','completed',?1,?2)",
-                params![h + 30, h + 40],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO worker_calls(id,worker_id,thread_id,input_record_id,name,arguments_json,status,created_at,completed_at,result_json,caller_user_id)
-                 VALUES('own','w1','t1',7,'bash','{}','completed',?1,?2,'ok',NULL)",
-                params![h + 50, h + 52],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO worker_calls(id,worker_id,thread_id,input_record_id,name,arguments_json,status,created_at,completed_at,result_json,caller_user_id)
-                 VALUES('foreign','w1','t1',7,'bash','{}','completed',?1,?2,'ok','caller-b')",
-                params![h + 60, h + 160],
-            )
-            .unwrap();
-
-        let now = h + 3 * HOUR + 60;
-        let mut budget = MAX_FOLD_HOURS_PER_PASS;
-        advance_forward(&mut connection, now, &mut budget).unwrap();
-        advance_backfill(&mut connection, &mut budget).unwrap();
-        let mut last = [0i64; 4];
-        for _ in 0..3 {
-            refresh_views(&mut connection, now, None, &mut last).unwrap();
-        }
-
-        // Foreign executions count as Worker work, but only own calls carry a
-        // dispatch model and request kind.
-        let all = load_insights(&connection, "all", None, None).unwrap();
-        assert_eq!(all.worker.calls, 2);
-        assert_eq!(all.worker.duration_seconds, 102);
-        assert_eq!(all.worker.by_worker[0].calls, 2);
-        let model =
-            load_insights(&connection, "all", Some("owner-model".to_owned()), None).unwrap();
-        assert_eq!(model.worker.calls, 1);
-        assert_eq!(model.worker.duration_seconds, 2);
-        let kind = load_insights(&connection, "all", None, Some("inference".to_owned())).unwrap();
-        assert_eq!(kind.worker.calls, 1);
-        assert_eq!(kind.worker.duration_seconds, 2);
     }
 
     #[test]

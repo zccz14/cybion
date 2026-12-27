@@ -1,6 +1,6 @@
 # Ultimate machines
 
-An ultimate machine runs one bash command on an owned device (a paired Cybion Worker or an eXe device; shared devices are not eligible) on a fixed interval and
+An ultimate machine runs one bash command on a connected device (a paired Cybion Worker or an eXe device) on a fixed interval and
 stays silent while the command returns 0. Its only message is a request to fix
 what the command reports; in the ideal case it never sends anything.
 

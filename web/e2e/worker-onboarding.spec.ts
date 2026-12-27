@@ -8,7 +8,7 @@ async function fixture(page: Page, scenario = "success") {
   let checking = false
   let posts = 0
   const created = Math.floor(Date.now()/1000)
-  const device = { id: "target", label: "Fixture Mac", owner_user_id: "test-user", access: "owner", status: "online", created_at: created, last_seen_at: created }
+  const device = { id: "target", label: "Fixture Mac", status: "online", created_at: created, last_seen_at: created }
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname
@@ -99,7 +99,7 @@ test("timed-out task channel exposes recovery instead of a success CTA", async (
 test("legacy Cybion Worker management still shows version and confirms owner-requested remote upgrade", async ({ page }) => {
   let posts = 0
   let status = "queued"
-  const device = { id: "upgradable", label: "Upgrade Mac", owner_user_id: "test-user", access: "owner", created_at: 1, last_seen_at: Math.floor(Date.now()/1000), status: "online", version: "0.2.0", can_upgrade: true }
+  const device = { id: "upgradable", label: "Upgrade Mac", created_at: 1, last_seen_at: Math.floor(Date.now()/1000), status: "online", version: "0.2.0", can_upgrade: true }
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname
     let body: unknown = {}

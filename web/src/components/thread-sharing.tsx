@@ -9,8 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Field, FieldDescription } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
-import { recipientError } from "@/lib/worker-sharing"
-import { sharedThreadPath, type SharingRequest, type ThreadGrant } from "@/lib/thread-sharing"
+import { recipientError, sharedThreadPath, type SharingRequest, type ThreadGrant } from "@/lib/thread-sharing"
 
 const copy = {
   en: {
