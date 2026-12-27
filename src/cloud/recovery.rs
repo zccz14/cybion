@@ -137,14 +137,14 @@ pub(super) fn current_context_with_reflex(
     // transaction and inject delivered hints into the append-only tail.
     let reflex_decision = reflex.and_then(|hub| hub.prepare_for_request(&tx, user_id, thread));
     let mut persisted_feedback_id = None;
-    if let (Some(hub), Some(decision)) = (reflex, reflex_decision.as_ref())
+    if let Some(decision) = reflex_decision.as_ref()
         && !decision.feedback.is_empty()
     {
         match reflex_runtime::persist_feedback(
             &tx,
             thread,
-            hub.pack_id(),
-            hub.pack_hash(),
+            &decision.pack_id,
+            &decision.pack_hash,
             &decision.feedback,
         ) {
             Ok(last_id) => persisted_feedback_id = last_id,

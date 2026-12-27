@@ -22,6 +22,8 @@ type ReceiptCounts = {
 }
 
 type RuleVerdict = "keep_proven" | "prune_no_lift" | "prune_harmful" | "collecting"
+type RuleOrigin = "builtin" | "learned"
+type RuleStage = "active" | "candidate" | "pruned"
 
 type RuleAudit = {
   rule_id: string
@@ -52,6 +54,15 @@ type AuditReport = {
   rules: RuleAudit[]
 }
 
+type CandidateReplaySummary = {
+  target_tapes: number
+  target_hits: number
+  hit_rate: number
+  clean_tapes: number
+  clean_fp_tapes: number
+  false_positive_rate: number
+}
+
 type ReflexRuleSummary = {
   id: string
   description: string
@@ -59,6 +70,40 @@ type ReflexRuleSummary = {
   max_lag: number
   refractory_events: number
   max_fires_per_session: number
+  origin?: RuleOrigin
+  stage?: RuleStage
+  shadow_rate?: number
+  pruned_reason?: string | null
+  offline_replay?: CandidateReplaySummary | null
+}
+
+type PainPointSnapshot = {
+  cluster_id: string
+  tool: string
+  exit_code: number
+  normalized_error: string
+  affected_tapes: number
+  uncovered_repeats: number
+}
+
+type EvolutionEvent = {
+  timestamp: number
+  kind: string
+  rule_id: string
+  summary: string
+}
+
+type ReflexEvolutionSummary = {
+  auto_train_enabled: boolean
+  last_run_at: number | null
+  last_consolidate_at: number | null
+  active_rules: number
+  candidate_rules: number
+  pruned_rules: number
+  learned_rules: number
+  uncovered_pain_points: PainPointSnapshot[]
+  recent_evolution: EvolutionEvent[]
+  last_error?: string | null
 }
 
 type RecentReflexEvent = {
@@ -84,6 +129,7 @@ type ReflexAuditResponse = {
   rules: ReflexRuleSummary[]
   audit: AuditReport
   recent_events: RecentReflexEvent[]
+  evolution?: ReflexEvolutionSummary
 }
 
 const copy = {
@@ -98,7 +144,10 @@ const copy = {
     retry: "Retry",
     active: "Active",
     disabled: "Paused",
+    autoTrainOn: "Auto-learning on",
+    autoTrainOff: "Auto-learning paused",
     packSourceBuiltin: "Built-in",
+    packSourceEvolved: "Self-evolved",
     packSourceCustom: "Custom",
     shadowRate: "Shadow RCT",
     delivered: "Delivered",
@@ -113,6 +162,27 @@ const copy = {
     ignored: "Ignored",
     backfire: "Backfire",
     inconclusive: "Inconclusive",
+    evolutionTitle: "Autonomous learning & evolution",
+    evolutionDesc: "Background conditioning mines uncovered repeating failures, gates synthesized candidates via offline replay, hot-reloads trials at 50% Shadow RCT, and promotes or prunes rules automatically.",
+    metricActiveRules: "Active rules",
+    metricCandidates: "In trial (50% RCT)",
+    metricLearned: "Auto-learned",
+    metricPruned: "Auto-pruned",
+    lastTrainRun: "Last patrol",
+    lastConsolidate: "Last consolidation",
+    never: "Pending",
+    painPointsHeading: "Uncovered repeating pain points",
+    colTool: "Tool",
+    colError: "Normalized error",
+    colAffectedTapes: "Threads",
+    colUncoveredRepeats: "Uncovered repeats",
+    evolutionLogHeading: "Recent evolution decisions",
+    evolutionEmpty: "No automatic promotions, prunings, or newly synthesized rules yet. The trainer runs silently in the background.",
+    evLearned: "Trial admitted",
+    evPromoted: "Promoted",
+    evPrunedNoLift: "Pruned (no lift)",
+    evPrunedHarmful: "Pruned (harmful)",
+    evRejected: "Gate rejected",
     rulesTableTitle: "Rule causal P&L",
     rulesTableDesc: "Treatment vs. Shadow Holdout comparison per rule. Verdicts settle once both arms reach minimum sample size.",
     colRule: "Rule",
@@ -132,8 +202,13 @@ const copy = {
     colRecord: "Record",
     jumpConversation: "Context",
     jumpArchive: "Raw JSON",
-    activeRulesTitle: "Loaded reflex rules",
-    activeRulesDesc: "Zero-LLM incremental rules running off-path on every Thread.",
+    activeRulesTitle: "Rule pack lifecycle",
+    activeRulesDesc: "Zero-LLM incremental rules running off-path per user with automatic hot-reload.",
+    originBuiltin: "Built-in",
+    originLearned: "Learned",
+    stageActive: "Active",
+    stageCandidate: "Trial",
+    stagePruned: "Pruned",
     verdictKeep: "KEEP PROVEN",
     verdictPruneNoLift: "PRUNE NO LIFT",
     verdictPruneHarmful: "PRUNE HARMFUL",
@@ -154,7 +229,10 @@ const copy = {
     retry: "重试",
     active: "运行中",
     disabled: "已关闭",
+    autoTrainOn: "自动学习运行中",
+    autoTrainOff: "自动学习已暂停",
     packSourceBuiltin: "内置规则包",
+    packSourceEvolved: "自演化规则包",
     packSourceCustom: "自定义规则包",
     shadowRate: "阴影对照比例",
     delivered: "实际送达",
@@ -169,8 +247,29 @@ const copy = {
     ignored: "无视继续",
     backfire: "反效果",
     inconclusive: "样本不足",
+    evolutionTitle: "自动学习与演化闭环",
+    evolutionDesc: "后台自动挖掘未覆盖复犯痛点、合成最小候选规则并经历史磁带离线回放门禁防误报，通过后以 50% 阴影对照热加载试跑，样本达标后自动晋升或淘汰，无需人工运维。",
+    metricActiveRules: "正式生效规则",
+    metricCandidates: "试跑中（50% 对照）",
+    metricLearned: "自动习得规则",
+    metricPruned: "已自动淘汰",
+    lastTrainRun: "上次巡检",
+    lastConsolidate: "上次巩固",
+    never: "等待首轮巡检",
+    painPointsHeading: "当前挖掘到的未覆盖复犯痛点",
+    colTool: "工具",
+    colError: "归一化报错",
+    colAffectedTapes: "涉及线程",
+    colUncoveredRepeats: "未覆盖复犯",
+    evolutionLogHeading: "最近自动演化记录",
+    evolutionEmpty: "尚无自动晋升、自动淘汰或新学规则记录。后台学习器正静默巡检中。",
+    evLearned: "新学入试跑",
+    evPromoted: "自动晋升",
+    evPrunedNoLift: "无增益自动淘汰",
+    evPrunedHarmful: "有害自动淘汰",
+    evRejected: "离线门禁拦截",
     rulesTableTitle: "规则级因果损益表（Treatment vs. Shadow）",
-    rulesTableDesc: "每条规则对比实际送达组与阴影对照组（憋住不发但施加对称不应期）的后续复犯率，样本达标后自动给出留存/淘汰建议。",
+    rulesTableDesc: "每条规则对比实际送达组与阴影对照组（憋住不发但施加对称不应期）的后续复犯率，样本达标后自动执行晋升或淘汰。",
     colRule: "规则",
     colDelivered: "送达",
     colShadow: "对照",
@@ -188,11 +287,16 @@ const copy = {
     colRecord: "定位记录",
     jumpConversation: "对话位置",
     jumpArchive: "原始记录",
-    activeRulesTitle: "当前加载规则",
-    activeRulesDesc: "零 LLM、非阻塞并行运行在每条 Thread 上的增量隐状态条件反射。",
+    activeRulesTitle: "规则包生命周期",
+    activeRulesDesc: "零 LLM、非阻塞并行运行在每条 Thread 上的用户级规则包，自动学习更新后立即热重载。",
+    originBuiltin: "内置",
+    originLearned: "自动习得",
+    stageActive: "正式生效",
+    stageCandidate: "试跑中",
+    stagePruned: "已淘汰",
     verdictKeep: "有效保留",
-    verdictPruneNoLift: "无增益建议淘汰",
-    verdictPruneHarmful: "有害建议淘汰",
+    verdictPruneNoLift: "无增益淘汰",
+    verdictPruneHarmful: "有害淘汰",
     verdictCollecting: "收集中",
     statusDelivered: "已送达",
     statusShadow: "阴影对照",
@@ -251,6 +355,14 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
 
   const data = query.data
   const audit = data.audit
+  const evolution = data.evolution
+
+  const packSourceLabel =
+    data.pack_source === "evolved"
+      ? t.packSourceEvolved
+      : data.pack_source === "custom"
+        ? t.packSourceCustom
+        : t.packSourceBuiltin
 
   const verdictBadge = (verdict: RuleVerdict) => {
     if (verdict === "keep_proven") return <Badge>{t.verdictKeep}</Badge>
@@ -263,6 +375,20 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
     if (status === "delivered") return <Badge>{t.statusDelivered}</Badge>
     if (status === "shadow_withheld") return <Badge variant="secondary">{t.statusShadow}</Badge>
     return <Badge variant="outline">{t.statusStale}</Badge>
+  }
+
+  const stageBadge = (stage: RuleStage | undefined) => {
+    if (stage === "candidate") return <Badge variant="secondary">{t.stageCandidate}</Badge>
+    if (stage === "pruned") return <Badge variant="outline">{t.stagePruned}</Badge>
+    return <Badge>{t.stageActive}</Badge>
+  }
+
+  const evolutionBadge = (kind: string) => {
+    if (kind === "promoted_active") return <Badge>{t.evPromoted}</Badge>
+    if (kind === "learned_candidate") return <Badge variant="secondary">{t.evLearned}</Badge>
+    if (kind === "pruned_harmful") return <Badge variant="destructive">{t.evPrunedHarmful}</Badge>
+    if (kind === "pruned_no_lift") return <Badge variant="secondary">{t.evPrunedNoLift}</Badge>
+    return <Badge variant="outline">{t.evRejected}</Badge>
   }
 
   return (
@@ -281,7 +407,12 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
             <RefreshCwIcon data-icon="inline-start" />{t.refresh}
           </Button>
           <Badge variant={data.enabled ? "default" : "secondary"}>{data.enabled ? t.active : t.disabled}</Badge>
-          <Badge variant="outline">{data.pack_id} · {data.pack_source === "custom" ? t.packSourceCustom : t.packSourceBuiltin}</Badge>
+          {evolution && (
+            <Badge variant={evolution.auto_train_enabled ? "outline" : "secondary"}>
+              {evolution.auto_train_enabled ? t.autoTrainOn : t.autoTrainOff}
+            </Badge>
+          )}
+          <Badge variant="outline">{data.pack_id} · {packSourceLabel}</Badge>
           <Badge variant="outline">{t.shadowRate}: {Math.round(data.shadow_rate * 100)}%</Badge>
           <span className="ml-auto text-xs text-muted-foreground tabular-nums">
             {t.generated.replace("{time}", formattedTime(language, data.generated_at))}
@@ -301,6 +432,71 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
           </dl>
         </CardContent>
       </Card>
+
+      {evolution && (
+        <Card>
+          <CardHeader>
+            <CardTitle>{t.evolutionTitle}</CardTitle>
+            <CardDescription>{t.evolutionDesc}</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-5">
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 lg:grid-cols-6">
+              <div><dt className="text-xs text-muted-foreground">{t.metricActiveRules}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{evolution.active_rules}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">{t.metricCandidates}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{evolution.candidate_rules}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">{t.metricLearned}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{evolution.learned_rules}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">{t.metricPruned}</dt><dd className="mt-1 font-mono text-lg font-medium tabular-nums">{evolution.pruned_rules}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">{t.lastTrainRun}</dt><dd className="mt-1 text-xs font-medium tabular-nums">{evolution.last_run_at ? formattedTime(language, evolution.last_run_at) : t.never}</dd></div>
+              <div><dt className="text-xs text-muted-foreground">{t.lastConsolidate}</dt><dd className="mt-1 text-xs font-medium tabular-nums">{evolution.last_consolidate_at ? formattedTime(language, evolution.last_consolidate_at) : t.never}</dd></div>
+            </dl>
+
+            {evolution.uncovered_pain_points.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <h4 className="text-xs font-medium text-muted-foreground">{t.painPointsHeading}</h4>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[40rem] text-left text-sm">
+                    <thead className="border-b text-xs text-muted-foreground">
+                      <tr>
+                        <th className="px-3 py-2 font-medium">{t.colTool}</th>
+                        <th className="px-3 py-2 font-medium">{t.colError}</th>
+                        <th className="px-3 py-2 text-right font-medium">{t.colAffectedTapes}</th>
+                        <th className="px-3 py-2 text-right font-medium">{t.colUncoveredRepeats}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {evolution.uncovered_pain_points.map((point) => (
+                        <tr key={point.cluster_id}>
+                          <td className="whitespace-nowrap px-3 py-2 font-mono text-xs">{point.tool} (exit {point.exit_code})</td>
+                          <td className="max-w-lg truncate px-3 py-2 font-mono text-xs">{point.normalized_error}</td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums">{point.affected_tapes}</td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums">{point.uncovered_repeats}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2">
+              <h4 className="text-xs font-medium text-muted-foreground">{t.evolutionLogHeading}</h4>
+              {evolution.recent_evolution.length === 0 ? (
+                <p className="text-xs text-muted-foreground">{t.evolutionEmpty}</p>
+              ) : (
+                <div className="flex flex-col divide-y rounded-md border">
+                  {evolution.recent_evolution.slice(0, 8).map((item, idx) => (
+                    <div key={`${item.timestamp}-${item.rule_id}-${idx}`} className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+                      <span className="whitespace-nowrap text-muted-foreground tabular-nums">{formattedTime(language, item.timestamp)}</span>
+                      {evolutionBadge(item.kind)}
+                      <code className="font-mono font-medium">{item.rule_id}</code>
+                      <span className="text-muted-foreground">{item.summary}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>
@@ -413,11 +609,17 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
             <div key={rule.id} className="rounded-md border p-3 text-sm">
               <div className="flex flex-wrap items-center gap-2">
                 <code className="text-xs font-medium">{rule.id}</code>
+                {stageBadge(rule.stage)}
+                <Badge variant="outline">{rule.origin === "learned" ? t.originLearned : t.originBuiltin}</Badge>
+                {typeof rule.shadow_rate === "number" && (
+                  <Badge variant="outline">shadow {Math.round(rule.shadow_rate * 100)}%</Badge>
+                )}
                 <Badge variant="outline">lag ≤ {rule.max_lag}</Badge>
                 <Badge variant="outline">refractory {rule.refractory_events}</Badge>
                 <Badge variant="outline">max {rule.max_fires_per_session}/thread</Badge>
               </div>
               {rule.description && <p className="mt-1 text-xs text-muted-foreground">{rule.description}</p>}
+              {rule.pruned_reason && <p className="mt-1 text-xs text-muted-foreground">{rule.pruned_reason}</p>}
               <p className="mt-2 font-mono text-xs">{rule.prompt}</p>
             </div>
           ))}

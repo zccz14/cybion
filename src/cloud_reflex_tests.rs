@@ -197,6 +197,15 @@ fn reflex_survives_compaction_checkpoint_and_catches_compaction_amnesia() {
         "",
         "error[E0433]: failed to resolve: use of undeclared crate `missing_mod`",
     );
+    push_bash_call_and_result(
+        &connection,
+        "th",
+        "call-2",
+        "cargo test",
+        101,
+        "",
+        "error[E0433]: failed to resolve: use of undeclared crate `missing_mod`",
+    );
     // Simulate a compaction checkpoint wiping the pre-checkpoint LLM context.
     push_record(
         &connection,
@@ -207,7 +216,7 @@ fn reflex_survives_compaction_checkpoint_and_catches_compaction_amnesia() {
     push_bash_call_and_result(
         &connection,
         "th",
-        "call-2",
+        "call-3",
         "cargo test",
         101,
         "",
@@ -333,7 +342,7 @@ fn disabled_reflex_hub_emits_nothing_and_audit_summarizes_rct_tapes() {
         "api.github.com 403 rate limit exceeded",
     );
 
-    let report = treat_hub.audit_user_db(&connection, "30d").unwrap();
+    let report = treat_hub.audit_user_db("u1", &connection, "30d").unwrap();
     assert_eq!(report.audit.tapes_analyzed, 2);
     assert_eq!(report.audit.total_delivered, 1);
     assert_eq!(report.audit.total_shadow_withheld, 1);
@@ -437,7 +446,7 @@ fn warm_session_parallel_notify_record_produces_hint_on_next_turn_poll() {
             |row| row.get(0),
         )
         .unwrap();
-    let report = hub.audit_user_db(&connection, "30d").unwrap();
+    let report = hub.audit_user_db("u1", &connection, "30d").unwrap();
     assert_eq!(report.recent_events.len(), 1);
     assert_eq!(report.recent_events[0].record_id, persisted_feedback_id);
     assert_eq!(report.recent_events[0].thread_id, "th");
@@ -445,4 +454,410 @@ fn warm_session_parallel_notify_record_produces_hint_on_next_turn_poll() {
         report.recent_events[0].reflex_id,
         "cargo-locked-out-of-sync"
     );
+}
+
+#[test]
+fn silent_exit_one_probes_do_not_trigger_tightened_builtin_rules() {
+    let mut connection = reflex_connection();
+    let dir = tempfile::tempdir().unwrap();
+    let input_id = push_record(
+        &connection,
+        "th",
+        "input",
+        json!({ "role": "user", "content": "search files with rg" }),
+    );
+    for idx in 1..=5 {
+        push_bash_call_and_result(
+            &connection,
+            "th",
+            &format!("rg-{idx}"),
+            "rg nonexistent_symbol src/",
+            1,
+            "",
+            "",
+        );
+    }
+
+    let hub =
+        reflex_runtime::ReflexHub::with_config(reflex_runtime::builtin_pack(), 0.0, true).unwrap();
+    let compiled = recovery::current_context_with_reflex(
+        &mut connection,
+        dir.path(),
+        "user-silent",
+        "th",
+        input_id,
+        None,
+        Some(&hub),
+    )
+    .unwrap();
+    let tail_text = compiled.items.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        !tail_text.contains("[reflex"),
+        "silent exit-1 probes must not false-trigger builtin reflexes: {tail_text}"
+    );
+}
+
+#[tokio::test]
+async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() {
+    use ::reflex::audit::AuditConfig;
+    use ::reflex::mine::MineConfig;
+    use ::reflex::pack::{Condition, ReflexRule};
+    use ::reflex::protocol::{Event, EventKind, HintFeedbackStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_id = "u-evolve";
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    let mut store = hub.user_store(user_id);
+    assert_eq!(store.rules.len(), 6);
+
+    // Build tapes: 3 threads hitting an uncovered repeating error ("command not found: pnpm")
+    // plus 4 clean threads so the offline replay gate can separate precise vs broad rules.
+    let mut tapes: Vec<Vec<Event>> = Vec::new();
+    for i in 0..3u64 {
+        tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 100 + i,
+                kind: EventKind::ToolCall {
+                    call_id: "p1".to_owned(),
+                    tool: "bash".to_owned(),
+                    args: r#"{"command":"pnpm test"}"#.to_owned(),
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 110 + i,
+                kind: EventKind::ToolResult {
+                    call_id: "p1".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 120 + i,
+                kind: EventKind::ToolCall {
+                    call_id: "p2".to_owned(),
+                    tool: "bash".to_owned(),
+                    args: r#"{"command":"pnpm build"}"#.to_owned(),
+                    target: None,
+                },
+            },
+            Event {
+                seq: 4,
+                ts_ms: 130 + i,
+                kind: EventKind::ToolResult {
+                    call_id: "p2".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+        ]);
+    }
+    for i in 0..4u64 {
+        tapes.push(vec![Event {
+            seq: 1,
+            ts_ms: 200 + i,
+            kind: EventKind::ToolResult {
+                call_id: "ok".to_owned(),
+                tool: "bash".to_owned(),
+                exit_code: 0,
+                stdout_tail: "ok".to_owned(),
+                stderr_tail: String::new(),
+                duration_ms: 5,
+                target: None,
+            },
+        }]);
+    }
+
+    // Round 1: overly broad synthesized candidate is rejected by the offline gate.
+    let t0 = now();
+    let (sum_reject, _) = reflex_trainer::run_training_cycle_with_synthesizer(
+        &mut store,
+        &tapes,
+        0.20,
+        t0,
+        &AuditConfig {
+            lookahead_events: 6,
+            min_samples: 3,
+        },
+        &MineConfig::default(),
+        |_cluster, _existing| async {
+            Ok(ReflexRule {
+                id: "broad-bash".to_owned(),
+                description: "too broad".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ToolName {
+                            tool: "bash".to_owned(),
+                        },
+                        Condition::StdoutRegex {
+                            pattern: ".*".to_owned(),
+                        },
+                    ],
+                },
+                prompt: "Always interrupt.".to_owned(),
+                max_lag: 4,
+                refractory_events: 8,
+                max_fires_per_session: 1,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum_reject.uncovered_clusters, 1);
+    assert_eq!(sum_reject.learned, 0);
+    assert_eq!(sum_reject.rejected_by_gate, 1);
+    assert_eq!(store.rules.len(), 6);
+
+    // Clear cooldown to simulate next consolidation window with a precise candidate.
+    store.trainer.cluster_cooldowns.clear();
+    let t1 = t0 + 90_000;
+    let (sum_learn, changed) = reflex_trainer::run_training_cycle_with_synthesizer(
+        &mut store,
+        &tapes,
+        0.20,
+        t1,
+        &AuditConfig {
+            lookahead_events: 6,
+            min_samples: 3,
+        },
+        &MineConfig::default(),
+        |_cluster, _existing| async {
+            Ok(ReflexRule {
+                id: "learned-pnpm-path".to_owned(),
+                description: "Use homebrew or corepack PATH for pnpm".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ToolName {
+                            tool: "bash".to_owned(),
+                        },
+                        Condition::ExitCode { code: 127 },
+                        Condition::StderrRegex {
+                            pattern: r"(?i)command not found:\s*pnpm".to_owned(),
+                        },
+                    ],
+                },
+                prompt: "`pnpm` is missing from default PATH; prepend `/opt/homebrew/bin` instead of retrying bare `pnpm`.".to_owned(),
+                max_lag: 4,
+                refractory_events: 8,
+                max_fires_per_session: 1,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(changed);
+    assert_eq!(sum_learn.learned, 1);
+    let candidate = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "learned-pnpm-path")
+        .expect("learned rule added");
+    assert_eq!(candidate.origin, reflex_store::RuleOrigin::Learned);
+    assert_eq!(candidate.stage, reflex_store::RuleStage::Candidate);
+    assert!((candidate.shadow_rate - reflex_store::CANDIDATE_SHADOW_RATE).abs() < 1e-6);
+
+    // Persist and hot-reload into ReflexHub, then verify live firing without restart.
+    reflex_store::save_user_store_atomic(dir.path(), user_id, &store).unwrap();
+    hub.reload_user_store(user_id, store.clone()).unwrap();
+
+    // Verify cold reload from disk preserves evolved pack.
+    let hub_reloaded = reflex_runtime::ReflexHub::new(dir.path());
+    let reloaded_store = hub_reloaded.user_store(user_id);
+    assert!(
+        reloaded_store
+            .rules
+            .iter()
+            .any(|r| r.rule.id == "learned-pnpm-path")
+    );
+
+    // Round 3: feed RCT evidence proving `learned-pnpm-path` prevents repeats
+    // while `github-403-use-gh` produces zero lift -> auto-promote + auto-prune.
+    let mut rct_tapes: Vec<Vec<Event>> = Vec::new();
+    for i in 0..5u64 {
+        // Treatment for learned-pnpm-path: breaks out cleanly
+        rct_tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 10 + i,
+                kind: EventKind::ToolResult {
+                    call_id: "t1".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 20 + i,
+                kind: EventKind::HintFeedback {
+                    hint_id: format!("ht-{i}"),
+                    reflex_id: "learned-pnpm-path".to_owned(),
+                    status: HintFeedbackStatus::Delivered,
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 30 + i,
+                kind: EventKind::ToolResult {
+                    call_id: "t2".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 0,
+                    stdout_tail: "ok".to_owned(),
+                    stderr_tail: String::new(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+        ]);
+        // Shadow for learned-pnpm-path: repeats the error
+        rct_tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 40 + i,
+                kind: EventKind::ToolResult {
+                    call_id: "s1".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 50 + i,
+                kind: EventKind::HintFeedback {
+                    hint_id: format!("hs-{i}"),
+                    reflex_id: "learned-pnpm-path".to_owned(),
+                    status: HintFeedbackStatus::ShadowWithheld,
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 60 + i,
+                kind: EventKind::ToolResult {
+                    call_id: "s2".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+        ]);
+        // No-lift rule (both delivered & shadow repeat) -> auto-pruned
+        for (idx, status) in [
+            HintFeedbackStatus::Delivered,
+            HintFeedbackStatus::ShadowWithheld,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rct_tapes.push(vec![
+                Event {
+                    seq: 1,
+                    ts_ms: 70 + i,
+                    kind: EventKind::ToolResult {
+                        call_id: "g1".to_owned(),
+                        tool: "bash".to_owned(),
+                        exit_code: 22,
+                        stdout_tail: String::new(),
+                        stderr_tail: "api.github.com 403 rate limit".to_owned(),
+                        duration_ms: 5,
+                        target: None,
+                    },
+                },
+                Event {
+                    seq: 2,
+                    ts_ms: 80 + i,
+                    kind: EventKind::HintFeedback {
+                        hint_id: format!("hg-{i}-{idx}"),
+                        reflex_id: "github-403-use-gh".to_owned(),
+                        status,
+                    },
+                },
+                Event {
+                    seq: 3,
+                    ts_ms: 90 + i,
+                    kind: EventKind::ToolResult {
+                        call_id: "g2".to_owned(),
+                        tool: "bash".to_owned(),
+                        exit_code: 22,
+                        stdout_tail: String::new(),
+                        stderr_tail: "api.github.com 403 rate limit".to_owned(),
+                        duration_ms: 5,
+                        target: None,
+                    },
+                },
+            ]);
+        }
+    }
+
+    let (sum_evolve, _) = reflex_trainer::run_training_cycle_with_synthesizer(
+        &mut store,
+        &rct_tapes,
+        0.20,
+        t1 + 3600,
+        &AuditConfig {
+            lookahead_events: 6,
+            min_samples: 5,
+        },
+        &MineConfig::default(),
+        |_cluster, _existing| async { Err("should not synthesize".to_owned()) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum_evolve.promoted, 1);
+    assert_eq!(sum_evolve.pruned, 1);
+
+    let promoted = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "learned-pnpm-path")
+        .unwrap();
+    assert_eq!(promoted.stage, reflex_store::RuleStage::Active);
+    assert!((promoted.shadow_rate - 0.20).abs() < 1e-6);
+
+    let pruned = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(pruned.stage, reflex_store::RuleStage::Pruned);
+    assert!(pruned.pruned_reason.is_some());
+
+    // Active compiled pack now excludes the pruned rule.
+    let (_pack, compiled, _) = store.compile_active().unwrap();
+    assert!(compiled.rules.iter().all(|r| r.id != "github-403-use-gh"));
+    assert!(compiled.rules.iter().any(|r| r.id == "learned-pnpm-path"));
+}
+
+#[test]
+fn candidate_json_parser_accepts_raw_and_fenced_responses() {
+    let fenced = "```json\n{\"id\":\"learned-foo\",\"description\":\"desc\",\"condition\":{\"type\":\"exit_non_zero\"},\"prompt\":\"Try another command.\"}\n```";
+    let parsed = reflex_trainer::parse_candidate_rule_json(fenced).unwrap();
+    assert_eq!(parsed.id, "learned-foo");
+    assert_eq!(parsed.prompt, "Try another command.");
 }

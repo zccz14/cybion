@@ -3,14 +3,19 @@
 //! Runs `zccz14/reflex` (`AsyncReflexWorker`) in parallel off the async request
 //! path: committed history events are pushed non-blockingly (`try_send`), and
 //! each turn boundary polls the worker non-blockingly (`try_lock`) with a
-//! causal watermark (`based_on_seq`, `max_lag`). Eligible fresh hints undergo a
-//! deterministic Shadow Holdout RCT (`shadow_withheld` vs `delivered`) so every
-//! rule's real-world causal lift is auditable via `/api/reflex/audit`.
+//! causal watermark (`based_on_seq`, `max_lag`). Each user owns an independently
+//! evolving rule pack persisted by `reflex_store` and hot-reloaded on update,
+//! with per-rule Shadow Holdout RCT rates (`50%` for trial candidates, `20%`
+//! for active rules) audited via `/api/reflex/audit`.
 
+use super::reflex_store::{
+    CandidateReplaySummary, EvolutionEvent, PainPointSnapshot, RuleOrigin, RuleStage,
+    UserReflexStore, load_user_store,
+};
 use super::*;
 use ::reflex::audit::{AuditConfig, AuditReport, audit_tapes};
 use ::reflex::engine::AsyncReflexWorker;
-use ::reflex::pack::{CompiledPack, Condition, ReflexPack, ReflexRule};
+use ::reflex::pack::{CompiledPack, ReflexPack};
 use ::reflex::protocol::{
     Event, EventKind, Hint, HintFeedbackStatus, PROTOCOL_VERSION, should_shadow_withhold,
 };
@@ -31,6 +36,8 @@ const AUDIT_RECENT_EVENTS_LIMIT: usize = 30;
 const MAX_TEXT_CHARS: usize = 2048;
 const MAX_ARGS_CHARS: usize = 4096;
 
+pub(super) use super::reflex_store::builtin_pack;
+
 #[derive(Debug, Clone)]
 pub(super) struct FeedbackRecord {
     pub(super) hint: Hint,
@@ -42,6 +49,8 @@ pub(super) struct FeedbackRecord {
 
 #[derive(Debug, Clone)]
 pub(super) struct ReflexDecision {
+    pub(super) pack_id: String,
+    pub(super) pack_hash: String,
     pub(super) delivered_hint: Option<Hint>,
     pub(super) feedback: Vec<FeedbackRecord>,
 }
@@ -54,6 +63,28 @@ pub(super) struct ReflexRuleSummary {
     pub(super) max_lag: u64,
     pub(super) refractory_events: u64,
     pub(super) max_fires_per_session: u32,
+    pub(super) origin: RuleOrigin,
+    pub(super) stage: RuleStage,
+    pub(super) shadow_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pruned_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) offline_replay: Option<CandidateReplaySummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct ReflexEvolutionSummary {
+    pub(super) auto_train_enabled: bool,
+    pub(super) last_run_at: Option<i64>,
+    pub(super) last_consolidate_at: Option<i64>,
+    pub(super) active_rules: usize,
+    pub(super) candidate_rules: usize,
+    pub(super) pruned_rules: usize,
+    pub(super) learned_rules: usize,
+    pub(super) uncovered_pain_points: Vec<PainPointSnapshot>,
+    pub(super) recent_evolution: Vec<EvolutionEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,9 +112,18 @@ pub(super) struct ReflexAuditResponse {
     pub(super) rules: Vec<ReflexRuleSummary>,
     pub(super) audit: AuditReport,
     pub(super) recent_events: Vec<RecentReflexEvent>,
+    pub(super) evolution: ReflexEvolutionSummary,
+}
+
+struct UserPackRuntime {
+    pack_source: String,
+    store: UserReflexStore,
+    compiled: CompiledPack,
+    shadow_rates: HashMap<String, f64>,
 }
 
 struct ThreadReflexSession {
+    pack_hash: String,
     worker: AsyncReflexWorker,
     last_record_id: i64,
     next_seq: u64,
@@ -95,11 +135,12 @@ type SessionSlot = Arc<StdMutex<ThreadReflexSession>>;
 type SessionMap = HashMap<(String, String), SessionSlot>;
 
 pub(super) struct ReflexHub {
+    data_dir: PathBuf,
     enabled: bool,
+    auto_train_enabled: bool,
     shadow_rate: f64,
-    pack_source: String,
-    pack: ReflexPack,
-    compiled: CompiledPack,
+    fixed_runtime: Option<Arc<UserPackRuntime>>,
+    user_packs: StdMutex<HashMap<String, Arc<UserPackRuntime>>>,
     sessions: StdMutex<SessionMap>,
 }
 
@@ -109,19 +150,24 @@ impl ReflexHub {
             std::env::var("CYBION_REFLEX").as_deref(),
             Ok("off") | Ok("0") | Ok("false")
         );
+        let auto_train_enabled = enabled
+            && !matches!(
+                std::env::var("CYBION_REFLEX_AUTO_TRAIN").as_deref(),
+                Ok("off") | Ok("0") | Ok("false")
+            );
         let shadow_rate = std::env::var("CYBION_REFLEX_SHADOW_RATE")
             .ok()
             .and_then(|raw| raw.parse::<f64>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 1.0))
             .unwrap_or(DEFAULT_SHADOW_RATE);
-        let (pack, compiled, pack_source) = load_pack(data_dir);
         Self {
+            data_dir: data_dir.to_path_buf(),
             enabled,
+            auto_train_enabled,
             shadow_rate,
-            pack_source,
-            pack,
-            compiled,
+            fixed_runtime: None,
+            user_packs: StdMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
         }
     }
@@ -132,23 +178,94 @@ impl ReflexHub {
         shadow_rate: f64,
         enabled: bool,
     ) -> Result<Self, ::reflex::pack::PackError> {
-        let compiled = pack.compile()?;
-        Ok(Self {
-            enabled,
-            shadow_rate: shadow_rate.clamp(0.0, 1.0),
+        let shadow_rate = shadow_rate.clamp(0.0, 1.0);
+        let store = UserReflexStore::from_pack(pack, RuleOrigin::Builtin, shadow_rate);
+        let (_pack, compiled, shadow_rates) = store.compile_active()?;
+        let runtime = Arc::new(UserPackRuntime {
             pack_source: "custom".to_owned(),
-            pack,
+            store,
             compiled,
+            shadow_rates,
+        });
+        Ok(Self {
+            data_dir: PathBuf::new(),
+            enabled,
+            auto_train_enabled: false,
+            shadow_rate,
+            fixed_runtime: Some(runtime),
+            user_packs: StdMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
         })
     }
 
-    pub(super) fn pack_id(&self) -> &str {
-        &self.compiled.pack_id
+    pub(super) fn is_auto_train_enabled(&self) -> bool {
+        self.auto_train_enabled
     }
 
-    pub(super) fn pack_hash(&self) -> &str {
-        &self.compiled.pack_hash
+    pub(super) fn default_shadow_rate(&self) -> f64 {
+        self.shadow_rate
+    }
+
+    pub(super) fn user_store(&self, user_id: &str) -> UserReflexStore {
+        self.runtime_for_user(user_id).store.clone()
+    }
+
+    /// Hot-reloads a user's updated rule pack into memory and evicts stale
+    /// sessions for that user so the next turn immediately runs the new rules.
+    pub(super) fn reload_user_store(
+        &self,
+        user_id: &str,
+        store: UserReflexStore,
+    ) -> Result<(), ::reflex::pack::PackError> {
+        let (_pack, compiled, shadow_rates) = store.compile_active()?;
+        let has_learned = store.rules.iter().any(|r| r.origin == RuleOrigin::Learned)
+            || !store.evolution_log.is_empty();
+        let runtime = Arc::new(UserPackRuntime {
+            pack_source: if has_learned {
+                "evolved".to_owned()
+            } else {
+                "builtin".to_owned()
+            },
+            store,
+            compiled,
+            shadow_rates,
+        });
+        if let Ok(mut guard) = self.user_packs.lock() {
+            guard.insert(user_id.to_owned(), runtime);
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|(uid, _), _| uid != user_id);
+        }
+        Ok(())
+    }
+
+    fn runtime_for_user(&self, user_id: &str) -> Arc<UserPackRuntime> {
+        if let Some(fixed) = self.fixed_runtime.as_ref() {
+            return Arc::clone(fixed);
+        }
+        if let Ok(guard) = self.user_packs.lock()
+            && let Some(existing) = guard.get(user_id)
+        {
+            return Arc::clone(existing);
+        }
+        let (store, pack_source) = load_user_store(&self.data_dir, user_id, self.shadow_rate);
+        let (_pack, compiled, shadow_rates) = store.compile_active().unwrap_or_else(|_| {
+            let fallback =
+                UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin, self.shadow_rate);
+            fallback
+                .compile_active()
+                .expect("built-in Reflex pack must compile")
+        });
+        let runtime = Arc::new(UserPackRuntime {
+            pack_source,
+            store,
+            compiled,
+            shadow_rates,
+        });
+        if let Ok(mut guard) = self.user_packs.lock() {
+            guard.insert(user_id.to_owned(), Arc::clone(&runtime));
+        }
+        runtime
     }
 
     /// Non-blocking fire-and-forget push right after a history record commits,
@@ -198,8 +315,8 @@ impl ReflexHub {
     }
 
     /// Syncs any unpushed records and non-blockingly polls one fresh hint for
-    /// the upcoming inference request, applying deterministic Shadow Holdout
-    /// RCT and feeding back `delivered` / `shadow_withheld` / `dropped_stale`.
+    /// the upcoming inference request, applying per-rule deterministic Shadow
+    /// Holdout RCT and feeding back `delivered` / `shadow_withheld` / `dropped_stale`.
     pub(super) fn prepare_for_request(
         &self,
         connection: &Connection,
@@ -209,7 +326,8 @@ impl ReflexHub {
         if !self.enabled {
             return None;
         }
-        let slot = self.ensure_session(connection, user_id, thread_id)?;
+        let runtime = self.runtime_for_user(user_id);
+        let slot = self.ensure_session(connection, user_id, thread_id, &runtime.compiled)?;
         let Ok(mut guard) = slot.lock() else {
             return None;
         };
@@ -261,7 +379,12 @@ impl ReflexHub {
         }
 
         let delivered_hint = if let Some(hint) = poll.hint {
-            let status = if should_shadow_withhold(&session_key, &hint.reflex_id, self.shadow_rate)
+            let rule_shadow_rate = runtime
+                .shadow_rates
+                .get(&hint.reflex_id)
+                .copied()
+                .unwrap_or(self.shadow_rate);
+            let status = if should_shadow_withhold(&session_key, &hint.reflex_id, rule_shadow_rate)
             {
                 HintFeedbackStatus::ShadowWithheld
             } else {
@@ -286,6 +409,8 @@ impl ReflexHub {
         };
 
         Some(ReflexDecision {
+            pack_id: runtime.compiled.pack_id.clone(),
+            pack_hash: runtime.compiled.pack_hash.clone(),
             delivered_hint,
             feedback,
         })
@@ -315,22 +440,34 @@ impl ReflexHub {
         connection: &Connection,
         user_id: &str,
         thread_id: &str,
+        compiled: &CompiledPack,
     ) -> Option<Arc<StdMutex<ThreadReflexSession>>> {
         let key = (user_id.to_owned(), thread_id.to_owned());
         {
             let guard = self.sessions.lock().ok()?;
-            if let Some(existing) = guard.get(&key) {
+            if let Some(existing) = guard.get(&key)
+                && existing
+                    .try_lock()
+                    .map(|s| s.pack_hash == compiled.pack_hash)
+                    .unwrap_or(true)
+            {
                 return Some(Arc::clone(existing));
             }
         }
 
-        let built = build_cold_session(connection, thread_id, &self.compiled).ok()?;
+        let built = build_cold_session(connection, thread_id, compiled).ok()?;
         let slot = Arc::new(StdMutex::new(built));
         let mut guard = self.sessions.lock().ok()?;
-        if let Some(existing) = guard.get(&key) {
+        if let Some(existing) = guard.get(&key)
+            && existing
+                .try_lock()
+                .map(|s| s.pack_hash == compiled.pack_hash)
+                .unwrap_or(false)
+        {
             return Some(Arc::clone(existing));
         }
         if guard.len() >= MAX_ACTIVE_SESSIONS
+            && !guard.contains_key(&key)
             && let Some(evict_key) = guard
                 .iter()
                 .min_by_key(|(_, session)| session.try_lock().map(|s| s.last_touched).unwrap_or(0))
@@ -344,9 +481,11 @@ impl ReflexHub {
 
     pub(super) fn audit_user_db(
         &self,
+        user_id: &str,
         connection: &Connection,
         window: &str,
     ) -> Result<ReflexAuditResponse, ApiError> {
+        let runtime = self.runtime_for_user(user_id);
         let now_ts = now();
         let (window_label, cutoff) = match window {
             "24h" => ("24h", now_ts.saturating_sub(86_400)),
@@ -388,34 +527,77 @@ impl ReflexHub {
         recent_events.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.record_id)));
         recent_events.truncate(AUDIT_RECENT_EVENTS_LIMIT);
 
-        let audit = audit_tapes(&self.compiled, &tapes, &AuditConfig::default())
+        // Compile all known rules (including recently pruned ones) for honest
+        // historical audit attribution without re-enabling pruned rules online.
+        let audit_pack = ReflexPack {
+            schema_version: PROTOCOL_VERSION.to_owned(),
+            pack_id: runtime.compiled.pack_id.clone(),
+            max_rules: runtime.store.rules.len().max(64),
+            max_prompt_chars: 600,
+            rules: runtime
+                .store
+                .rules
+                .iter()
+                .map(|item| item.rule.clone())
+                .collect(),
+        };
+        let compiled_for_audit = audit_pack
+            .compile()
+            .unwrap_or_else(|_| runtime.compiled.clone());
+
+        let audit = audit_tapes(&compiled_for_audit, &tapes, &AuditConfig::default())
             .map_err(|err| ApiError::internal(err.to_string()))?;
 
-        let rules = self
-            .pack
+        let rules = runtime
+            .store
             .rules
             .iter()
-            .map(|rule| ReflexRuleSummary {
-                id: rule.id.clone(),
-                description: rule.description.clone(),
-                prompt: rule.prompt.clone(),
-                max_lag: rule.max_lag,
-                refractory_events: rule.refractory_events,
-                max_fires_per_session: rule.max_fires_per_session,
+            .map(|item| ReflexRuleSummary {
+                id: item.rule.id.clone(),
+                description: item.rule.description.clone(),
+                prompt: item.rule.prompt.clone(),
+                max_lag: item.rule.max_lag,
+                refractory_events: item.rule.refractory_events,
+                max_fires_per_session: item.rule.max_fires_per_session,
+                origin: item.origin,
+                stage: item.stage,
+                shadow_rate: item.shadow_rate,
+                pruned_reason: item.pruned_reason.clone(),
+                offline_replay: item.offline_replay.clone(),
             })
             .collect();
+
+        let (active_rules, candidate_rules, pruned_rules, learned_rules) =
+            runtime.store.stage_counts();
+        let mut recent_evolution = runtime.store.evolution_log.clone();
+        recent_evolution.reverse();
+        recent_evolution.truncate(20);
+
+        let evolution = ReflexEvolutionSummary {
+            auto_train_enabled: self.auto_train_enabled,
+            last_run_at: runtime.store.trainer.last_run_at,
+            last_consolidate_at: runtime.store.trainer.last_consolidate_at,
+            active_rules,
+            candidate_rules,
+            pruned_rules,
+            learned_rules,
+            uncovered_pain_points: runtime.store.trainer.uncovered_pain_points.clone(),
+            recent_evolution,
+            last_error: runtime.store.trainer.last_error.clone(),
+        };
 
         Ok(ReflexAuditResponse {
             enabled: self.enabled,
             shadow_rate: self.shadow_rate,
             window: window_label.to_owned(),
             generated_at: now_ts,
-            pack_id: self.compiled.pack_id.clone(),
-            pack_hash: self.compiled.pack_hash.clone(),
-            pack_source: self.pack_source.clone(),
+            pack_id: runtime.compiled.pack_id.clone(),
+            pack_hash: runtime.compiled.pack_hash.clone(),
+            pack_source: runtime.pack_source.clone(),
             rules,
             audit,
             recent_events,
+            evolution,
         })
     }
 }
@@ -461,185 +643,25 @@ pub(super) fn format_hint_block(hint: &Hint) -> String {
     format!("[reflex · {}] {}", hint.reflex_id, hint.prompt.trim())
 }
 
-pub(super) fn builtin_pack() -> ReflexPack {
-    ReflexPack {
-        schema_version: PROTOCOL_VERSION.to_owned(),
-        pack_id: "cybion-builtin-reflexes-v1".to_owned(),
-        max_rules: 64,
-        max_prompt_chars: 600,
-        rules: vec![
-            ReflexRule {
-                id: "github-403-use-gh".to_owned(),
-                description: "Catch unauthenticated curl hitting GitHub API 403 rate limits"
-                    .to_owned(),
-                condition: Condition::All {
-                    conditions: vec![
-                        Condition::EventKind {
-                            kind: "tool_result".to_owned(),
-                        },
-                        Condition::ToolName {
-                            tool: "bash".to_owned(),
-                        },
-                        Condition::ExitNonZero,
-                        Condition::StderrRegex {
-                            pattern: r"(?i)api\.github\.com.*(403|rate limit)".to_owned(),
-                        },
-                    ],
-                },
-                prompt: "Unauthenticated curl against api.github.com triggers misleading 403 rate limits. Switch to authenticated `gh api` instead.".to_owned(),
-                max_lag: 4,
-                refractory_events: 8,
-                max_fires_per_session: 1,
-            },
-            ReflexRule {
-                id: "same-error-repeat-stop-retrying".to_owned(),
-                description: "Stop repeating the exact same non-zero error signature (also guards against compaction amnesia)".to_owned(),
-                condition: Condition::All {
-                    conditions: vec![
-                        Condition::EventKind {
-                            kind: "tool_result".to_owned(),
-                        },
-                        Condition::ExitNonZero,
-                        Condition::RepeatedErrorSignature {
-                            min_count: 2,
-                            window_events: 24,
-                        },
-                    ],
-                },
-                prompt: "The exact same non-zero error signature has recurred. Stop repeating the same command or local patch; inspect full stderr/environment state and change approach.".to_owned(),
-                max_lag: 4,
-                refractory_events: 10,
-                max_fires_per_session: 2,
-            },
-            ReflexRule {
-                id: "consecutive-tool-failures-reassess".to_owned(),
-                description: "Pause and switch hypothesis after 3 consecutive failing tool calls"
-                    .to_owned(),
-                condition: Condition::All {
-                    conditions: vec![
-                        Condition::EventKind {
-                            kind: "tool_result".to_owned(),
-                        },
-                        Condition::ExitNonZero,
-                        Condition::ConsecutiveFailures {
-                            min_count: 3,
-                            tool: None,
-                        },
-                    ],
-                },
-                prompt: "Three consecutive tool failures in a row. Pause, verify preconditions and actual outputs, and switch hypothesis instead of retrying blindly.".to_owned(),
-                max_lag: 4,
-                refractory_events: 10,
-                max_fires_per_session: 2,
-            },
-            ReflexRule {
-                id: "bash-long-sleep-use-delay-seconds".to_owned(),
-                description: "Prefer Cybion bash delay_seconds over long embedded shell sleeps"
-                    .to_owned(),
-                condition: Condition::All {
-                    conditions: vec![
-                        Condition::EventKind {
-                            kind: "tool_call".to_owned(),
-                        },
-                        Condition::ToolName {
-                            tool: "bash".to_owned(),
-                        },
-                        Condition::ArgsRegex {
-                            pattern: r"(?i)(^|[;&|]\s*)sleep\s+([3-9][0-9]|[1-9][0-9]{2,})\b"
-                                .to_owned(),
-                        },
-                    ],
-                },
-                prompt: "Avoid embedding long shell `sleep` inside bash commands; use the `bash` tool's `delay_seconds` parameter so wait time is not counted toward Worker execution duration.".to_owned(),
-                max_lag: 4,
-                refractory_events: 12,
-                max_fires_per_session: 1,
-            },
-            ReflexRule {
-                id: "git-worktree-branch-collision".to_owned(),
-                description: "Avoid retrying git worktree/branch creation on an already-used branch"
-                    .to_owned(),
-                condition: Condition::All {
-                    conditions: vec![
-                        Condition::EventKind {
-                            kind: "tool_result".to_owned(),
-                        },
-                        Condition::ToolName {
-                            tool: "bash".to_owned(),
-                        },
-                        Condition::ExitNonZero,
-                        Condition::StderrRegex {
-                            pattern: r"(?i)is already (checked out|used by worktree)|a branch named .* already exists".to_owned(),
-                        },
-                    ],
-                },
-                prompt: "That branch or worktree already exists. Run `git worktree list` to inspect and reuse it or pick a fresh slug instead of recreating the same branch.".to_owned(),
-                max_lag: 4,
-                refractory_events: 8,
-                max_fires_per_session: 1,
-            },
-            ReflexRule {
-                id: "cargo-locked-out-of-sync".to_owned(),
-                description: "Refresh Cargo.lock before rerunning cargo --locked".to_owned(),
-                condition: Condition::All {
-                    conditions: vec![
-                        Condition::EventKind {
-                            kind: "tool_result".to_owned(),
-                        },
-                        Condition::ToolName {
-                            tool: "bash".to_owned(),
-                        },
-                        Condition::ExitNonZero,
-                        Condition::StderrRegex {
-                            pattern: r"(?i)lock file .* needs to be updated.*--locked".to_owned(),
-                        },
-                    ],
-                },
-                prompt: "Cargo.lock is out of sync with Cargo.toml under `--locked`. Run `cargo check` (without `--locked`) to update Cargo.lock first, then rerun with `--locked`.".to_owned(),
-                max_lag: 4,
-                refractory_events: 8,
-                max_fires_per_session: 1,
-            },
-        ],
-    }
-}
-
-fn load_pack(data_dir: &Path) -> (ReflexPack, CompiledPack, String) {
-    let custom_path = std::env::var("CYBION_REFLEX_PACK")
-        .ok()
-        .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("reflex-pack.json"));
-    if custom_path.exists() {
-        match fs::read_to_string(&custom_path)
-            .map_err(|err| err.to_string())
-            .and_then(|raw| serde_json::from_str::<ReflexPack>(&raw).map_err(|err| err.to_string()))
-            .and_then(|pack| {
-                pack.compile()
-                    .map(|compiled| (pack, compiled))
-                    .map_err(|err| err.to_string())
-            }) {
-            Ok((pack, compiled)) => {
-                tracing::info!(
-                    path = %custom_path.display(),
-                    pack_id = %compiled.pack_id,
-                    rules = compiled.rules.len(),
-                    "loaded custom Reflex pack"
-                );
-                return (pack, compiled, "custom".to_owned());
-            }
-            Err(error) => {
-                tracing::warn!(
-                    path = %custom_path.display(),
-                    %error,
-                    "invalid custom Reflex pack; falling back to built-in pack"
-                );
-            }
+pub(super) fn build_thread_tape(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Event>, ApiError> {
+    let rows = load_records_after(connection, thread_id, 0)?;
+    let mut next_seq = 0_u64;
+    let mut call_tools: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut tape = Vec::with_capacity(rows.len());
+    for (_record_id, kind, payload_raw, created_at) in rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
+            continue;
+        };
+        if let Some(event) =
+            convert_history_record(&mut next_seq, &mut call_tools, &kind, &payload, created_at)
+        {
+            tape.push(event);
         }
     }
-    let pack = builtin_pack();
-    let compiled = pack.compile().expect("built-in Reflex pack must compile");
-    (pack, compiled, "builtin".to_owned())
+    Ok(tape)
 }
 
 fn build_cold_session(
@@ -736,6 +758,7 @@ fn build_cold_session(
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
     Ok(ThreadReflexSession {
+        pack_hash: compiled.pack_hash.clone(),
         worker,
         last_record_id,
         next_seq,
