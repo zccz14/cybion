@@ -49,6 +49,8 @@ mod notes;
 mod objects;
 mod recovery;
 mod reflex_runtime;
+mod reflex_store;
+mod reflex_trainer;
 mod request_tail;
 mod route_performance;
 mod run_phase;
@@ -540,6 +542,7 @@ async fn serve_at(address: SocketAddr) -> Result<()> {
     tokio::spawn(stats::supervise(state.clone()));
     tokio::spawn(machines::supervise(state.clone()));
     tokio::spawn(exe::supervise(state.clone()));
+    tokio::spawn(reflex_trainer::supervise(state.clone()));
     tokio::spawn(voice_metrics::VoiceMetrics::persist_periodically(
         state.voice.clone(),
         run_dir,
@@ -6343,8 +6346,9 @@ async fn reflex_audit(
 ) -> Result<Json<reflex_runtime::ReflexAuditResponse>, ApiError> {
     let window = query.window.unwrap_or_else(|| "30d".to_owned());
     let reflex = Arc::clone(&state.reflex);
+    let user_id = identity.user.id.clone();
     let report = user_db(&state, &identity.user, true, move |connection| {
-        reflex.audit_user_db(connection, &window)
+        reflex.audit_user_db(&user_id, connection, &window)
     })
     .await?;
     Ok(Json(report))
