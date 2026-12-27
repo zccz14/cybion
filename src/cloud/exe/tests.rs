@@ -1215,3 +1215,107 @@ async fn an_ultimate_machine_on_an_exe_device_refreshes_a_stale_mirror_and_repor
     .unwrap();
     assert_eq!(updated["last_exit"], 7);
 }
+
+#[tokio::test]
+async fn renaming_an_exe_device_updates_both_exe_and_worker_views_and_rejects_invalid_names() {
+    let (_root, mut state) = test_state();
+    state.exe_api_url = "http://127.0.0.1:9".into();
+    let user = user_for_subject(&state, "exe-rename-owner").unwrap();
+    let identity = Caller {
+        user: user.clone(),
+        credential: Credential::Session {
+            bearer: "fixture".into(),
+        },
+    };
+    let device = Identity::from_seed([12u8; 32]).address();
+    let added = add_device(
+        State(state.clone()),
+        axum::Extension(identity.clone()),
+        Json(AddDeviceInput {
+            address: device.clone(),
+            label: Some("Phone".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let worker_id = added.0["worker_id"].as_str().unwrap().to_owned();
+
+    let updated = worker_sharing::update_worker(
+        State(state.clone()),
+        axum::Extension(identity.clone()),
+        AxumPath(worker_id.clone()),
+        Json(UpdateWorkerInput {
+            label: "  书房 Mac mini  ".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.0.id, worker_id);
+    assert_eq!(updated.0.label, "书房 Mac mini");
+    assert_eq!(updated.0.kind, "exe");
+    assert_eq!(updated.0.address.as_deref(), Some(device.as_str()));
+
+    let exe_view = read(State(state.clone()), axum::Extension(identity.clone()))
+        .await
+        .unwrap();
+    let listed = exe_view.0["devices"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["worker_id"], worker_id);
+    assert_eq!(listed[0]["label"], "书房 Mac mini");
+
+    let workers =
+        worker_sharing::list_workers(State(state.clone()), axum::Extension(identity.clone()))
+            .await
+            .unwrap();
+    let listed_worker = workers.0.iter().find(|w| w.id == worker_id).unwrap();
+    assert_eq!(listed_worker.label, "书房 Mac mini");
+    assert_eq!(listed_worker.kind, "exe");
+
+    for bad in ["", "   ", &"a".repeat(81), "bad\nname"] {
+        let err = worker_sharing::update_worker(
+            State(state.clone()),
+            axum::Extension(identity.clone()),
+            AxumPath(worker_id.clone()),
+            Json(UpdateWorkerInput {
+                label: bad.to_owned(),
+            }),
+        )
+        .await
+        .err()
+        .expect("invalid label must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    let missing = worker_sharing::update_worker(
+        State(state.clone()),
+        axum::Extension(identity.clone()),
+        AxumPath("missing-device".into()),
+        Json(UpdateWorkerInput {
+            label: "Valid".into(),
+        }),
+    )
+    .await
+    .err()
+    .expect("missing device must be rejected");
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    worker_sharing::delete_worker(
+        State(state.clone()),
+        axum::Extension(identity.clone()),
+        AxumPath(worker_id.clone()),
+    )
+    .await
+    .unwrap();
+    let deleted = worker_sharing::update_worker(
+        State(state.clone()),
+        axum::Extension(identity),
+        AxumPath(worker_id),
+        Json(UpdateWorkerInput {
+            label: "After delete".into(),
+        }),
+    )
+    .await
+    .err()
+    .expect("deleted eXe device must not be renamable");
+    assert_eq!(deleted.status, StatusCode::NOT_FOUND);
+}

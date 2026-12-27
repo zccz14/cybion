@@ -36,6 +36,7 @@ const copy = {
     connect: "接入", empty: "还没有接入 eXe 设备。", online: "在线", offline: "离线", lastSeen: "最后在线", never: "从未上线",
     waitingOnline: "设备当前未显示在线。请确认已在 eXe 客户端添加上方账号地址，并保持 eXe 在目标设备运行。",
     checkButton: "运行连接检查", version: "版本",
+    editName: "设备名称", rename: "重命名", save: "保存", cancel: "取消",
     remove: "移除", removeConfirm: "移除后这台设备仍会信任本账号地址,但 Cybion 不再向它派发任务。确认移除?", copied: "已复制", copyFailed: "复制失败,请手动选择复制。", copy: "复制",
     capabilities: "eXe 设备支持命令执行、浏览器控制、桌面操作与看图（需 v0.8.0 及以上），并可在此运行连接检查。",
     invalid: "设备地址应为 32 字节公钥的 base58 形式 (43–44 个字符)。", retry: "重试",
@@ -57,6 +58,7 @@ const copy = {
     connect: "Connect", empty: "No eXe device connected yet.", online: "Online", offline: "Offline", lastSeen: "Last seen", never: "Never seen",
     waitingOnline: "Device is not online yet. Make sure you added this account's address in eXe and keep eXe running on the target device.",
     checkButton: "Run connection check", version: "Version",
+    editName: "Device name", rename: "Rename", save: "Save", cancel: "Cancel",
     remove: "Remove", removeConfirm: "The device keeps trusting this account's address, but Cybion stops dispatching to it. Remove it?", copied: "Copied", copyFailed: "Copy failed; select the text and copy it manually.", copy: "Copy",
     capabilities: "An eXe device supports shell commands, browser control, desktop control, image reading, and connection checks (v0.8.0+).",
     invalid: "A device address is the base58 form of a 32-byte public key (43–44 characters).", retry: "Retry",
@@ -100,6 +102,8 @@ export function ExeDevices({ language, request, sessionId, showGuide = false, on
   const [address, setAddress] = useState("")
   const [label, setLabel] = useState("")
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editLabel, setEditLabel] = useState("")
   const [justConnectedId, setJustConnectedId] = useState<string | null>(null)
   const key = ["exe", sessionId]
   const identity = useQuery({ queryKey: key, queryFn: ({ signal }) => request<ExeIdentity>("/api/exe", { signal }), refetchInterval: 15000 })
@@ -114,14 +118,32 @@ export function ExeDevices({ language, request, sessionId, showGuide = false, on
       void client.invalidateQueries({ queryKey: ["workers", sessionId] })
     },
   })
-  const remove = useMutation({
-    mutationFn: (id: string) => request(`/api/workers/${id}`, { method: "DELETE" }),
-    onSuccess: (_value, id) => {
-      if (justConnectedId === id) setJustConnectedId(null)
+  const rename = useMutation({
+    mutationFn: ({ id, label }: { id: string; label: string }) => request(`/api/workers/${id}`, { method: "PATCH", body: JSON.stringify({ label }) }),
+    onSuccess: () => {
+      setEditingId(null)
       void client.invalidateQueries({ queryKey: key })
       void client.invalidateQueries({ queryKey: ["workers", sessionId] })
     },
   })
+  const remove = useMutation({
+    mutationFn: (id: string) => request(`/api/workers/${id}`, { method: "DELETE" }),
+    onSuccess: (_value, id) => {
+      if (justConnectedId === id) setJustConnectedId(null)
+      if (editingId === id) { setEditingId(null); rename.reset() }
+      void client.invalidateQueries({ queryKey: key })
+      void client.invalidateQueries({ queryKey: ["workers", sessionId] })
+    },
+  })
+  const startRename = (device: ExeDevice) => {
+    setEditingId(device.worker_id)
+    setEditLabel(device.label)
+    rename.reset()
+  }
+  const cancelRename = () => {
+    setEditingId(null)
+    rename.reset()
+  }
   const error = connect.error || remove.error
   // A payload missing `devices` is a Controller that does not serve the list
   // yet: show the address and nothing else rather than failing the page.
@@ -152,12 +174,28 @@ export function ExeDevices({ language, request, sessionId, showGuide = false, on
   </>
 
   const deviceList = devices.length > 0 ? <ul className="divide-y rounded-lg border">
-    {devices.map((device) => <li key={device.worker_id} className="flex flex-col gap-1 px-3 py-2">
-      <div className="flex flex-wrap items-center gap-2"><KeyRoundIcon className="size-3.5 shrink-0 text-muted-foreground" /><p className="min-w-0 flex-1 truncate font-medium">{device.label}</p>{device.version && <Badge variant="outline">{t.version}: {device.version}</Badge>}<span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"><span aria-hidden className={`size-1.5 rounded-full ${device.status === "online" ? "bg-emerald-500" : "bg-muted-foreground/40"}`} />{device.status === "online" ? t.online : t.offline}</span><Button size="sm" variant="ghost" onClick={() => setExpanded(expanded === device.worker_id ? null : device.worker_id)}>{t.checkButton}</Button><Button size="sm" variant="ghost" className="text-muted-foreground" disabled={remove.isPending} onClick={() => { if (window.confirm(t.removeConfirm)) remove.mutate(device.worker_id) }}>{t.remove}</Button></div>
-      <code className="break-all pl-5 text-xs text-muted-foreground">{device.address}</code>
-      <p className="pl-5 text-xs text-muted-foreground">{t.lastSeen}: {device.last_seen_at ? formattedTime(language, device.last_seen_at) : t.never}</p>
-      {expanded === device.worker_id && <div className="mt-2 border-t pt-3 pl-5"><ConnectionCheck device={asCheckDevice(device)} language={language} request={request} sessionId={sessionId} /></div>}
-    </li>)}
+    {devices.map((device) => {
+      const isEditing = editingId === device.worker_id
+      return <li key={device.worker_id} className="flex flex-col gap-1 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <KeyRoundIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          {isEditing ? <form className="flex min-w-56 flex-1 items-center gap-2" onSubmit={(event) => { event.preventDefault(); const trimmed = editLabel.trim(); if (trimmed) rename.mutate({ id: device.worker_id, label: trimmed }) }}>
+            <Input aria-label={t.editName} autoFocus className="h-8 min-w-0 flex-1" maxLength={80} value={editLabel} onChange={(event) => setEditLabel(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") cancelRename() }} />
+            <Button type="submit" size="sm" className="shrink-0" disabled={rename.isPending || !editLabel.trim()}>{rename.isPending && <Spinner />}{t.save}</Button>
+            <Button type="button" size="sm" variant="ghost" className="shrink-0" disabled={rename.isPending} onClick={cancelRename}>{t.cancel}</Button>
+          </form> : <p className="min-w-0 flex-1 truncate font-medium">{device.label}</p>}
+          {device.version && <Badge variant="outline">{t.version}: {device.version}</Badge>}
+          <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"><span aria-hidden className={`size-1.5 rounded-full ${device.status === "online" ? "bg-emerald-500" : "bg-muted-foreground/40"}`} />{device.status === "online" ? t.online : t.offline}</span>
+          <Button size="sm" variant="ghost" onClick={() => setExpanded(expanded === device.worker_id ? null : device.worker_id)}>{t.checkButton}</Button>
+          {!isEditing && <Button size="sm" variant="ghost" onClick={() => startRename(device)}>{t.rename}</Button>}
+          <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={remove.isPending} onClick={() => { if (window.confirm(t.removeConfirm)) remove.mutate(device.worker_id) }}>{t.remove}</Button>
+        </div>
+        {isEditing && rename.error && <Alert variant="destructive" className="mt-1"><AlertDescription>{rename.error instanceof Error ? rename.error.message : String(rename.error)}</AlertDescription></Alert>}
+        <code className="break-all pl-5 text-xs text-muted-foreground">{device.address}</code>
+        <p className="pl-5 text-xs text-muted-foreground">{t.lastSeen}: {device.last_seen_at ? formattedTime(language, device.last_seen_at) : t.never}</p>
+        {expanded === device.worker_id && <div className="mt-2 border-t pt-3 pl-5"><ConnectionCheck device={asCheckDevice(device)} language={language} request={request} sessionId={sessionId} /></div>}
+      </li>
+    })}
   </ul> : null
 
   return <section role="region" aria-label={t.title} className="space-y-4">
