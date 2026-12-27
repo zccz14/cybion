@@ -1,5 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArchiveRestoreIcon, EyeOffIcon, MailOpenIcon } from "lucide-react"
+import { ArchiveRestoreIcon, EyeOffIcon, MailIcon, MailOpenIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { LinkitUserInfo } from "linkit-react-components"
 import { ThreadLink } from "@/components/thread-status"
@@ -10,6 +10,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { errorMessage } from "@zccz14/cybion-components/internal"
 import { allThreadListFilters, isSharedThreadListView, mergeThreadPages, sharedThreadsUrl, threadListUrl, type ThreadListFilters } from "@/lib/thread-search"
 import { sharedThreadApiPath, sharedThreadPath, type SharedThread, type SharedThreadPageData } from "@/lib/thread-sharing"
+import { enqueueThreadUnreadWrite, notifyManualUnreadIntent } from "@/lib/thread-unread"
 import type { ThreadDisplayStatus } from "@zccz14/cybion-components/internal"
 import type { ThreadUsage } from "@zccz14/cybion-components/internal"
 
@@ -42,16 +43,16 @@ export type ThreadListRow = {
   action?: { label: ThreadListAction; icon: ReactNode; pending: boolean; run: () => void }
 }
 
-type ThreadListAction = "restore" | "hide" | "markRead"
+type ThreadListAction = "restore" | "hide" | "markRead" | "markUnread"
 
 /** The one toggle the shared category adds to the control bar. */
 export type ThreadListHiddenShares = { active: boolean; onToggle: () => void }
 
-type ThreadListCopyKey = "threads" | "archivedThreads" | "sharedThreads" | "restore" | "hide" | "markRead"
+type ThreadListCopyKey = "threads" | "archivedThreads" | "sharedThreads" | "restore" | "hide" | "markRead" | "markUnread"
 
 const copy = {
-  en: { threads: "Threads", archivedThreads: "Archived", sharedThreads: "Shared with me", restore: "Restore", hide: "Hide from my list", markRead: "Mark as read" },
-  zh: { threads: "对话线程", archivedThreads: "已归档", sharedThreads: "分享给我", restore: "恢复", hide: "从我的列表隐藏", markRead: "标为已读" },
+  en: { threads: "Threads", archivedThreads: "Archived", sharedThreads: "Shared with me", restore: "Restore", hide: "Hide from my list", markRead: "Mark as read", markUnread: "Mark as unread" },
+  zh: { threads: "对话线程", archivedThreads: "已归档", sharedThreads: "分享给我", restore: "恢复", hide: "从我的列表隐藏", markRead: "标为已读", markUnread: "标为未读" },
 } satisfies Record<"en" | "zh", Record<ThreadListCopyKey, string>>
 
 // One row, whatever listed it. An archived Thread and a shared one both keep the row
@@ -61,7 +62,16 @@ function ThreadRow({ row, language }: { row: ThreadListRow; language: "en" | "zh
   const action = row.action
   return <div className="flex min-w-0 items-start gap-1">
     <div className="min-w-0 flex-1"><ThreadLink thread={row.thread} language={language} to={row.to} badge={row.badge} /></div>
-    {action && <Button type="button" variant="ghost" size="icon-sm" aria-label={copy[language][action.label]} title={copy[language][action.label]} disabled={action.pending} onClick={action.run}>
+    {action && <Button
+      type="button"
+      variant="ghost"
+      size="icon-sm"
+      aria-label={copy[language][action.label]}
+      title={copy[language][action.label]}
+      disabled={action.pending}
+      onClick={action.run}
+      className={action.label === "markUnread" ? "mt-1 shrink-0 text-muted-foreground hover:text-foreground" : "mt-1 shrink-0"}
+    >
       {action.pending ? <Spinner /> : action.icon}
     </Button>}
   </div>
@@ -190,9 +200,19 @@ function useThreadList({ sessionId, request, filters }: { sessionId: string | nu
       void client.invalidateQueries({ queryKey: ["thread", thread.id] })
     },
   })
-  const markRead = useMutation({
-    mutationFn: (threadId: string) => request<{ id: string }>(`/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify({ unread: false }) }),
+  const setUnread = useMutation({
+    mutationFn: async ({ threadId, unread }: { threadId: string; unread: boolean }) => {
+      notifyManualUnreadIntent(threadId, unread)
+      await client.cancelQueries({ queryKey: ["thread", threadId] })
+      return enqueueThreadUnreadWrite(threadId, () => request<ThreadListItem & Record<string, unknown>>(
+        `/api/threads/${encodeURIComponent(threadId)}`,
+        { method: "PATCH", body: JSON.stringify({ unread }) },
+      ))
+    },
     onSuccess: (thread) => {
+      client.setQueriesData({ queryKey: ["thread", thread.id] }, (previous: unknown) => (
+        previous && typeof previous === "object" ? { ...previous, ...thread } : thread
+      ))
       void client.invalidateQueries({ queryKey: ["threads"] })
       void client.invalidateQueries({ queryKey: ["thread", thread.id] })
     },
@@ -209,12 +229,15 @@ function useThreadList({ sessionId, request, filters }: { sessionId: string | nu
     pending: restore.isPending && restore.variables === thread.id,
     run: () => restore.mutate(thread.id),
   })
-  const markReadAction = (thread: ThreadListItem): ThreadListRow["action"] => ({
-    label: "markRead",
-    icon: <MailOpenIcon aria-hidden="true" />,
-    pending: markRead.isPending && markRead.variables === thread.id,
-    run: () => markRead.mutate(thread.id),
-  })
+  const unreadAction = (thread: ThreadListItem): ThreadListRow["action"] => {
+    const unread = Boolean(thread.unread)
+    return {
+      label: unread ? "markRead" : "markUnread",
+      icon: unread ? <MailOpenIcon aria-hidden="true" /> : <MailIcon aria-hidden="true" />,
+      pending: setUnread.isPending && setUnread.variables?.threadId === thread.id,
+      run: () => setUnread.mutate({ threadId: thread.id, unread: !unread }),
+    }
+  }
   // A shared row carries the share's own one action: putting it aside or taking it back.
   const shareAction = (item: SharedThread): ThreadListRow["action"] => ({
     label: filters.hidden ? "restore" : "hide",
@@ -230,9 +253,7 @@ function useThreadList({ sessionId, request, filters }: { sessionId: string | nu
         ...listRow(thread),
         action: filters.view === "archived"
           ? restoreAction(thread)
-          : filters.view === "unread" && thread.unread
-            ? markReadAction(thread)
-            : undefined,
+          : unreadAction(thread),
       }))
   return {
     rows,

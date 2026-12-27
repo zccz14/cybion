@@ -34,15 +34,39 @@ test("unread root thread shows logo dot, favicon dot, and tab title count, clear
   await expect.poll(() => page.title()).toBe("Cybion")
   await expect.poll(() => page.locator('link[rel~="icon"]').first().getAttribute("href")).not.toContain("%23ef4444")
 
-  // Manually marking the open thread unread keeps it unread while still on the page.
-  await page.getByRole("button", { name: "标为未读" }).click()
+  const sidebar = page.locator("aside")
+  const conversation = page.locator("section")
+  const headerMarkUnread = conversation.getByRole("button", { name: "标为未读" })
+  const headerMarkRead = conversation.getByRole("button", { name: "标为已读" })
+
+  // Manually marking the open thread unread from its header keeps it unread across polls.
+  await headerMarkUnread.click()
   await expect.poll(() => fixture.writes.some((w) => w.path === "/api/threads/created-thread" && w.body.unread === true)).toBe(true)
   await expect(page.locator('.ux-sidebar__logo svg [data-slot="unread-dot"]')).toHaveCount(1)
+  await expect(headerMarkRead.locator('[data-slot="header-unread-dot"]')).toHaveCount(1)
   await expect.poll(() => page.title()).toBe("(1) Cybion")
-  await expect(page.getByRole("button", { name: "标为已读" })).toBeVisible()
+  await expect(headerMarkRead).toBeVisible()
+  await expect(sidebar.getByRole("button", { name: "标为已读" })).toBeVisible()
 
-  // Manually marking it read clears the badge again.
-  await page.getByRole("button", { name: "标为已读" }).click()
+  // Manually marking it read from the header clears the badge again.
+  await headerMarkRead.click()
+  await expect(page.locator('.ux-sidebar__logo svg [data-slot="unread-dot"]')).toHaveCount(0)
+  await expect.poll(() => page.title()).toBe("Cybion")
+
+  // Marking the currently open thread unread from the sidebar Thread List also keeps it unread
+  // instead of letting the open conversation auto-mark it back to read.
+  await sidebar.getByRole("button", { name: "标为未读" }).click()
+  await expect(page.locator('.ux-sidebar__logo svg [data-slot="unread-dot"]')).toHaveCount(1)
+  await expect.poll(() => page.title()).toBe("(1) Cybion")
+  await expect(headerMarkRead).toBeVisible()
+  await page.waitForTimeout(1800)
+  await expect(page.locator('.ux-sidebar__logo svg [data-slot="unread-dot"]')).toHaveCount(1)
+  await expect.poll(() => page.title()).toBe("(1) Cybion")
+
+  // Leaving and reopening the manually-unread thread automatically marks it read again.
+  await page.goto("/#/manuals")
+  await expect(page.locator('.ux-sidebar__logo svg [data-slot="unread-dot"]')).toHaveCount(1)
+  await page.goto("/#/threads/created-thread")
   await expect(page.locator('.ux-sidebar__logo svg [data-slot="unread-dot"]')).toHaveCount(0)
   await expect.poll(() => page.title()).toBe("Cybion")
   expect(fixture.unexpected).toEqual([])

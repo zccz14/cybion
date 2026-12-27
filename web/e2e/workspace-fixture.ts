@@ -168,6 +168,7 @@ export async function stubWorkspace(page: Page, options: {
         }
         return json(thread)
       }
+      if (path === `/api/threads/${thread.id}/history`) return json([])
       if (path === `/api/threads/${thread.id}/history/window`) return json({ records: [], has_older: false })
       if (path === `/api/threads/${thread.id}/history/loaded`) return json({ head: null, tail: null, loaded: [] })
       if (path === `/api/threads/${thread.id}/response`) return json(null)

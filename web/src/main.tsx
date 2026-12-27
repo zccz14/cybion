@@ -110,6 +110,7 @@ import { ThreadPresets } from "@/components/thread-presets"
 import { SharedThreadPage } from "@/components/shared-threads"
 import { InsightsView } from "@/components/insights"
 import { sharedThreadReturnHash } from "@/lib/thread-sharing"
+import { enqueueThreadUnreadWrite, notifyManualUnreadIntent, subscribeManualUnreadIntent } from "@/lib/thread-unread"
 import { RoutePerformance } from "@/components/route-performance"
 import { SqlPerformance } from "@/components/sql-performance"
 import { WorkerAudit } from "@/components/worker-audit"
@@ -1585,36 +1586,53 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
   })
   const suppressAutoReadRef = useRef(false)
   const autoReadInFlightRef = useRef(false)
-  const prevUnreadRef = useRef(false)
+  const applyUnreadResult = useCallback((updated: Thread) => {
+    setCurrent(updated)
+    client.setQueriesData({ queryKey: ["thread", threadId] }, updated)
+    void client.invalidateQueries({ queryKey: ["threads"] })
+    void client.invalidateQueries({ queryKey: ["thread", threadId] })
+  }, [client, threadId])
   const setUnread = useMutation({
-    mutationFn: (unread: boolean) => api<Thread>(sdk, `/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify({ unread }) }),
+    mutationFn: async (unread: boolean) => {
+      notifyManualUnreadIntent(threadId, unread)
+      await client.cancelQueries({ queryKey: ["thread", threadId] })
+      return enqueueThreadUnreadWrite(threadId, () => api<Thread>(
+        sdk,
+        `/api/threads/${encodeURIComponent(threadId)}`,
+        { method: "PATCH", body: JSON.stringify({ unread }) },
+      ))
+    },
+    onSuccess: applyUnreadResult,
+  })
+  useEffect(() => subscribeManualUnreadIntent(threadId, (unread) => {
+    suppressAutoReadRef.current = unread
+  }), [threadId])
+  useEffect(() => {
+    if (current?.status === "running") {
+      suppressAutoReadRef.current = false
+    }
+  }, [current?.status])
+  const autoMarkRead = useMutation({
+    mutationFn: () => enqueueThreadUnreadWrite(threadId, async () => {
+      if (suppressAutoReadRef.current) return null
+      return api<Thread>(sdk, `/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify({ unread: false }) })
+    }),
     onSuccess: (updated) => {
-      setCurrent(updated)
-      client.setQueryData(["thread", threadId], updated)
-      void client.invalidateQueries({ queryKey: ["threads"] })
-      void client.invalidateQueries({ queryKey: ["thread", threadId] })
+      if (updated && !suppressAutoReadRef.current) applyUnreadResult(updated)
     },
     onSettled: () => {
       autoReadInFlightRef.current = false
     },
   })
-  const setUnreadMutateRef = useRef(setUnread.mutate)
-  setUnreadMutateRef.current = setUnread.mutate
-  useEffect(() => {
-    const isUnread = Boolean(current?.unread)
-    if (prevUnreadRef.current && !isUnread) {
-      suppressAutoReadRef.current = false
-      autoReadInFlightRef.current = false
-    }
-    prevUnreadRef.current = isUnread
-  }, [current?.unread])
+  const autoMarkReadMutateRef = useRef(autoMarkRead.mutate)
+  autoMarkReadMutateRef.current = autoMarkRead.mutate
   useEffect(() => {
     if (!current || current.id !== threadId || !current.unread) return
     const tryMarkRead = () => {
       if (suppressAutoReadRef.current || autoReadInFlightRef.current) return
       if (document.visibilityState !== "visible" || !document.hasFocus()) return
       autoReadInFlightRef.current = true
-      setUnreadMutateRef.current(false)
+      autoMarkReadMutateRef.current()
     }
     tryMarkRead()
     document.addEventListener("visibilitychange", tryMarkRead)
@@ -1654,11 +1672,12 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
           </Link>
           : undefined}
         headerActions={<>
-          {isRootThread && !archived && <Button variant="ghost" size="icon-sm" aria-label={unreadAction.label} title={unreadAction.label} disabled={setUnread.isPending} onClick={() => {
-            suppressAutoReadRef.current = unreadAction.next
-            autoReadInFlightRef.current = false
-            setUnread.mutate(unreadAction.next)
-          }}>{setUnread.isPending ? <Spinner /> : unreadAction.icon}</Button>}
+          {isRootThread && !archived && <Button variant="ghost" size="icon-sm" className="relative" aria-label={unreadAction.label} title={unreadAction.label} disabled={setUnread.isPending} onClick={() => setUnread.mutate(unreadAction.next)}>
+            {setUnread.isPending ? <Spinner /> : <>
+              {unreadAction.icon}
+              {current?.unread && <span data-slot="header-unread-dot" className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-red-500" />}
+            </>}
+          </Button>}
           <ThreadSharingButton userId={userId} sessionId={sdk.session.getState().sessionId} threadId={threadId} language={language} request={(path, init) => api(sdk, path, init)} />
           <Button variant="ghost" size="icon-sm" aria-label={archiveAction.label} title={archiveAction.label} disabled={setArchived.isPending || current === null} onClick={() => setArchived.mutate(archiveAction.next)}>{setArchived.isPending ? <Spinner /> : archiveAction.icon}</Button>
           <Button variant="ghost" size="icon-sm" aria-label={t("delete")} onClick={() => setDeleteOpen(true)}><Trash2Icon /></Button>

@@ -1,3 +1,4 @@
+import { MailIcon, MailOpenIcon } from "lucide-react"
 import { StrictMode, useCallback, useMemo, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { HashRouter, useSearchParams } from "react-router-dom"
@@ -70,11 +71,17 @@ const paged = new URLSearchParams(window.location.search).has("paged")
 function Fixture() {
   const [language, setLanguage] = useState<"zh" | "en">("zh")
   const [created, setCreated] = useState(0)
+  const [activeThreads, setActiveThreads] = useState(threads)
+  const [blockedThreads, setBlockedThreads] = useState(blockedSeed)
   const [archived, setArchived] = useState(archivedSeed)
   const [restored, setRestored] = useState("")
   const [shares, setShares] = useState(sharedSeed)
   const [hiddenShares, setHidden] = useState<string[]>([])
   const [toggled, setToggled] = useState("")
+  const setThreadUnread = useCallback((threadId: string, unread: boolean) => {
+    setActiveThreads((items) => items.map((item) => item.id === threadId ? { ...item, unread } : item))
+    setBlockedThreads((items) => items.map((item) => item.id === threadId ? { ...item, unread } : item))
+  }, [])
   // The filter selection lives in the URL, exactly like the app shell.
   const [searchParams, setSearchParams] = useSearchParams()
   const filters = useMemo(() => parseThreadListFilters(searchParams), [searchParams])
@@ -87,8 +94,8 @@ function Fixture() {
   const blockedView = filters.view === "blocked"
   const unreadView = filters.view === "unread"
   const sharedView = filters.view === "shared"
-  const all = archivedView ? archived : blockedView ? blockedSeed : unreadView ? [...threads, ...blockedSeed] : paged ? [...threads, ...olderSeed] : threads
-  const unreadCount = [...threads, ...blockedSeed].filter((thread) => thread.unread).length
+  const all = archivedView ? archived : blockedView ? blockedThreads : unreadView ? [...activeThreads, ...blockedThreads] : paged ? [...activeThreads, ...olderSeed] : activeThreads
+  const unreadCount = [...activeThreads, ...blockedThreads].filter((thread) => thread.unread).length
   const matches = all.filter((thread) => fixtureMatches(thread, filters))
   const visible = archivedView ? matches : matches.slice(0, pageSize * pagesLoaded)
   const pagination = { hasMore: !archivedView && visible.length < matches.length, loadingMore: false, onLoadMore: () => setPagesLoaded((count) => count + 1) }
@@ -116,7 +123,12 @@ function Fixture() {
       to: `/threads/${thread.id}`,
       action: archivedView
         ? { label: "restore", icon: null, pending: false, run: () => { setArchived((items) => items.filter((item) => item.id !== thread.id)); setRestored(thread.id) } }
-        : undefined,
+        : {
+          label: thread.unread ? "markRead" : "markUnread",
+          icon: thread.unread ? <MailOpenIcon aria-hidden="true" /> : <MailIcon aria-hidden="true" />,
+          pending: false,
+          run: () => setThreadUnread(thread.id, !thread.unread),
+        },
     }))
   return <main className="flex h-svh flex-col bg-background text-foreground">
     <header className="flex shrink-0 items-center gap-3 border-b p-3">
@@ -136,7 +148,7 @@ function Fixture() {
       onFiltersChange={setFilters}
       pagination={sharedView ? { hasMore: false, loadingMore: false, onLoadMore: () => undefined } : pagination}
       onCreate={() => setCreated((value) => value + 1)}
-      blockedThreads={blockedSeed.length}
+      blockedThreads={blockedThreads.length}
       unreadThreads={unreadCount}
       hiddenShares={sharedView ? { active: filters.hidden, onToggle: () => setFilters({ ...filters, hidden: !filters.hidden }) } : undefined}
     />
