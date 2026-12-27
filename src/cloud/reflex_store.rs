@@ -200,6 +200,28 @@ impl UserReflexStore {
         Ok((pack, compiled, shadow_rates))
     }
 
+    /// Deterministic fingerprint of everything in `UserReflexStore` that affects
+    /// online session evaluation (`pack_hash`, rule stages, and per-rule shadow
+    /// rates). Trainer-only metadata (`last_run_at`, `uncovered_pain_points`,
+    /// watermarks) is intentionally excluded so metadata refreshes never evict
+    /// live `AsyncReflexWorker` sessions.
+    pub(super) fn runtime_policy_fingerprint(&self) -> Result<String, ::reflex::pack::PackError> {
+        let (_pack, compiled, _rates) = self.compile_active()?;
+        let mut entries: Vec<(&str, RuleStage, u64)> = self
+            .rules
+            .iter()
+            .map(|r| {
+                (
+                    r.rule.id.as_str(),
+                    r.stage,
+                    r.shadow_rate.clamp(0.0, 1.0).to_bits(),
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        Ok(format!("{}|{entries:?}", compiled.pack_hash))
+    }
+
     pub(super) fn stage_counts(&self) -> (usize, usize, usize, usize) {
         let mut active = 0usize;
         let mut candidate = 0usize;
