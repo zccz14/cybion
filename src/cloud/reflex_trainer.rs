@@ -11,9 +11,18 @@
 //!    replay gating (`verify_candidate_rule`), and hot-reloads passing candidates
 //!    into `ReflexHub` at 50% Shadow RCT.
 
+use super::reflex_audit_rollup::{
+    ThreadAuditSummary, aggregate_cached_audit_summaries, evaluate_thread_audit_summary,
+};
 use super::reflex_runtime::{
-    AUDIT_MAX_THREADS, AuditTape, RuleClusterCounts, audit_tapes_root_clustered, build_audit_tape,
-    build_thread_tape, thread_has_reflex_feedback,
+    AUDIT_MAX_THREADS, RuleClusterCounts, build_audit_tape, build_thread_tape,
+    thread_has_reflex_feedback,
+};
+#[cfg(test)]
+use super::reflex_runtime::{AuditTape, audit_tapes_root_clustered};
+use super::reflex_scan_cache::{
+    ThreadMineSummary, ThreadScanEntry, WindowThreadWatermark, aggregate_cached_mine_summaries,
+    evaluate_thread_mine_summary, list_window_thread_watermarks, query_max_history_record_id,
 };
 use super::reflex_store::{
     CANDIDATE_SHADOW_RATE, CandidateReplaySummary, MAX_PAIN_POINT_SNAPSHOTS, ManagedReflexRule,
@@ -21,9 +30,9 @@ use super::reflex_store::{
 };
 use super::*;
 use ::reflex::audit::{AuditConfig, AuditReport, RuleVerdict};
-use ::reflex::mine::{
-    CandidateGate, MineConfig, PainPointCluster, mine_tapes, verify_candidate_rule,
-};
+#[cfg(test)]
+use ::reflex::mine::mine_tapes;
+use ::reflex::mine::{CandidateGate, MineConfig, PainPointCluster, verify_candidate_rule};
 use ::reflex::pack::{CompiledPack, Condition, ReflexPack, ReflexRule};
 use ::reflex::protocol::{Event, PROTOCOL_VERSION};
 use std::collections::HashSet;
@@ -71,6 +80,8 @@ Hard rules:
 - Keep `prompt` concrete, concise, and focused on breaking the repeat loop.
 - Return ONLY the single JSON object.";
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) struct UserTrainingInputs {
     pub(super) audit_tapes: Vec<AuditTape>,
     pub(super) mining_tapes: Vec<Vec<Event>>,
@@ -85,6 +96,9 @@ pub(super) struct TrainingCycleSummary {
     pub(super) learned: usize,
     pub(super) rejected_by_gate: usize,
     pub(super) uncovered_clusters: usize,
+    pub(super) short_circuited: bool,
+    pub(super) audit_threads_scanned: usize,
+    pub(super) mine_threads_scanned: usize,
 }
 
 pub(super) async fn supervise(state: AppState) {
@@ -135,62 +149,321 @@ async fn train_user_once(
     user_id: &str,
     db_path: &Path,
 ) -> Result<TrainingCycleSummary, ApiError> {
-    let now_ts = now();
+    train_user_once_at(state, user_id, db_path, now(), false).await
+}
+
+pub(super) async fn train_user_once_at(
+    state: &AppState,
+    user_id: &str,
+    db_path: &Path,
+    now_ts: i64,
+    bypass_interval: bool,
+) -> Result<TrainingCycleSummary, ApiError> {
     let mut store = state.reflex.user_store(user_id);
-    if let Some(last_run) = store.trainer.last_run_at
+    if !bypass_interval
+        && let Some(last_run) = store.trainer.last_run_at
         && now_ts.saturating_sub(last_run) < MIN_USER_CYCLE_INTERVAL_SECS
     {
         return Ok(TrainingCycleSummary::default());
     }
 
-    let inputs = collect_training_inputs_chunked(state, db_path, now_ts).await?;
+    let (_, active_compiled, _) = store
+        .compile_active()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let policy_before = store
+        .runtime_policy_fingerprint()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
 
-    if inputs.audit_tapes.is_empty() && inputs.mining_tapes.is_empty() {
-        store.trainer.last_run_at = Some(now_ts);
-        return Ok(TrainingCycleSummary::default());
+    // O(1) user-level watermark check: if no new history records arrived since
+    // the last completed patrol and the active rule pack hash is unchanged,
+    // short-circuit immediately with zero tape reads and zero session evictions.
+    let max_history_id = state
+        .user_databases
+        .run(db_path, false, |connection| {
+            query_max_history_record_id(connection)
+        })
+        .await?;
+    let mut scan_cache = state.reflex.take_or_load_scan_cache(user_id);
+    if scan_cache.can_short_circuit_trainer(&active_compiled.pack_hash, max_history_id) {
+        return Ok(TrainingCycleSummary {
+            short_circuited: true,
+            ..Default::default()
+        });
     }
 
-    let upstream = inputs.upstream.clone();
-    let model = inputs.model.clone();
-    let state_ref = state.clone();
-    let default_shadow = state.reflex.default_shadow_rate();
+    let plan = state
+        .user_databases
+        .run(db_path, false, move |connection| {
+            prepare_incremental_scan_plan(connection, now_ts)
+        })
+        .await?;
 
-    let (summary, changed) = run_training_cycle_with_audit_and_mining_tapes(
-        &mut store,
-        &inputs.audit_tapes,
-        &inputs.mining_tapes,
-        default_shadow,
-        now_ts,
-        &AuditConfig::default(),
-        &MineConfig::default(),
-        |cluster, existing_ids| {
-            let state_clone = state_ref.clone();
-            let upstream_clone = upstream.clone();
-            let model_clone = model.clone();
-            let cluster_owned = cluster.clone();
-            let existing_owned = existing_ids.to_vec();
-            async move {
-                let (Some(up), Some(mdl)) = (upstream_clone, model_clone) else {
-                    return Err("no configured upstream/model for candidate synthesis".to_owned());
-                };
-                synthesize_candidate_via_llm(
-                    &state_clone,
-                    &up,
-                    &mdl,
-                    &cluster_owned,
-                    &existing_owned,
-                )
-                .await
+    scan_cache.reset_if_pack_mismatch(&active_compiled.pack_hash);
+
+    let audit_cfg = AuditConfig::default();
+    let mine_cfg = MineConfig::default();
+    let mut summary = TrainingCycleSummary::default();
+    let mut window_thread_ids = Vec::with_capacity(plan.watermarks.len());
+
+    for wm in &plan.watermarks {
+        window_thread_ids.push(wm.thread_id.clone());
+        let (needs_audit, needs_mine) = match scan_cache.threads.get(&wm.thread_id) {
+            Some(entry) => (
+                entry.audit_scanned_record_id != Some(wm.max_record_id) || entry.audit.is_none(),
+                entry.mine_scanned_record_id != Some(wm.max_record_id) || entry.mine.is_none(),
+            ),
+            None => (true, true),
+        };
+
+        if !needs_audit && !needs_mine {
+            if let Some(entry) = scan_cache.threads.get_mut(&wm.thread_id) {
+                if entry.title != wm.title {
+                    entry.title = wm.title.clone();
+                    if let Some(audit) = entry.audit.as_mut() {
+                        for ev in &mut audit.recent_events {
+                            ev.thread_title = wm.title.clone();
+                        }
+                    }
+                }
+                entry.updated_at = wm.updated_at;
             }
-        },
-    )
-    .await?;
+            continue;
+        }
 
-    if changed || store.trainer.last_run_at.is_some() {
+        let tid = wm.thread_id.clone();
+        let title = wm.title.clone();
+        let compiled_for_thread = active_compiled.clone();
+        let (audit_opt, mine_opt) = state
+            .user_databases
+            .run(db_path, false, move |connection| {
+                scan_thread_incremental(
+                    connection,
+                    &tid,
+                    &title,
+                    &compiled_for_thread,
+                    &audit_cfg,
+                    &mine_cfg,
+                    needs_audit,
+                    needs_mine,
+                )
+            })
+            .await?;
+
+        let entry = scan_cache
+            .threads
+            .entry(wm.thread_id.clone())
+            .or_insert_with(|| ThreadScanEntry {
+                thread_id: wm.thread_id.clone(),
+                title: wm.title.clone(),
+                updated_at: wm.updated_at,
+                audit_scanned_record_id: None,
+                mine_scanned_record_id: None,
+                audit: None,
+                mine: None,
+            });
+        entry.title = wm.title.clone();
+        entry.updated_at = wm.updated_at;
+        if let Some(audit_summary) = audit_opt {
+            entry.audit_scanned_record_id = Some(wm.max_record_id);
+            entry.audit = Some(audit_summary);
+            summary.audit_threads_scanned += 1;
+        }
+        if let Some(mine_summary) = mine_opt {
+            entry.mine_scanned_record_id = Some(wm.max_record_id);
+            entry.mine = Some(mine_summary);
+            summary.mine_threads_scanned += 1;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    state
+        .reflex
+        .record_scan_counts(summary.audit_threads_scanned, summary.mine_threads_scanned);
+
+    let default_shadow = state.reflex.default_shadow_rate();
+    let mut changed = false;
+
+    if !window_thread_ids.is_empty() {
+        // 1. Apply Shadow Holdout RCT promotion and pruning verdicts using cached
+        //    per-thread summaries (exact equivalence with full replay).
+        let audit_summaries = scan_cache.audit_summaries_for(&window_thread_ids);
+        let (audit, rule_clusters) =
+            aggregate_cached_audit_summaries(&active_compiled, &audit_summaries, &audit_cfg);
+        let (promoted, pruned) = apply_rct_verdicts(
+            &mut store,
+            &audit,
+            &rule_clusters,
+            audit_cfg.min_samples,
+            default_shadow,
+            now_ts,
+        );
+        summary.promoted = promoted;
+        summary.pruned = pruned;
+        if promoted > 0 || pruned > 0 {
+            changed = true;
+        }
+
+        // 2. Mine uncovered repeating pain points against the post-verdict active pack.
+        let (_, post_verdict_compiled, _) = store
+            .compile_active()
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        if post_verdict_compiled.pack_hash != active_compiled.pack_hash {
+            scan_cache.reset_if_pack_mismatch(&post_verdict_compiled.pack_hash);
+            for wm in &plan.watermarks {
+                let tid = wm.thread_id.clone();
+                let title = wm.title.clone();
+                let compiled_for_thread = post_verdict_compiled.clone();
+                let (audit_opt, mine_opt) = state
+                    .user_databases
+                    .run(db_path, false, move |connection| {
+                        scan_thread_incremental(
+                            connection,
+                            &tid,
+                            &title,
+                            &compiled_for_thread,
+                            &audit_cfg,
+                            &mine_cfg,
+                            true,
+                            true,
+                        )
+                    })
+                    .await?;
+                scan_cache.threads.insert(
+                    wm.thread_id.clone(),
+                    ThreadScanEntry {
+                        thread_id: wm.thread_id.clone(),
+                        title: wm.title.clone(),
+                        updated_at: wm.updated_at,
+                        audit_scanned_record_id: Some(wm.max_record_id),
+                        mine_scanned_record_id: Some(wm.max_record_id),
+                        audit: audit_opt,
+                        mine: mine_opt,
+                    },
+                );
+                summary.audit_threads_scanned += 1;
+                summary.mine_threads_scanned += 1;
+                tokio::task::yield_now().await;
+            }
+            state
+                .reflex
+                .record_scan_counts(plan.watermarks.len(), plan.watermarks.len());
+        }
+
+        let mine_summaries = scan_cache.mine_summaries_for(&window_thread_ids);
+        let mined =
+            aggregate_cached_mine_summaries(&post_verdict_compiled, &mine_summaries, &mine_cfg);
+        summary.uncovered_clusters = mined.clusters.len();
+
+        let next_snapshots: Vec<PainPointSnapshot> = mined
+            .clusters
+            .iter()
+            .take(MAX_PAIN_POINT_SNAPSHOTS)
+            .map(PainPointSnapshot::from)
+            .collect();
+        if serde_json::to_string(&store.trainer.uncovered_pain_points).ok()
+            != serde_json::to_string(&next_snapshots).ok()
+        {
+            store.trainer.uncovered_pain_points = next_snapshots;
+            changed = true;
+        }
+
+        // 3. Determine whether any training trigger fired and lazily load raw
+        //    tapes ONLY when candidate synthesis actually needs offline replay gating.
+        let selected = select_clusters_to_synthesize(&mut store, &mined.clusters, pruned, now_ts);
+        if !selected.is_empty() {
+            store.trainer.last_consolidate_at = Some(now_ts);
+            store.trainer.last_error = None;
+            changed = true;
+
+            let mut lazy_mining_tapes: Option<Vec<Vec<Event>>> = None;
+            for cluster in selected {
+                let existing_ids: Vec<String> =
+                    store.rules.iter().map(|r| r.rule.id.clone()).collect();
+                let synth_res = match (plan.upstream.as_ref(), plan.model.as_deref()) {
+                    (Some(up), Some(mdl)) => {
+                        synthesize_candidate_via_llm(state, up, mdl, &cluster, &existing_ids).await
+                    }
+                    _ => Err("no configured upstream/model for candidate synthesis".to_owned()),
+                };
+                match synth_res {
+                    Ok(candidate) => {
+                        store.trainer.synthesis_timestamps.push(now_ts);
+                        prune_old_timestamps(&mut store.trainer.synthesis_timestamps, now_ts);
+                        let tapes = if let Some(existing) = lazy_mining_tapes.as_ref() {
+                            existing
+                        } else {
+                            let loaded =
+                                load_mining_tapes_chunked(state, db_path, &window_thread_ids)
+                                    .await?;
+                            lazy_mining_tapes.insert(loaded)
+                        };
+                        let (_, current_compiled, _) = store
+                            .compile_active()
+                            .map_err(|err| ApiError::internal(err.to_string()))?;
+                        if admit_candidate_through_gate(
+                            &mut store,
+                            &current_compiled,
+                            candidate,
+                            &cluster,
+                            tapes,
+                            now_ts,
+                        ) {
+                            summary.learned += 1;
+                        } else {
+                            summary.rejected_by_gate += 1;
+                        }
+                    }
+                    Err(err) => {
+                        store.trainer.last_error = Some(err);
+                        break;
+                    }
+                }
+            }
+        } else if store
+            .trainer
+            .last_consolidate_at
+            .map(|ts| now_ts.saturating_sub(ts) >= CONSOLIDATE_INTERVAL_SECS)
+            .unwrap_or(true)
+        {
+            store.trainer.last_consolidate_at = Some(now_ts);
+            changed = true;
+        }
+    }
+
+    store.trainer.last_run_at = Some(now_ts);
+
+    let (_, final_compiled, _) = store
+        .compile_active()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let policy_after = store
+        .runtime_policy_fingerprint()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let policy_changed = policy_after != policy_before;
+
+    if scan_cache.pack_hash == final_compiled.pack_hash {
+        scan_cache.last_trainer_history_id = Some(max_history_id);
+        scan_cache.prune_older_than(now_ts);
+    } else {
+        scan_cache.reset_if_pack_mismatch(&final_compiled.pack_hash);
+    }
+    state.reflex.store_scan_cache(user_id, scan_cache, true)?;
+
+    if policy_changed {
         save_user_store_atomic(state.data_dir.as_path(), user_id, &store)?;
         state
             .reflex
             .reload_user_store(user_id, store)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    } else if changed {
+        save_user_store_atomic(state.data_dir.as_path(), user_id, &store)?;
+        state
+            .reflex
+            .update_user_store_metadata(user_id, store)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    } else {
+        state
+            .reflex
+            .update_user_store_metadata(user_id, store)
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
 
@@ -209,12 +482,90 @@ async fn train_user_once(
     Ok(summary)
 }
 
+struct IncrementalScanPlan {
+    watermarks: Vec<WindowThreadWatermark>,
+    upstream: Option<upstreams::Upstream>,
+    model: Option<String>,
+}
+
+fn prepare_incremental_scan_plan(
+    connection: &Connection,
+    now_ts: i64,
+) -> Result<IncrementalScanPlan, ApiError> {
+    let cutoff = now_ts.saturating_sub(TRAIN_WINDOW_SECS);
+    let watermarks = list_window_thread_watermarks(connection, cutoff, AUDIT_MAX_THREADS)?;
+    let upstream = upstreams::account(connection)?;
+    let model = resolve_training_model(connection)?;
+    Ok(IncrementalScanPlan {
+        watermarks,
+        upstream,
+        model,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_thread_incremental(
+    connection: &Connection,
+    thread_id: &str,
+    title: &str,
+    compiled: &CompiledPack,
+    audit_cfg: &AuditConfig,
+    mine_cfg: &MineConfig,
+    needs_audit: bool,
+    needs_mine: bool,
+) -> Result<(Option<ThreadAuditSummary>, Option<ThreadMineSummary>), ApiError> {
+    let audit_summary = if needs_audit {
+        let summary = if thread_has_reflex_feedback(connection, thread_id)? {
+            let (tape, recent) = build_audit_tape(connection, thread_id, title)?;
+            evaluate_thread_audit_summary(compiled, &tape, recent, audit_cfg)?
+        } else {
+            ThreadAuditSummary::default()
+        };
+        Some(summary)
+    } else {
+        None
+    };
+
+    let mine_summary = if needs_mine {
+        let tape = build_thread_tape(connection, thread_id)?;
+        Some(evaluate_thread_mine_summary(compiled, &tape, mine_cfg)?)
+    } else {
+        None
+    };
+
+    Ok((audit_summary, mine_summary))
+}
+
+async fn load_mining_tapes_chunked(
+    state: &AppState,
+    db_path: &Path,
+    thread_ids: &[String],
+) -> Result<Vec<Vec<Event>>, ApiError> {
+    let mut mining_tapes = Vec::with_capacity(thread_ids.len());
+    for tid in thread_ids {
+        let tid_owned = tid.clone();
+        let tape = state
+            .user_databases
+            .run(db_path, false, move |connection| {
+                build_thread_tape(connection, &tid_owned)
+            })
+            .await?;
+        if !tape.is_empty() {
+            mining_tapes.push(tape);
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(mining_tapes)
+}
+
+#[cfg(test)]
 struct TrainingScanPlan {
     candidates: Vec<(String, String, bool)>,
     upstream: Option<upstreams::Upstream>,
     model: Option<String>,
 }
 
+#[cfg(test)]
 fn prepare_training_scan_plan(
     connection: &Connection,
     now_ts: i64,
@@ -244,6 +595,7 @@ fn prepare_training_scan_plan(
     })
 }
 
+#[cfg(test)]
 fn collect_thread_training_tapes(
     connection: &Connection,
     thread_id: &str,
@@ -259,44 +611,6 @@ fn collect_thread_training_tapes(
     let mining_tape = build_thread_tape(connection, thread_id)?;
     let mining_tape = (!mining_tape.is_empty()).then_some(mining_tape);
     Ok((audit_tape, mining_tape))
-}
-
-async fn collect_training_inputs_chunked(
-    state: &AppState,
-    db_path: &Path,
-    now_ts: i64,
-) -> Result<UserTrainingInputs, ApiError> {
-    let plan = state
-        .user_databases
-        .run(db_path, false, move |connection| {
-            prepare_training_scan_plan(connection, now_ts)
-        })
-        .await?;
-
-    let mut audit_tapes = Vec::new();
-    let mut mining_tapes = Vec::with_capacity(plan.candidates.len());
-    for (thread_id, title, has_feedback) in plan.candidates {
-        let (audit_tape, mining_tape) = state
-            .user_databases
-            .run(db_path, false, move |connection| {
-                collect_thread_training_tapes(connection, &thread_id, &title, has_feedback)
-            })
-            .await?;
-        if let Some(tape) = audit_tape {
-            audit_tapes.push(tape);
-        }
-        if let Some(tape) = mining_tape {
-            mining_tapes.push(tape);
-        }
-        tokio::task::yield_now().await;
-    }
-
-    Ok(UserTrainingInputs {
-        audit_tapes,
-        mining_tapes,
-        upstream: plan.upstream,
-        model: plan.model,
-    })
 }
 
 #[cfg(test)]
@@ -386,6 +700,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_training_cycle_with_audit_and_mining_tapes<F, Fut>(
     store: &mut UserReflexStore,

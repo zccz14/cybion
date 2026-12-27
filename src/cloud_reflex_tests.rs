@@ -3327,3 +3327,782 @@ fn upgrading_from_schema_78_and_79_creates_reflex_partial_index_and_runs_audit()
         hub.audit_user_db("u-upgrade", &connection, "30d").unwrap();
     }
 }
+
+#[tokio::test]
+async fn incremental_patrol_short_circuits_with_zero_thread_scans_when_no_new_records() {
+    let (_root, state) = super::tests::test_state();
+    let user = user_for_subject(&state, "reflex-watermark-user").unwrap();
+    let db_path = state
+        .data_dir
+        .join("users")
+        .join(format!("{}.sqlite3", user.id));
+    let t0 = now();
+
+    user_db(&state, &user, true, move |conn| {
+        conn.execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('th-wm-1','Watermark Thread','m','idle',0,?1,?1)",
+            [t0],
+        )?;
+        push_bash_call_and_result(
+            conn,
+            "th-wm-1",
+            "c1",
+            "curl https://api.github.com/repos/zccz14/cybion",
+            1,
+            "",
+            "HTTP/2 403 rate limit exceeded",
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let first =
+        super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 10, true)
+            .await
+            .unwrap();
+    assert!(!first.short_circuited);
+    assert_eq!(first.audit_threads_scanned, 1);
+    assert_eq!(first.mine_threads_scanned, 1);
+    let counts_after_first = state.reflex.scan_counts();
+    assert_eq!(counts_after_first, (1, 1));
+
+    // Second patrol with zero new history_records and unchanged pack_hash must short-circuit.
+    let second =
+        super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 1000, true)
+            .await
+            .unwrap();
+    assert!(second.short_circuited);
+    assert_eq!(second.audit_threads_scanned, 0);
+    assert_eq!(second.mine_threads_scanned, 0);
+    assert_eq!(state.reflex.scan_counts(), counts_after_first);
+
+    // Simulate process restart: a fresh ReflexHub reading the persisted scan cache
+    // from disk must also short-circuit with zero thread scans.
+    let mut restarted_state = state.clone();
+    restarted_state.reflex = Arc::new(super::reflex_runtime::ReflexHub::new(&state.data_dir));
+    let after_restart = super::reflex_trainer::train_user_once_at(
+        &restarted_state,
+        &user.id,
+        &db_path,
+        t0 + 2000,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(after_restart.short_circuited);
+    assert_eq!(after_restart.audit_threads_scanned, 0);
+    assert_eq!(after_restart.mine_threads_scanned, 0);
+    assert_eq!(restarted_state.reflex.scan_counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn settled_historical_threads_are_scanned_once_across_patrols_and_audit_requests() {
+    let (_root, state) = super::tests::test_state();
+    let user = user_for_subject(&state, "reflex-settled-once-user").unwrap();
+    let db_path = state
+        .data_dir
+        .join("users")
+        .join(format!("{}.sqlite3", user.id));
+    let t0 = now();
+
+    let runtime_pack_hash = state
+        .reflex
+        .user_store(&user.id)
+        .compile_active()
+        .unwrap()
+        .1
+        .pack_hash;
+
+    let hash_for_seed = runtime_pack_hash.clone();
+    user_db(&state, &user, true, move |conn| {
+        for (tid, title) in [("th-s1", "Settled One"), ("th-s2", "Settled Two")] {
+            conn.execute(
+                "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+                 VALUES(?1,?2,'m','idle',0,?3,?3)",
+                params![tid, title, t0],
+            )?;
+            push_bash_call_and_result(
+                conn,
+                tid,
+                "c1",
+                "curl https://api.github.com/repos/zccz14/cybion",
+                1,
+                "",
+                "api.github.com 403 rate limit",
+            );
+            push_record(
+                conn,
+                tid,
+                "activity",
+                json!({
+                    "type": "reflex_feedback",
+                    "hint_id": format!("h-{tid}"),
+                    "reflex_id": "github-403-use-gh",
+                    "status": "delivered",
+                    "based_on_seq": 3,
+                    "max_lag": 4,
+                    "current_seq": 3,
+                    "ack_seq": 4,
+                    "pack_id": "cybion-builtin-reflexes-v1",
+                    "pack_hash": hash_for_seed,
+                    "root_thread_id": tid,
+                    "experiment_arm": "treatment",
+                    "shadow_scope": "treatment",
+                    "prompt": "use gh api"
+                }),
+            );
+            push_bash_call_and_result(conn, tid, "c2", "gh api repos/zccz14/cybion", 0, "", "");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 1. /api/reflex/audit scans T1 and T2 once.
+    let reflex = Arc::clone(&state.reflex);
+    let uid = user.id.clone();
+    user_db(&state, &user, false, move |conn| {
+        let r30 = reflex.audit_user_db(&uid, conn, "30d")?;
+        assert_eq!(r30.audit.total_delivered, 2);
+        // Querying 7d and 24h (different response cache keys) must NOT rescan T1/T2.
+        let r7 = reflex.audit_user_db(&uid, conn, "7d")?;
+        assert_eq!(r7.audit.total_delivered, 2);
+        let r24 = reflex.audit_user_db(&uid, conn, "24h")?;
+        assert_eq!(r24.audit.total_delivered, 2);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.reflex.scan_counts(), (2, 0));
+
+    // 2. Trainer patrol reuses T1/T2 audit summaries (0 audit scans) and mines T1/T2 once.
+    let p1 = super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 10, true)
+        .await
+        .unwrap();
+    assert!(!p1.short_circuited);
+    assert_eq!(p1.audit_threads_scanned, 0);
+    assert_eq!(p1.mine_threads_scanned, 2);
+    assert_eq!(state.reflex.scan_counts(), (2, 2));
+
+    // 3. Add a brand-new thread T3; T1 and T2 stay untouched.
+    let hash_for_t3 = runtime_pack_hash.clone();
+    user_db(&state, &user, true, move |conn| {
+        conn.execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('th-s3','New Thread','m','idle',0,?1,?1)",
+            [t0 + 20],
+        )?;
+        push_bash_call_and_result(
+            conn,
+            "th-s3",
+            "c1",
+            "curl https://api.github.com/repos/zccz14/cybion",
+            1,
+            "",
+            "api.github.com 403 rate limit",
+        );
+        push_record(
+            conn,
+            "th-s3",
+            "activity",
+            json!({
+                "type": "reflex_feedback",
+                "hint_id": "h-th-s3",
+                "reflex_id": "github-403-use-gh",
+                "status": "shadow_withheld",
+                "based_on_seq": 3,
+                "max_lag": 4,
+                "current_seq": 3,
+                "ack_seq": 4,
+                "pack_id": "cybion-builtin-reflexes-v1",
+                "pack_hash": hash_for_t3,
+                "root_thread_id": "th-s3",
+                "experiment_arm": "shadow_control",
+                "shadow_scope": "root_control",
+                "prompt": "use gh api"
+            }),
+        );
+        push_bash_call_and_result(conn, "th-s3", "c2", "gh api repos/zccz14/cybion", 0, "", "");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Patrol scans ONLY T3 (1 audit, 1 mine) — never T1 or T2.
+    let p2 = super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 30, true)
+        .await
+        .unwrap();
+    assert!(!p2.short_circuited);
+    assert_eq!(p2.audit_threads_scanned, 1);
+    assert_eq!(p2.mine_threads_scanned, 1);
+    assert_eq!(state.reflex.scan_counts(), (3, 3));
+
+    // /api/reflex/audit now sees all 3 threads with ZERO additional thread scans.
+    let reflex = Arc::clone(&state.reflex);
+    let uid = user.id.clone();
+    user_db(&state, &user, false, move |conn| {
+        let r = reflex.audit_user_db(&uid, conn, "30d")?;
+        assert_eq!(r.audit.total_delivered, 2);
+        assert_eq!(r.audit.total_shadow_withheld, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.reflex.scan_counts(), (3, 3));
+
+    // 4. Append a new record to T2 only; next patrol scans ONLY T2 (1 audit, 1 mine).
+    user_db(&state, &user, true, move |conn| {
+        push_bash_call_and_result(conn, "th-s2", "c3", "echo ok", 0, "", "");
+        conn.execute(
+            "UPDATE threads SET updated_at=?1 WHERE id='th-s2'",
+            [t0 + 40],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let p3 = super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 50, true)
+        .await
+        .unwrap();
+    assert!(!p3.short_circuited);
+    assert_eq!(p3.audit_threads_scanned, 1);
+    assert_eq!(p3.mine_threads_scanned, 1);
+    assert_eq!(state.reflex.scan_counts(), (4, 4));
+}
+
+#[test]
+fn incremental_audit_and_mining_match_full_replay_identically() {
+    let conn = reflex_connection();
+    let pack = super::reflex_runtime::builtin_pack();
+    let compiled = pack.compile().unwrap();
+    let pack_hash = compiled.pack_hash.clone();
+    let t0 = now();
+
+    // Helper to insert a thread.
+    let insert_thread = |id: &str, parent: Option<&str>, updated_at: i64| {
+        conn.execute(
+            "INSERT INTO threads(id,parent_thread_id,title,model,status,blocked,created_at,updated_at)
+             VALUES(?1,?2,?3,'m','idle',0,?4,?4)",
+            params![id, parent, format!("Thread {id}"), updated_at],
+        )
+        .unwrap();
+    };
+
+    // Root A + child A1: child fires earlier than parent (root-first-exposure test),
+    // and parent has a candidate_within_treatment shadow + dropped_stale.
+    insert_thread("root-a", None, t0);
+    insert_thread("child-a1", Some("root-a"), t0 + 1);
+    push_bash_call_and_result(
+        &conn,
+        "child-a1",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "child-a1",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-child-a1",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-a",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "prompt": "use gh"
+        }),
+    );
+    push_bash_call_and_result(&conn, "child-a1", "c2", "gh api user", 0, "", "");
+
+    push_bash_call_and_result(
+        &conn,
+        "root-a",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "root-a",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-a-later",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-a",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "prompt": "use gh"
+        }),
+    );
+    push_record(
+        &conn,
+        "root-a",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-a-cwt",
+            "reflex_id": "github-403-use-gh",
+            "status": "shadow_withheld",
+            "based_on_seq": 5,
+            "max_lag": 4,
+            "current_seq": 5,
+            "ack_seq": 6,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-a",
+            "experiment_arm": "treatment",
+            "shadow_scope": "candidate_within_treatment",
+            "prompt": "use gh"
+        }),
+    );
+    push_record(
+        &conn,
+        "root-a",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-a-stale",
+            "reflex_id": "github-403-use-gh",
+            "status": "dropped_stale",
+            "based_on_seq": 1,
+            "max_lag": 4,
+            "current_seq": 10,
+            "ack_seq": 11,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-a",
+            "experiment_arm": "treatment",
+            "shadow_scope": "stale",
+            "prompt": "use gh"
+        }),
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-a",
+        "c2",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+
+    // Root B: truncated exposure (no events after feedback).
+    insert_thread("root-b", None, t0 + 2);
+    push_bash_call_and_result(
+        &conn,
+        "root-b",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "root-b",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-b",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-b",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "prompt": "use gh"
+        }),
+    );
+
+    // Root C: delayed_relapse (10 clean events > lookahead 8, then re-match).
+    insert_thread("root-c", None, t0 + 3);
+    push_bash_call_and_result(
+        &conn,
+        "root-c",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "root-c",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-c",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-c",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "prompt": "use gh"
+        }),
+    );
+    for i in 0..5 {
+        push_bash_call_and_result(&conn, "root-c", &format!("ok-{i}"), "echo ok", 0, "", "");
+    }
+    push_bash_call_and_result(
+        &conn,
+        "root-c",
+        "relapse",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+
+    // Root D: backfire (2+ non-matching post errors) + shadow_control in Root E + stale pack_hash in Root F.
+    insert_thread("root-d", None, t0 + 4);
+    push_bash_call_and_result(
+        &conn,
+        "root-d",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "root-d",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-d",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-d",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "prompt": "use gh"
+        }),
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-d",
+        "e1",
+        "cargo check",
+        1,
+        "",
+        "custom error alpha",
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-d",
+        "e2",
+        "cargo check",
+        1,
+        "",
+        "custom error alpha",
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-d",
+        "e3",
+        "cargo check",
+        1,
+        "",
+        "custom error alpha",
+    );
+
+    insert_thread("root-e", None, t0 + 5);
+    push_bash_call_and_result(
+        &conn,
+        "root-e",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "root-e",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-e",
+            "reflex_id": "github-403-use-gh",
+            "status": "shadow_withheld",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": pack_hash,
+            "root_thread_id": "root-e",
+            "experiment_arm": "shadow_control",
+            "shadow_scope": "root_control",
+            "prompt": "use gh"
+        }),
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-e",
+        "e1",
+        "cargo check",
+        1,
+        "",
+        "custom error alpha",
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-e",
+        "e2",
+        "cargo check",
+        1,
+        "",
+        "custom error alpha",
+    );
+    push_bash_call_and_result(
+        &conn,
+        "root-e",
+        "e3",
+        "cargo check",
+        1,
+        "",
+        "custom error alpha",
+    );
+
+    insert_thread("root-f-stale", None, t0 + 6);
+    push_bash_call_and_result(
+        &conn,
+        "root-f-stale",
+        "c1",
+        "curl api.github.com",
+        1,
+        "",
+        "api.github.com 403 rate limit",
+    );
+    push_record(
+        &conn,
+        "root-f-stale",
+        "activity",
+        json!({
+            "type": "reflex_feedback",
+            "hint_id": "h-root-f",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 3,
+            "max_lag": 4,
+            "current_seq": 3,
+            "ack_seq": 4,
+            "pack_id": pack.pack_id,
+            "pack_hash": "stale-old-pack-hash",
+            "root_thread_id": "root-f-stale",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "prompt": "use gh"
+        }),
+    );
+
+    let cutoff = t0.saturating_sub(3600);
+    let audit_cfg = ::reflex::audit::AuditConfig::default();
+    let mine_cfg = ::reflex::mine::MineConfig::default();
+
+    // Full replay ground truth
+    let (full_tapes, full_recent) =
+        super::reflex_runtime::collect_audit_tapes_in_window(&conn, cutoff).unwrap();
+    let (full_audit, full_clusters) =
+        super::reflex_runtime::audit_tapes_root_clustered(&compiled, &full_tapes, &audit_cfg)
+            .unwrap();
+
+    // Incremental scan cache rollup
+    let mut cache = super::reflex_scan_cache::UserReflexScanCache::default();
+    let (window_ids, _stats) = super::reflex_scan_cache::sync_audit_cache_for_window(
+        &mut cache, &conn, &compiled, cutoff, &audit_cfg,
+    )
+    .unwrap();
+    let inc_summaries = cache.audit_summaries_for(&window_ids);
+    let (inc_audit, inc_clusters) = super::reflex_audit_rollup::aggregate_cached_audit_summaries(
+        &compiled,
+        &inc_summaries,
+        &audit_cfg,
+    );
+    let inc_recent = cache.collect_recent_events(&window_ids);
+
+    assert_eq!(
+        serde_json::to_value(&inc_audit).unwrap(),
+        serde_json::to_value(&full_audit).unwrap(),
+        "incremental AuditReport must match full replay identically"
+    );
+    assert_eq!(
+        serde_json::to_value(&inc_clusters).unwrap(),
+        serde_json::to_value(&full_clusters).unwrap(),
+        "incremental RuleClusterCounts must match full replay identically"
+    );
+    assert_eq!(
+        serde_json::to_value(&inc_recent).unwrap(),
+        serde_json::to_value(&full_recent).unwrap(),
+        "incremental RecentReflexEvent list must match full replay identically"
+    );
+    // Sanity check that our fixture actually exercised the tricky cases:
+    assert_eq!(inc_audit.receipts.truncated, 1);
+    assert_eq!(inc_audit.receipts.delayed_relapse, 1);
+    assert_eq!(inc_audit.receipts.backfire, 1);
+    assert_eq!(inc_audit.receipts.break_out, 1);
+    assert_eq!(inc_audit.mismatched_pack_tapes_skipped, 1);
+    assert_eq!(inc_audit.total_dropped_stale, 1);
+    assert_eq!(
+        inc_clusters
+            .get("github-403-use-gh")
+            .unwrap()
+            .candidate_within_treatment_shadow_n,
+        1
+    );
+
+    // Mining equivalence: incremental per-thread mine summary merge vs full mine_tapes.
+    let mut full_mining_tapes = Vec::new();
+    let mut inc_mine_owned = Vec::new();
+    for tid in &window_ids {
+        let tape = super::reflex_runtime::build_thread_tape(&conn, tid).unwrap();
+        let summary =
+            super::reflex_scan_cache::evaluate_thread_mine_summary(&compiled, &tape, &mine_cfg)
+                .unwrap();
+        inc_mine_owned.push((tid.as_str(), summary));
+        if !tape.is_empty() {
+            full_mining_tapes.push(tape);
+        }
+    }
+    let full_mine = ::reflex::mine::mine_tapes(&compiled, &full_mining_tapes, &mine_cfg).unwrap();
+    let inc_mine_refs: Vec<(&str, &super::reflex_scan_cache::ThreadMineSummary)> =
+        inc_mine_owned.iter().map(|(tid, s)| (*tid, s)).collect();
+    let inc_mine = super::reflex_scan_cache::aggregate_cached_mine_summaries(
+        &compiled,
+        &inc_mine_refs,
+        &mine_cfg,
+    );
+    assert_eq!(
+        serde_json::to_value(&inc_mine).unwrap(),
+        serde_json::to_value(&full_mine).unwrap(),
+        "incremental MineReport must match full mine_tapes identically"
+    );
+}
+
+#[tokio::test]
+async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions() {
+    let (_root, state) = super::tests::test_state();
+    let user = user_for_subject(&state, "reflex-keep-session-user").unwrap();
+    let db_path = state
+        .data_dir
+        .join("users")
+        .join(format!("{}.sqlite3", user.id));
+    let t0 = now();
+
+    let reflex = Arc::clone(&state.reflex);
+    let uid = user.id.clone();
+    user_db(&state, &user, true, move |conn| {
+        conn.execute(
+            "INSERT INTO threads(id,title,model,status,blocked,created_at,updated_at)
+             VALUES('th-live','Live Session','m','running',0,?1,?1)",
+            [t0],
+        )?;
+        push_record(
+            conn,
+            "th-live",
+            "input",
+            json!({ "role": "user", "content": "hello" }),
+        );
+        // Warm up the live AsyncReflexWorker session in ReflexHub.
+        let _ = reflex.prepare_for_request(conn, &uid, "th-live")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let ptr_before = state
+        .reflex
+        .session_ptr(&user.id, "th-live")
+        .expect("live session should exist after prepare_for_request");
+
+    // 1. First patrol runs (updates last_run_at, last_consolidate_at, watermark), NO rule change.
+    let s1 = super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 10, true)
+        .await
+        .unwrap();
+    assert_eq!(s1.promoted, 0);
+    assert_eq!(s1.pruned, 0);
+    assert_eq!(s1.learned, 0);
+    assert_eq!(
+        state.reflex.session_ptr(&user.id, "th-live"),
+        Some(ptr_before),
+        "patrol without rule policy change must NOT evict live AsyncReflexWorker session"
+    );
+
+    // 2. Second patrol short-circuits -> still same live session.
+    let s2 = super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 1000, true)
+        .await
+        .unwrap();
+    assert!(s2.short_circuited);
+    assert_eq!(
+        state.reflex.session_ptr(&user.id, "th-live"),
+        Some(ptr_before)
+    );
+
+    // 3. Direct reload_user_store with identical rule policy (only last_run_at changed) must NOT evict.
+    let mut same_policy_store = state.reflex.user_store(&user.id);
+    same_policy_store.trainer.last_run_at = Some(t0 + 2000);
+    state
+        .reflex
+        .reload_user_store(&user.id, same_policy_store)
+        .unwrap();
+    assert_eq!(
+        state.reflex.session_ptr(&user.id, "th-live"),
+        Some(ptr_before),
+        "reload_user_store with unchanged runtime policy must preserve active sessions"
+    );
+
+    // 4. Actual runtime policy change (changing shadow_rate) MUST evict the session.
+    let mut evolved_store = state.reflex.user_store(&user.id);
+    evolved_store.rules[0].shadow_rate = 0.50;
+    state
+        .reflex
+        .reload_user_store(&user.id, evolved_store)
+        .unwrap();
+    assert_eq!(
+        state.reflex.session_ptr(&user.id, "th-live"),
+        None,
+        "actual runtime policy change must evict stale sessions so next turn runs new policy"
+    );
+}
