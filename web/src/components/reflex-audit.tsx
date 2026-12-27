@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
+import { ReflexSankey, type BayesianSankeyFlow } from "@/components/reflex-sankey"
 
 type Language = "en" | "zh"
 type ReflexWindow = "24h" | "7d" | "30d"
@@ -154,6 +155,8 @@ type ReflexRuleSummary = {
   origin?: RuleOrigin
   stage?: RuleStage
   shadow_rate?: number
+  apply_prob?: number
+  p_better?: number
   pruned_reason?: string | null
   offline_replay?: CandidateReplaySummary | null
 }
@@ -197,6 +200,57 @@ type RecentReflexEvent = {
   status: string
   based_on_seq: number
   current_seq: number
+  apply_prob?: number | null
+  shadow_scope?: string | null
+}
+
+type BayesianDecisionEngineStatus = {
+  configured_model: string
+  fallback_model: string
+  last_model_used?: string | null
+  norm_configured: boolean
+  cooldown_secs: number
+  total_decision_calls: number
+  total_cost_usd: number
+}
+
+type BayesianRuleAuditRow = {
+  rule_id: string
+  stage: RuleStage
+  origin: RuleOrigin
+  apply_prob: number
+  prior_apply_prob: number
+  p_better: number
+  p_derail_t_gt_c: number
+  alpha_t: number
+  beta_t: number
+  alpha_c: number
+  beta_c: number
+  n_t: number
+  n_c: number
+  resolved_rate_t: number | null
+  resolved_rate_c: number | null
+  derail_rate_t: number | null
+  derail_rate_c: number | null
+  window_delivered_t: number
+  window_withheld_c: number
+  window_pending_cooldown: number
+  window_unobservable: number
+  window_resolved: number
+  window_stuck: number
+  window_derailed: number
+  resolved_sum: number
+  stuck_sum: number
+  derailed_sum: number
+  unobservable_n: number
+  pruned_reason?: string | null
+  sankey: BayesianSankeyFlow
+}
+
+type BayesianAuditSummary = {
+  engine: BayesianDecisionEngineStatus
+  sankey: BayesianSankeyFlow
+  rules: BayesianRuleAuditRow[]
 }
 
 type ReflexAuditResponse = {
@@ -213,6 +267,7 @@ type ReflexAuditResponse = {
   h2?: H2RootTaskAudit
   recent_events: RecentReflexEvent[]
   evolution?: ReflexEvolutionSummary
+  bayesian_audit?: BayesianAuditSummary
 }
 
 const copy = {
@@ -344,6 +399,24 @@ const copy = {
     statusShadow: "shadow_withheld",
     statusStale: "dropped_stale",
     generated: "Updated {time}",
+    engineBadge: "Eval engine: {model}",
+    engineNoNorm: "Norm key not configured",
+    engineCost: "{calls} evals · {cost}",
+    cooldownPill: "{hours}h cooldown",
+    sankeyTitle: "Bayesian Evaluation Flow (Sankey)",
+    sankeyDesc: "End-to-end exposure flow: triggers → dispatch (T / C / stale) → 24h cooldown & blinded decision model (3+1 outcomes) → two-arm Bayesian posterior updates.",
+    sankeyFilterLabel: "Rule scope",
+    sankeyAllRules: "All rules",
+    bayesTableTitle: "Bayesian Two-Arm Adaptive Rules",
+    bayesTableDesc: "Each rule starts at 50% symmetric prior Beta(2,2) vs Beta(2,2), adapts continuously in [5%, 95%] from blinded post-24h evaluations with heavy derailment penalty (2.5x), and auto-prunes harmful or no-lift rules.",
+    colApplyProb: "Apply prob (50% → now)",
+    colPBetter: "P(T > C)",
+    colArmsResolved: "Resolved (T / C)",
+    colArmsDerailed: "Derailed (T / C)",
+    colOutcomes31: "3+1 & cooldown (R / S / D / U / ⏳)",
+    colIndependentRoots: "Eval roots (T / C)",
+    prunedZero: "0% (Pruned)",
+    applyProbTag: "apply {pct}",
   },
   zh: {
     window: "时间窗口",
@@ -473,6 +546,24 @@ const copy = {
     statusShadow: "阴影对照",
     statusStale: "过时丢弃",
     generated: "读取于 {time}",
+    engineBadge: "评估引擎：{model}",
+    engineNoNorm: "未配置 Norm 密钥",
+    engineCost: "{calls} 次盲评 · {cost}",
+    cooldownPill: "{hours}h 冷却",
+    sankeyTitle: "贝叶斯自适应评估流向（桑基图）",
+    sankeyDesc: "全链路样本流向：规则触发 → 投递分流（送达 T / 留空 C / 过时丢弃）→ 24h 冷却匿名盲评（3+1 分类）→ 双臂贝叶斯后验更新。",
+    sankeyFilterLabel: "筛选规则",
+    sankeyAllRules: "全部规则",
+    bayesTableTitle: "双臂贝叶斯自适应规则明细",
+    bayesTableDesc: "每条规则以 50% 对称先验 Beta(2,2) 起步，基于 24h 冷却后的匿名盲评结果在 [5%, 95%] 连续自适应调整应用概率，对跑偏恶化施加 2.5 倍重罚并自动淘汰无效/有害规则。",
+    colApplyProb: "应用概率（50% → 当前）",
+    colPBetter: "后验胜率 P(T > C)",
+    colArmsResolved: "双臂破局率 (T / C)",
+    colArmsDerailed: "双臂跑偏率 (T / C)",
+    colOutcomes31: "3+1 与冷却 (破/卡/偏/不可观/⏳)",
+    colIndependentRoots: "已评根任务 (T / C)",
+    prunedZero: "0%（已淘汰）",
+    applyProbTag: "应用概率 {pct}",
   },
 } as const
 
@@ -536,6 +627,7 @@ function fmtPValue(value: number | null | undefined) {
 export function ReflexAudit({ language, sessionId, request }: Props) {
   const t = copy[language]
   const [window, setWindow] = useState<ReflexWindow>("30d")
+  const [sankeyRuleId, setSankeyRuleId] = useState<string>("__all__")
   const query = useQuery({
     queryKey: ["reflex-audit", sessionId, window],
     queryFn: ({ signal }) => request<ReflexAuditResponse>(`/api/reflex/audit?window=${window}`, { signal }),
@@ -568,6 +660,9 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
   const audit = data.audit
   const h2 = data.h2
   const evolution = data.evolution
+  const bayesian = data.bayesian_audit
+  const selectedSankeyRow = bayesian?.rules.find((r) => r.rule_id === sankeyRuleId)
+  const activeSankeyFlow = selectedSankeyRow ? selectedSankeyRow.sankey : bayesian?.sankey
   const filterItems: string[] = []
   if ((audit.duplicate_tapes_skipped ?? 0) > 0) {
     filterItems.push(t.filterDuplicateTapes.replace("{n}", String(audit.duplicate_tapes_skipped)))
@@ -640,6 +735,26 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
           )}
           <Badge variant="outline">{data.pack_id} · {packSourceLabel}</Badge>
           <Badge variant="outline">{t.shadowRate}: {Math.round(data.shadow_rate * 100)}%</Badge>
+          {bayesian && (
+            <>
+              <Badge variant={bayesian.engine.norm_configured ? "outline" : "secondary"}>
+                {bayesian.engine.norm_configured
+                  ? t.engineBadge.replace(
+                      "{model}",
+                      bayesian.engine.last_model_used || bayesian.engine.configured_model,
+                    )
+                  : t.engineNoNorm}
+              </Badge>
+              <Badge variant="outline">
+                {t.cooldownPill.replace("{hours}", String(Math.round(bayesian.engine.cooldown_secs / 3600)))}
+              </Badge>
+              <Badge variant="outline" className="font-mono tabular-nums">
+                {t.engineCost
+                  .replace("{calls}", String(bayesian.engine.total_decision_calls))
+                  .replace("{cost}", fmtUsd(bayesian.engine.total_cost_usd))}
+              </Badge>
+            </>
+          )}
           <span className="ml-auto text-xs text-muted-foreground tabular-nums">
             {t.generated.replace("{time}", formattedTime(language, data.generated_at))}
           </span>
@@ -673,6 +788,121 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
           )}
         </CardContent>
       </Card>
+
+      {bayesian && activeSankeyFlow && (
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle>{t.sankeyTitle}</CardTitle>
+                <CardDescription className="mt-1">{t.sankeyDesc}</CardDescription>
+              </div>
+              {bayesian.rules.length > 0 && (
+                <Select value={selectedSankeyRow ? sankeyRuleId : "__all__"} onValueChange={setSankeyRuleId}>
+                  <SelectTrigger aria-label={t.sankeyFilterLabel} size="sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__all__">{t.sankeyAllRules}</SelectItem>
+                    {bayesian.rules.map((r) => (
+                      <SelectItem key={r.rule_id} value={r.rule_id}>
+                        {r.rule_id}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent>
+            <ReflexSankey language={language} flow={activeSankeyFlow} />
+          </CardContent>
+        </Card>
+      )}
+
+      {bayesian && bayesian.rules.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>{t.bayesTableTitle}</CardTitle>
+            <CardDescription>{t.bayesTableDesc}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b text-xs text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">{t.colRule}</th>
+                    <th className="px-3 py-2 font-medium">{t.colApplyProb}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.colPBetter}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.colIndependentRoots}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.colArmsResolved}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.colArmsDerailed}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t.colOutcomes31}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {bayesian.rules.map((row) => {
+                    const pct = Math.round(row.apply_prob * 1000) / 10
+                    const priorPct = Math.round(row.prior_apply_prob * 100)
+                    const isPruned = row.stage === "pruned"
+                    const barWidth = Math.max(0, Math.min(100, row.apply_prob * 100))
+                    return (
+                      <tr key={row.rule_id}>
+                        <td className="px-3 py-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <code className="font-mono text-xs">{row.rule_id}</code>
+                            {stageBadge(row.stage)}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="flex min-w-[8rem] flex-col gap-1">
+                            <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
+                              {isPruned ? (
+                                <span className="text-destructive">{t.prunedZero}</span>
+                              ) : (
+                                <span>{priorPct}% → {pct.toFixed(1)}%</span>
+                              )}
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                              <div
+                                className={
+                                  isPruned
+                                    ? "h-full bg-destructive"
+                                    : row.apply_prob >= 0.65
+                                      ? "h-full bg-emerald-500"
+                                      : row.apply_prob <= 0.35
+                                        ? "h-full bg-amber-500"
+                                        : "h-full bg-foreground/70"
+                                }
+                                style={{ width: `${barWidth}%` }}
+                              />
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-xs tabular-nums">
+                          {fmtPct(row.p_better)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-xs tabular-nums">
+                          {row.n_t} / {row.n_c}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-xs tabular-nums">
+                          {fmtPct(row.resolved_rate_t)} / {fmtPct(row.resolved_rate_c)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-xs tabular-nums">
+                          {fmtPct(row.derail_rate_t)} / {fmtPct(row.derail_rate_c)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-xs tabular-nums">
+                          {row.window_resolved} / {row.window_stuck} / {row.window_derailed} / {row.window_unobservable} / {row.window_pending_cooldown}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {h2 && (
         <Card>
@@ -1019,6 +1249,11 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                 <code className="text-xs font-medium">{rule.id}</code>
                 {stageBadge(rule.stage)}
                 <Badge variant="outline">{rule.origin === "learned" ? t.originLearned : t.originBuiltin}</Badge>
+                {typeof rule.apply_prob === "number" && (
+                  <Badge variant="outline">
+                    {t.applyProbTag.replace("{pct}", fmtPct(rule.apply_prob))}
+                  </Badge>
+                )}
                 {typeof rule.shadow_rate === "number" && (
                   <Badge variant="outline">target shadow {Math.round(rule.shadow_rate * 100)}%</Badge>
                 )}

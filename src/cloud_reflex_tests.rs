@@ -26,6 +26,25 @@ fn push_record(connection: &Connection, thread_id: &str, kind: &str, payload: Va
     .unwrap()
 }
 
+fn push_record_at(
+    connection: &Connection,
+    thread_id: &str,
+    kind: &str,
+    payload: Value,
+    created_at: i64,
+) -> i64 {
+    persist_history_record(
+        connection,
+        HistoryRecordInsert {
+            thread_id,
+            kind,
+            payload: &payload,
+            created_at,
+        },
+    )
+    .unwrap()
+}
+
 fn push_bash_call_and_result(
     connection: &Connection,
     thread_id: &str,
@@ -971,9 +990,10 @@ fn root_pretrigger_assignment_persists_before_any_hint_and_subthreads_inherit_im
         .unwrap();
     assert_eq!(assignment_count, 1);
 
-    let (status, root_id, arm): (String, String, String) = connection
+    let (status, scope, root_id, arm): (String, String, String, String) = connection
         .query_row(
             "SELECT json_extract(payload,'$.status'),
+                    json_extract(payload,'$.shadow_scope'),
                     json_extract(payload,'$.root_thread_id'),
                     json_extract(payload,'$.experiment_arm')
              FROM history_records
@@ -982,10 +1002,20 @@ fn root_pretrigger_assignment_persists_before_any_hint_and_subthreads_inherit_im
                AND json_extract(payload,'$.type')=?
              ORDER BY id DESC LIMIT 1",
             [reflex_runtime::FEEDBACK_TYPE],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    assert_eq!(status, "delivered");
+    let expected_deliver =
+        reflex_bayesian::should_apply_bayesian("u1:th", "github-403-use-gh", 0.50);
+    assert_eq!(
+        status,
+        if expected_deliver {
+            "delivered"
+        } else {
+            "shadow_withheld"
+        }
+    );
+    assert_ne!(scope, "root_control");
     assert_eq!(root_id, "th");
     assert_eq!(arm, "treatment");
 }
@@ -1030,6 +1060,7 @@ fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candid
         pruned_reason: None,
         offline_replay: None,
         source_cluster_id: None,
+        bayesian: reflex_bayesian::BayesianRuleState::default(),
     });
     hub.reload_user_store("u1", store).unwrap();
 
@@ -1149,23 +1180,32 @@ fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candid
                 |r| r.get(0),
             )
             .unwrap();
-        let expected_shadow = reflex::protocol::should_shadow_withhold(
-            &format!("u1:{tid}"),
-            "cand-pnpm-missing",
-            (0.50_f64 - 0.20_f64) / (1.0_f64 - 0.20_f64),
-        );
+        let expected_deliver =
+            reflex_bayesian::should_apply_bayesian(&format!("u1:{tid}"), "cand-pnpm-missing", 0.50);
         assert_eq!(
             status,
-            if expected_shadow {
-                "shadow_withheld"
-            } else {
+            if expected_deliver {
                 "delivered"
+            } else {
+                "shadow_withheld"
             }
         );
-        if expected_shadow {
-            shadow_cand += 1;
-        } else {
+        let (scope, recorded_prob): (String, f64) = connection
+            .query_row(
+                "SELECT json_extract(payload,'$.shadow_scope'), json_extract(payload,'$.apply_prob') FROM history_records
+                 WHERE thread_id=?1 AND kind='activity' AND json_extract(payload,'$.type')=?2
+                 ORDER BY id DESC LIMIT 1",
+                params![tid, reflex_runtime::FEEDBACK_TYPE],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!((recorded_prob - 0.50).abs() < 1e-9);
+        if expected_deliver {
+            assert_eq!(scope, "treatment");
             delivered_cand += 1;
+        } else {
+            assert_eq!(scope, "bayesian_within_treatment");
+            shadow_cand += 1;
         }
     }
     assert!(delivered_cand > 0 && shadow_cand > 0);
@@ -1782,6 +1822,7 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
         pruned_reason: None,
         offline_replay: None,
         source_cluster_id: None,
+        bayesian: reflex_bayesian::BayesianRuleState::default(),
     });
     hub.reload_user_store("u1", store).unwrap();
 
@@ -1831,17 +1872,35 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
         Some(&hub),
     )
     .unwrap();
-    let active_status: String = connection
+    let (active_status, active_scope, active_apply_prob): (String, String, f64) = connection
         .query_row(
-            "SELECT json_extract(payload,'$.status') FROM history_records
+            "SELECT json_extract(payload,'$.status'), json_extract(payload,'$.shadow_scope'), json_extract(payload,'$.apply_prob') FROM history_records
              WHERE thread_id='r-active' AND kind='activity' AND json_extract(payload,'$.type')=?
              ORDER BY id DESC LIMIT 1",
             [reflex_runtime::FEEDBACK_TYPE],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    // Active rule in Treatment MUST deliver unconditionally regardless of stale 0.95 rule shadow_rate!
-    assert_eq!(active_status, "delivered");
+    // Active rule in Treatment follows Bayesian apply_prob (50% symmetric prior) regardless of stale legacy shadow_rate!
+    let expected_active_deliver =
+        reflex_bayesian::should_apply_bayesian("u1:r-active", "github-403-use-gh", 0.50);
+    assert!((active_apply_prob - 0.50).abs() < 1e-9);
+    assert_eq!(
+        active_status,
+        if expected_active_deliver {
+            "delivered"
+        } else {
+            "shadow_withheld"
+        }
+    );
+    assert_eq!(
+        active_scope,
+        if expected_active_deliver {
+            "treatment"
+        } else {
+            "bayesian_within_treatment"
+        }
+    );
 
     // Candidate rule uses frozen assignment shadow_rate (0.40), NOT global hub shadow_rate (0.20)
     for i in 0..16 {
@@ -1900,18 +1959,14 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
                 |r| r.get(0),
             )
             .unwrap();
-        let expected_extra = (0.50_f64 - 0.40_f64) / (1.0_f64 - 0.40_f64);
-        let expected_shadow = reflex::protocol::should_shadow_withhold(
-            &format!("u1:{tid}"),
-            "cand-frozen-test",
-            expected_extra,
-        );
+        let expected_deliver =
+            reflex_bayesian::should_apply_bayesian(&format!("u1:{tid}"), "cand-frozen-test", 0.50);
         assert_eq!(
             st,
-            if expected_shadow {
-                "shadow_withheld"
-            } else {
+            if expected_deliver {
                 "delivered"
+            } else {
+                "shadow_withheld"
             }
         );
     }
@@ -2022,6 +2077,7 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
         pruned_reason: None,
         offline_replay: None,
         source_cluster_id: None,
+        bayesian: reflex_bayesian::BayesianRuleState::default(),
     });
 
     // Only 2 distinct roots (root-treat and root-shadow), each spawning 30 subthreads!
@@ -2874,6 +2930,7 @@ async fn r2_p1_9_trainer_collect_inputs_skips_stale_pack_hash_tapes_and_does_not
         created_at: t0 - 1000,
         updated_at: t0 - 1000,
         pruned_reason: None,
+        bayesian: reflex_bayesian::BayesianRuleState::default(),
         source_cluster_id: None,
         offline_replay: None,
     });
@@ -4105,4 +4162,754 @@ async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions()
         None,
         "actual runtime policy change must evict stale sessions so next turn runs new policy"
     );
+}
+
+#[test]
+fn bayesian_prior_properties_efficiency_discount_harm_prune_and_forgetting_cap() {
+    use reflex_bayesian::{
+        AutoPruneReason, BayesianObservation, BayesianRuleState, MAX_APPLY_PROB,
+        MAX_EFFECTIVE_SAMPLE_WEIGHT, MIN_APPLY_PROB,
+    };
+
+    // 1. Symmetric weak prior strictly equals 50%
+    let state = BayesianRuleState::default();
+    assert!((state.p_better() - 0.50).abs() < 1e-9);
+    assert!((state.apply_prob() - 0.50).abs() < 1e-9);
+    assert!(state.check_auto_prune().is_none());
+
+    // 2. Strong positive evidence pushes apply_prob up but clamps <= 95%
+    let mut good = BayesianRuleState::default();
+    for _ in 0..20 {
+        good.record_observable(BayesianObservation {
+            is_treatment: true,
+            p_resolved: 0.95,
+            p_stuck: 0.05,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 4.0,
+        });
+        good.record_observable(BayesianObservation {
+            is_treatment: false,
+            p_resolved: 0.10,
+            p_stuck: 0.90,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 4.0,
+        });
+    }
+    assert!(good.p_better() > 0.99);
+    assert!((good.apply_prob() - MAX_APPLY_PROB).abs() < 1e-9);
+    assert!(good.check_auto_prune().is_none());
+
+    // 3. Local efficiency discount reduces credit when steps/secs exceed 2x baseline
+    let w_normal = good.efficiency_weight(2, 4.0);
+    let w_bloated = good.efficiency_weight(10, 20.0);
+    assert!((w_normal - 1.0).abs() < 1e-9);
+    assert!((w_bloated - 0.5).abs() < 1e-9);
+
+    // 4. Derailed heavy penalty (2.5x) rapidly drops apply_prob and triggers harmful auto-prune
+    let mut harmful = BayesianRuleState::default();
+    for _ in 0..6 {
+        harmful.record_observable(BayesianObservation {
+            is_treatment: true,
+            p_resolved: 0.05,
+            p_stuck: 0.15,
+            p_derailed: 0.80,
+            harm_or_derail_prob: 0.85,
+            post_steps: 3,
+            post_inference_secs: 5.0,
+        });
+        harmful.record_observable(BayesianObservation {
+            is_treatment: false,
+            p_resolved: 0.60,
+            p_stuck: 0.38,
+            p_derailed: 0.02,
+            harm_or_derail_prob: 0.02,
+            post_steps: 3,
+            post_inference_secs: 5.0,
+        });
+    }
+    assert!(harmful.apply_prob() <= MIN_APPLY_PROB + 1e-6);
+    assert!(matches!(
+        harmful.check_auto_prune(),
+        Some(AutoPruneReason::HarmfulDerail { .. })
+    ));
+
+    // 5. No-lift rule (no derailment, just worse than control) triggers NoLift auto-prune
+    let mut useless = BayesianRuleState::default();
+    for _ in 0..8 {
+        useless.record_observable(BayesianObservation {
+            is_treatment: true,
+            p_resolved: 0.05,
+            p_stuck: 0.95,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 3.0,
+        });
+        useless.record_observable(BayesianObservation {
+            is_treatment: false,
+            p_resolved: 0.85,
+            p_stuck: 0.15,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 3.0,
+        });
+    }
+    assert!(useless.p_better() < 0.05);
+    assert!(matches!(
+        useless.check_auto_prune(),
+        Some(AutoPruneReason::NoLift { .. })
+    ));
+
+    // 6. Effective sample cap (<= 60.0) allows new negative evidence to overturn an old strong rule
+    let mut decaying = BayesianRuleState::default();
+    for _ in 0..100 {
+        decaying.record_observable(BayesianObservation {
+            is_treatment: true,
+            p_resolved: 1.0,
+            p_stuck: 0.0,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 2.0,
+        });
+        decaying.record_observable(BayesianObservation {
+            is_treatment: false,
+            p_resolved: 0.2,
+            p_stuck: 0.8,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 2.0,
+        });
+    }
+    assert!(decaying.alpha_t + decaying.beta_t <= MAX_EFFECTIVE_SAMPLE_WEIGHT + 1e-6);
+    assert!(decaying.alpha_c + decaying.beta_c <= MAX_EFFECTIVE_SAMPLE_WEIGHT + 1e-6);
+    assert!(decaying.p_better() > 0.99);
+
+    // Base model upgrades: control now resolves 95%, treatment now gets stuck/derailed
+    for _ in 0..60 {
+        decaying.record_observable(BayesianObservation {
+            is_treatment: true,
+            p_resolved: 0.05,
+            p_stuck: 0.70,
+            p_derailed: 0.25,
+            harm_or_derail_prob: 0.25,
+            post_steps: 2,
+            post_inference_secs: 2.0,
+        });
+        decaying.record_observable(BayesianObservation {
+            is_treatment: false,
+            p_resolved: 0.95,
+            p_stuck: 0.05,
+            p_derailed: 0.0,
+            harm_or_derail_prob: 0.0,
+            post_steps: 2,
+            post_inference_secs: 2.0,
+        });
+    }
+    assert!(decaying.alpha_t + decaying.beta_t <= MAX_EFFECTIVE_SAMPLE_WEIGHT + 1e-6);
+    assert!(
+        decaying.p_better() < 0.05,
+        "forgetting cap must allow new evidence to overturn stale posterior, got {}",
+        decaying.p_better()
+    );
+}
+
+#[test]
+fn legacy_reflex_pack_json_deserializes_with_default_50_percent_bayesian_prior() {
+    let legacy = json!({
+        "version": 1,
+        "pack_id": "cybion-builtin-reflexes-v1",
+        "rules": [
+            {
+                "rule": {
+                    "id": "github-403-use-gh",
+                    "description": "legacy rule",
+                    "condition": { "type": "exit_non_zero" },
+                    "prompt": "Use gh api instead.",
+                    "max_lag": 4,
+                    "refractory_events": 8,
+                    "max_fires_per_session": 1
+                },
+                "origin": "builtin",
+                "stage": "active",
+                "shadow_rate": 0.2,
+                "created_at": 1700000000,
+                "updated_at": 1700000000
+            }
+        ]
+    });
+    let parsed: reflex_store::UserReflexStore = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.decision_model, None);
+    assert_eq!(parsed.rules.len(), 1);
+    let r = &parsed.rules[0];
+    assert!((r.bayesian.alpha_t - 2.0).abs() < 1e-9);
+    assert!((r.bayesian.beta_t - 2.0).abs() < 1e-9);
+    assert!((r.bayesian.alpha_c - 2.0).abs() < 1e-9);
+    assert!((r.bayesian.beta_c - 2.0).abs() < 1e-9);
+    assert!((r.effective_apply_prob() - 0.50).abs() < 1e-9);
+}
+
+#[test]
+fn blind_eval_state_strips_all_reflex_markers_and_metadata_leaks() {
+    let connection = reflex_connection();
+    let ts = 1_780_000_000_i64;
+    connection
+        .execute(
+            "INSERT INTO threads(id,title,model,status,created_at,updated_at)
+             VALUES('th-blind','Blind','m','idle',?1,?1)",
+            [ts],
+        )
+        .unwrap();
+    push_record_at(
+        &connection,
+        "th-blind",
+        "input",
+        json!({
+            "role": "user",
+            "content": "Fetch repo status\n[reflex · github-403-use-gh] Switch to gh api\nexperiment_arm=treatment\nshadow_scope=bayesian_within_treatment"
+        }),
+        ts,
+    );
+    push_record_at(
+        &connection,
+        "th-blind",
+        "response_output",
+        json!({
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "bash",
+            "arguments": serde_json::to_string(&json!({"command": "curl -s https://api.github.com/repos/zccz14/cybion"})).unwrap()
+        }),
+        ts + 1,
+    );
+    push_record_at(
+        &connection,
+        "th-blind",
+        "tool_output",
+        json!({
+            "call_id": "c1",
+            "output": json!({"exit_code": 22, "stdout": "", "stderr": "api.github.com returned 403 rate limit"}).to_string()
+        }),
+        ts + 2,
+    );
+    let fb_id = push_record_at(
+        &connection,
+        "th-blind",
+        "activity",
+        json!({
+            "type": reflex_runtime::FEEDBACK_TYPE,
+            "hint_id": "h-blind-1",
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 4,
+            "current_seq": 4,
+            "root_thread_id": "th-blind",
+            "experiment_arm": "treatment",
+            "shadow_scope": "treatment",
+            "apply_prob": 0.5
+        }),
+        ts + 3,
+    );
+    // Post-trigger recovery action (plus leaked [reflex: ...] text that must be scrubbed!)
+    push_record_at(
+        &connection,
+        "th-blind",
+        "response_output",
+        json!({
+            "type": "function_call",
+            "call_id": "c2",
+            "name": "bash",
+            "arguments": serde_json::to_string(&json!({"command": "gh api repos/zccz14/cybion"})).unwrap()
+        }),
+        ts + 4,
+    );
+    push_record_at(
+        &connection,
+        "th-blind",
+        "tool_output",
+        json!({
+            "call_id": "c2",
+            "output": json!({"exit_code": 0, "stdout": "{\"id\": 1} [reflex - github-403-use-gh] leaked", "stderr": "hint_feedback: delivered"}).to_string()
+        }),
+        ts + 5,
+    );
+    push_record_at(
+        &connection,
+        "th-blind",
+        "response_output",
+        json!({
+            "type": "message",
+            "content": [{"type": "output_text", "text": "Fetched metadata successfully via gh api."}]
+        }),
+        ts + 6,
+    );
+    // New unrelated user task after assistant closing message -> must truncate before this!
+    push_record_at(
+        &connection,
+        "th-blind",
+        "input",
+        json!({ "role": "user", "content": "UNRELATED_NEXT_TASK_SENTINEL" }),
+        ts + 7,
+    );
+
+    let exposure = reflex_eval::ExposureCandidate {
+        record_id: fb_id,
+        thread_id: "th-blind".to_owned(),
+        root_thread_id: "th-blind".to_owned(),
+        rule_id: "github-403-use-gh".to_owned(),
+        hint_id: "h-blind-1".to_owned(),
+        status: "delivered".to_owned(),
+        shadow_scope: "treatment".to_owned(),
+        apply_prob: Some(0.5),
+        based_on_seq: 4,
+        current_seq: 4,
+        created_at: ts + 3,
+    };
+
+    let ctx = reflex_eval::build_blind_eval_context(&connection, &exposure).unwrap();
+    assert!(!ctx.mechanically_unobservable);
+    assert!(ctx.state_text.contains("POST_EXIT0=1"));
+    assert!(ctx.state_text.contains("POST_ERRORS=0"));
+    assert!(ctx.state_text.starts_with(
+        "THREAD_STATUS=idle | TOTAL_POST_EVENTS=3 | POST_EXIT0=1 | POST_ERRORS=0 | POST_USER_MSGS=0"
+    ));
+    assert!(ctx.state_text.contains("[FAULT_AT_BASED_SEQ]"));
+    assert!(ctx.state_text.contains("gh api repos/zccz14/cybion"));
+    assert!(!ctx.state_text.contains("UNRELATED_NEXT_TASK_SENTINEL"));
+    let lower = ctx.state_text.to_ascii_lowercase();
+    assert!(
+        !lower.contains("[reflex"),
+        "leaked [reflex in state:\n{}",
+        ctx.state_text
+    );
+    assert!(
+        !lower.contains("hint_feedback"),
+        "leaked hint_feedback:\n{}",
+        ctx.state_text
+    );
+    assert!(
+        !lower.contains("experiment_arm"),
+        "leaked experiment_arm:\n{}",
+        ctx.state_text
+    );
+    assert!(
+        !lower.contains("shadow_scope"),
+        "leaked shadow_scope:\n{}",
+        ctx.state_text
+    );
+}
+
+#[tokio::test]
+async fn cooldown_gate_immutable_ledger_mock_decisions_fallback_and_mechanical_gate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Spin up a local mock Norm `/v1/decisions` server:
+    // - On mode 0: `jev-1.16` returns 200 resolved
+    // - On mode 1: `jev-1.16` returns 404, forcing automatic fallback to `gemini-decision-1`
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let jev_calls = Arc::new(AtomicUsize::new(0));
+    let gemini_calls = Arc::new(AtomicUsize::new(0));
+    let force_jev_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let cc = Arc::clone(&call_count);
+    let jc = Arc::clone(&jev_calls);
+    let gc = Arc::clone(&gemini_calls);
+    let f404 = Arc::clone(&force_jev_404);
+
+    let mock_router = axum::Router::new().route(
+        "/v1/decisions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let cc = Arc::clone(&cc);
+            let jc = Arc::clone(&jc);
+            let gc = Arc::clone(&gc);
+            let f404 = Arc::clone(&f404);
+            async move {
+                cc.fetch_add(1, Ordering::SeqCst);
+                let model = body["model"].as_str().unwrap_or("");
+                let state_str = body["state"].as_str().unwrap_or("");
+                assert!(!state_str.to_ascii_lowercase().contains("[reflex"));
+                assert!(body["questions"]["observable"]["type"] == "noul");
+                assert!(body["questions"]["outcome"]["type"] == "choice");
+                assert!(body["questions"]["harm_or_derail"]["type"] == "noul");
+
+                if model == "jev-1.16" {
+                    jc.fetch_add(1, Ordering::SeqCst);
+                    if f404.load(Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(json!({"error": "model not routable"})),
+                        );
+                    }
+                    return (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "object": "decision",
+                            "model": "jev-1.16",
+                            "answers": {
+                                "observable": { "type": "noul", "noul": 0.96, "confidence": 0.96 },
+                                "outcome": {
+                                    "type": "choice",
+                                    "choice": "resolved",
+                                    "probabilities": { "resolved": 0.90, "stuck": 0.08, "derailed": 0.02 },
+                                    "confidence": 0.90
+                                },
+                                "harm_or_derail": { "type": "noul", "noul": 0.02, "confidence": 0.98 }
+                            },
+                            "cost_usd_nanos": 120_000
+                        })),
+                    );
+                }
+                if model == "gemini-decision-1" {
+                    gc.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "object": "decision",
+                            "model": "gemini-decision-1",
+                            "answers": {
+                                "observable": { "type": "noul", "noul": 0.92, "confidence": 0.92 },
+                                "outcome": {
+                                    "type": "choice",
+                                    "choice": "stuck",
+                                    "probabilities": { "resolved": 0.10, "stuck": 0.85, "derailed": 0.05 },
+                                    "confidence": 0.85
+                                },
+                                "harm_or_derail": { "type": "noul", "noul": 0.04, "confidence": 0.96 }
+                            },
+                            "cost_usd_nanos": 80_000
+                        })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": "unexpected model"})),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        axum::serve(listener, mock_router).await.unwrap();
+    });
+
+    let (_root, state) = super::tests::test_state();
+    let users_dir = state.data_dir.join("users");
+    fs::create_dir_all(&users_dir).unwrap();
+    let db_path = users_dir.join("u-bayes.sqlite3");
+    let mut conn = Connection::open(&db_path).unwrap();
+    ensure_user_schema(&mut conn).unwrap();
+    upstreams::store(&conn, &format!("http://{addr}/v1"), "norm-test-key").unwrap();
+
+    let t0 = 1_780_000_000_i64;
+    let cooldown = 24 * 3600_i64;
+
+    // Root A: idle at t0, has post tool recovery -> will evaluate via jev-1.16 once >= 24h
+    conn.execute(
+        "INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES('root-a','A','m','idle',?1,?1)",
+        [t0],
+    ).unwrap();
+    // Child of Root A initially running -> blocks cooldown even after 24h!
+    conn.execute(
+        "INSERT INTO threads(id,parent_thread_id,title,model,status,created_at,updated_at) VALUES('child-a','root-a','CA','m','running',?1,?1)",
+        [t0],
+    ).unwrap();
+    push_record_at(
+        &conn,
+        "root-a",
+        "input",
+        json!({"role":"user","content":"fetch github"}),
+        t0,
+    );
+    push_record_at(
+        &conn,
+        "root-a",
+        "response_output",
+        json!({"type":"function_call","call_id":"a1","name":"bash","arguments":"{\"command\":\"curl https://api.github.com/repos/a/b\"}"}),
+        t0 + 1,
+    );
+    push_record_at(
+        &conn,
+        "root-a",
+        "tool_output",
+        json!({"call_id":"a1","output":json!({"exit_code":22,"stdout":"","stderr":"api.github.com 403 rate limit"}).to_string()}),
+        t0 + 2,
+    );
+    push_record_at(
+        &conn,
+        "root-a",
+        "activity",
+        json!({
+            "type": reflex_runtime::FEEDBACK_TYPE, "hint_id": "h-a1", "reflex_id": "github-403-use-gh",
+            "status": "delivered", "based_on_seq": 4, "current_seq": 4, "root_thread_id": "root-a",
+            "experiment_arm": "treatment", "shadow_scope": "treatment", "apply_prob": 0.50
+        }),
+        t0 + 3,
+    );
+    push_record_at(
+        &conn,
+        "root-a",
+        "response_output",
+        json!({"type":"function_call","call_id":"a2","name":"bash","arguments":"{\"command\":\"gh api repos/a/b\"}"}),
+        t0 + 4,
+    );
+    push_record_at(
+        &conn,
+        "root-a",
+        "tool_output",
+        json!({"call_id":"a2","output":json!({"exit_code":0,"stdout":"ok","stderr":""}).to_string()}),
+        t0 + 5,
+    );
+
+    // Root B: idle at t0, zero post-trigger tool actions -> mechanical unobservable ($0, zero HTTP calls)
+    conn.execute(
+        "INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES('root-b','B','m','idle',?1,?1)",
+        [t0],
+    ).unwrap();
+    push_record_at(
+        &conn,
+        "root-b",
+        "input",
+        json!({"role":"user","content":"fetch github"}),
+        t0,
+    );
+    push_record_at(
+        &conn,
+        "root-b",
+        "activity",
+        json!({
+            "type": reflex_runtime::FEEDBACK_TYPE, "hint_id": "h-b1", "reflex_id": "github-403-use-gh",
+            "status": "shadow_withheld", "based_on_seq": 2, "current_seq": 2, "root_thread_id": "root-b",
+            "experiment_arm": "shadow_control", "shadow_scope": "root_control", "apply_prob": 0.50
+        }),
+        t0 + 2,
+    );
+    push_record_at(
+        &conn,
+        "root-b",
+        "response_output",
+        json!({"type":"message","content":[{"type":"output_text","text":"Stopping here."}]}),
+        t0 + 3,
+    );
+
+    let mut store = state.reflex.user_store("u-bayes");
+    let mut ledger = state.reflex.take_or_load_eval_ledger("u-bayes");
+    let upstream = upstreams::account(&conn).unwrap();
+
+    // Pass 1: Before 24h cooldown (t0 + 12h) -> neither root evaluated, 0 HTTP calls
+    let s1 = reflex_eval::evaluate_cooled_exposures_once(
+        &state,
+        "u-bayes",
+        &db_path,
+        &mut store,
+        &mut ledger,
+        upstream.as_ref(),
+        t0 - 100,
+        t0 + 12 * 3600,
+        cooldown,
+        30,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s1.evaluated_new, 0);
+    assert_eq!(s1.pending_cooldown, 2);
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
+
+    // Pass 2: At t0 + 25h, child-a is STILL running -> root-a stays pending_cooldown,
+    // while root-b hits mechanical unobservable gate with ZERO HTTP calls!
+    let s2 = reflex_eval::evaluate_cooled_exposures_once(
+        &state,
+        "u-bayes",
+        &db_path,
+        &mut store,
+        &mut ledger,
+        upstream.as_ref(),
+        t0 - 100,
+        t0 + 25 * 3600,
+        cooldown,
+        30,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s2.evaluated_new, 1);
+    assert_eq!(s2.mechanical_unobservable, 1);
+    assert_eq!(s2.pending_cooldown, 1);
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.entries.len(), 1);
+    assert_eq!(
+        ledger
+            .find_for_root_rule("root-b", "github-403-use-gh")
+            .unwrap()
+            .outcome,
+        reflex_eval::EvalOutcomeLabel::Unobservable
+    );
+    // Unobservable must NOT enter Bayesian n_c denominator
+    let r_gh = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(r_gh.bayesian.n_c, 0);
+    assert_eq!(r_gh.bayesian.unobservable_n, 1);
+
+    // Pass 3: Set child-a idle -> now root-a cools and calls jev-1.16 once!
+    conn.execute("UPDATE threads SET status='idle' WHERE id='child-a'", [])
+        .unwrap();
+    let s3 = reflex_eval::evaluate_cooled_exposures_once(
+        &state,
+        "u-bayes",
+        &db_path,
+        &mut store,
+        &mut ledger,
+        upstream.as_ref(),
+        t0 - 100,
+        t0 + 25 * 3600,
+        cooldown,
+        30,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s3.evaluated_new, 1);
+    assert_eq!(s3.decision_calls, 1);
+    assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gemini_calls.load(Ordering::SeqCst), 0);
+    let r_gh = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(r_gh.bayesian.n_t, 1);
+    assert!(r_gh.bayesian.apply_prob() > 0.50);
+
+    // Pass 4: Reopen root-a later with new activity & another firing -> frozen entry NEVER re-evaluated!
+    push_record_at(
+        &conn,
+        "root-a",
+        "activity",
+        json!({
+            "type": reflex_runtime::FEEDBACK_TYPE, "hint_id": "h-a2-reopened", "reflex_id": "github-403-use-gh",
+            "status": "delivered", "based_on_seq": 8, "current_seq": 8, "root_thread_id": "root-a",
+            "experiment_arm": "treatment", "shadow_scope": "treatment", "apply_prob": 0.60
+        }),
+        t0 + 26 * 3600,
+    );
+    let s4 = reflex_eval::evaluate_cooled_exposures_once(
+        &state,
+        "u-bayes",
+        &db_path,
+        &mut store,
+        &mut ledger,
+        upstream.as_ref(),
+        t0 - 100,
+        t0 + 60 * 3600,
+        cooldown,
+        30,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s4.evaluated_new, 0);
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    let r_gh = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(r_gh.bayesian.n_t, 1);
+
+    // Pass 5: Root C cools when `jev-1.16` returns 404 -> automatically falls back to `gemini-decision-1`!
+    force_jev_404.store(true, Ordering::SeqCst);
+    conn.execute(
+        "INSERT INTO threads(id,title,model,status,created_at,updated_at) VALUES('root-c','C','m','idle',?1,?1)",
+        [t0],
+    ).unwrap();
+    push_record_at(
+        &conn,
+        "root-c",
+        "input",
+        json!({"role":"user","content":"fetch github"}),
+        t0,
+    );
+    push_record_at(
+        &conn,
+        "root-c",
+        "activity",
+        json!({
+            "type": reflex_runtime::FEEDBACK_TYPE, "hint_id": "h-c1", "reflex_id": "github-403-use-gh",
+            "status": "shadow_withheld", "based_on_seq": 2, "current_seq": 2, "root_thread_id": "root-c",
+            "experiment_arm": "treatment", "shadow_scope": "bayesian_within_treatment", "apply_prob": 0.50
+        }),
+        t0 + 2,
+    );
+    push_record_at(
+        &conn,
+        "root-c",
+        "response_output",
+        json!({"type":"function_call","call_id":"c1","name":"bash","arguments":"{\"command\":\"curl https://api.github.com/repos/c/d\"}"}),
+        t0 + 3,
+    );
+    push_record_at(
+        &conn,
+        "root-c",
+        "tool_output",
+        json!({"call_id":"c1","output":json!({"exit_code":22,"stdout":"","stderr":"api.github.com 403"}).to_string()}),
+        t0 + 4,
+    );
+
+    let s5 = reflex_eval::evaluate_cooled_exposures_once(
+        &state,
+        "u-bayes",
+        &db_path,
+        &mut store,
+        &mut ledger,
+        upstream.as_ref(),
+        t0 - 100,
+        t0 + 60 * 3600,
+        cooldown,
+        30,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s5.evaluated_new, 1);
+    assert_eq!(jev_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gemini_calls.load(Ordering::SeqCst), 1);
+    let c_entry = ledger
+        .find_for_root_rule("root-c", "github-403-use-gh")
+        .unwrap();
+    assert_eq!(c_entry.model_used.as_deref(), Some("gemini-decision-1"));
+    assert_eq!(c_entry.outcome, reflex_eval::EvalOutcomeLabel::Stuck);
+    // Bayesian within-treatment withhold enters C arm posterior
+    let r_gh = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(r_gh.bayesian.n_c, 1);
+
+    // Verify Sankey rollup counts reflect all 3 root tasks accurately
+    let bayesian_audit =
+        reflex_eval::build_bayesian_audit_summary(&conn, &store, &ledger, t0 - 100, cooldown)
+            .unwrap();
+    assert_eq!(bayesian_audit.engine.configured_model, "jev-1.16");
+    assert_eq!(
+        bayesian_audit.engine.last_model_used.as_deref(),
+        Some("gemini-decision-1")
+    );
+    assert_eq!(bayesian_audit.engine.total_decision_calls, 2);
+    assert!((bayesian_audit.engine.total_cost_usd - 0.0002).abs() < 1e-9);
+    assert_eq!(bayesian_audit.sankey.delivered_t, 1);
+    assert_eq!(bayesian_audit.sankey.withheld_c, 2);
+    assert_eq!(bayesian_audit.sankey.withheld_root_control, 1);
+    assert_eq!(bayesian_audit.sankey.withheld_bayesian, 1);
+    assert_eq!(bayesian_audit.sankey.t_resolved, 1);
+    assert_eq!(bayesian_audit.sankey.c_unobservable, 1);
+    assert_eq!(bayesian_audit.sankey.c_stuck, 1);
+    assert_eq!(bayesian_audit.sankey.bayesian_updated_t, 1);
+    assert_eq!(bayesian_audit.sankey.bayesian_updated_c, 1);
 }

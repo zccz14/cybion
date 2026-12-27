@@ -9,6 +9,11 @@
 //! for active rules) audited via `/api/reflex/audit`.
 
 use super::reflex_audit_rollup::aggregate_cached_audit_summaries;
+use super::reflex_bayesian::{PRIOR_APPLY_PROB, should_apply_bayesian};
+use super::reflex_eval::{
+    BayesianAuditSummary, UserReflexEvalLedger, build_bayesian_audit_summary,
+    load_user_eval_ledger, resolve_cooldown_secs, save_user_eval_ledger_atomic,
+};
 use super::reflex_scan_cache::{
     UserReflexScanCache, load_user_scan_cache, query_audit_freshness_key,
     save_user_scan_cache_atomic, sync_audit_cache_for_window,
@@ -26,8 +31,7 @@ use ::reflex::pack::CompiledPack;
 #[cfg(test)]
 use ::reflex::pack::ReflexPack;
 use ::reflex::protocol::{
-    Event, EventKind, Hint, HintFeedbackStatus, should_shadow_withhold,
-    should_shadow_withhold_session,
+    Event, EventKind, Hint, HintFeedbackStatus, should_shadow_withhold_session,
 };
 use ::reflex::state::HiddenState;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,6 +104,7 @@ pub(super) struct FeedbackRecord {
     pub(super) hint: Hint,
     pub(super) status: HintFeedbackStatus,
     pub(super) shadow_scope: &'static str,
+    pub(super) apply_prob: Option<f64>,
     pub(super) current_seq: u64,
     pub(super) ack_seq: u64,
     pub(super) created_at: i64,
@@ -172,6 +177,8 @@ pub(super) struct ReflexRuleSummary {
     pub(super) origin: RuleOrigin,
     pub(super) stage: RuleStage,
     pub(super) shadow_rate: f64,
+    pub(super) apply_prob: f64,
+    pub(super) p_better: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pruned_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +211,10 @@ pub(super) struct RecentReflexEvent {
     pub(super) status: String,
     pub(super) based_on_seq: u64,
     pub(super) current_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) apply_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shadow_scope: Option<String>,
 }
 
 /// Root-task-level ITT metrics for one experiment arm.
@@ -286,6 +297,7 @@ pub(super) struct ReflexAuditResponse {
     pub(super) h2: H2RootTaskAudit,
     pub(super) recent_events: Vec<RecentReflexEvent>,
     pub(super) evolution: ReflexEvolutionSummary,
+    pub(super) bayesian_audit: BayesianAuditSummary,
 }
 
 struct UserPackRuntime {
@@ -293,13 +305,14 @@ struct UserPackRuntime {
     policy_fingerprint: String,
     store: UserReflexStore,
     compiled: CompiledPack,
-    shadow_rates: HashMap<String, f64>,
+    apply_probs: HashMap<String, f64>,
     rule_stages: HashMap<String, RuleStage>,
 }
 
 struct CachedAuditResponse {
     policy_fingerprint: String,
     last_run_at: Option<i64>,
+    eval_ledger_len: usize,
     freshness_key: (i64, i64, i64, i64),
     generated_at: i64,
     response: ReflexAuditResponse,
@@ -326,9 +339,12 @@ pub(super) struct ReflexHub {
     user_packs: StdMutex<HashMap<String, Arc<UserPackRuntime>>>,
     sessions: StdMutex<SessionMap>,
     scan_caches: StdMutex<HashMap<String, UserReflexScanCache>>,
+    eval_ledgers: StdMutex<HashMap<String, UserReflexEvalLedger>>,
     audit_response_cache: StdMutex<HashMap<(String, String), CachedAuditResponse>>,
     audit_thread_scans_total: AtomicUsize,
     mine_thread_scans_total: AtomicUsize,
+    #[cfg(test)]
+    test_apply_prob_override: Option<f64>,
 }
 
 impl ReflexHub {
@@ -357,9 +373,12 @@ impl ReflexHub {
             user_packs: StdMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
             scan_caches: StdMutex::new(HashMap::new()),
+            eval_ledgers: StdMutex::new(HashMap::new()),
             audit_response_cache: StdMutex::new(HashMap::new()),
             audit_thread_scans_total: AtomicUsize::new(0),
             mine_thread_scans_total: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_apply_prob_override: None,
         }
     }
 
@@ -371,7 +390,8 @@ impl ReflexHub {
     ) -> Result<Self, ::reflex::pack::PackError> {
         let shadow_rate = shadow_rate.clamp(0.0, 1.0);
         let store = UserReflexStore::from_pack(pack, RuleOrigin::Builtin, shadow_rate);
-        let (_pack, compiled, shadow_rates) = store.compile_active()?;
+        let (_pack, compiled, _shadow_rates) = store.compile_active()?;
+        let apply_probs = store.apply_probs();
         let rule_stages = store
             .rules
             .iter()
@@ -383,7 +403,7 @@ impl ReflexHub {
             policy_fingerprint,
             store,
             compiled,
-            shadow_rates,
+            apply_probs,
             rule_stages,
         });
         Ok(Self {
@@ -395,18 +415,22 @@ impl ReflexHub {
             user_packs: StdMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
             scan_caches: StdMutex::new(HashMap::new()),
+            eval_ledgers: StdMutex::new(HashMap::new()),
             audit_response_cache: StdMutex::new(HashMap::new()),
             audit_thread_scans_total: AtomicUsize::new(0),
             mine_thread_scans_total: AtomicUsize::new(0),
+            test_apply_prob_override: if shadow_rate <= 0.0 {
+                Some(1.0)
+            } else if shadow_rate >= 1.0 {
+                Some(0.0)
+            } else {
+                None
+            },
         })
     }
 
     pub(super) fn is_auto_train_enabled(&self) -> bool {
         self.auto_train_enabled
-    }
-
-    pub(super) fn default_shadow_rate(&self) -> f64 {
-        self.shadow_rate
     }
 
     pub(super) fn user_store(&self, user_id: &str) -> UserReflexStore {
@@ -423,7 +447,8 @@ impl ReflexHub {
         user_id: &str,
         store: UserReflexStore,
     ) -> Result<(), ::reflex::pack::PackError> {
-        let (_pack, compiled, shadow_rates) = store.compile_active()?;
+        let (_pack, compiled, _shadow_rates) = store.compile_active()?;
+        let apply_probs = store.apply_probs();
         let policy_fingerprint = store.runtime_policy_fingerprint()?;
         let has_learned = store.rules.iter().any(|r| r.origin == RuleOrigin::Learned)
             || !store.evolution_log.is_empty();
@@ -441,7 +466,7 @@ impl ReflexHub {
             policy_fingerprint: policy_fingerprint.clone(),
             store,
             compiled,
-            shadow_rates,
+            apply_probs,
             rule_stages,
         });
         let policy_changed = if let Ok(mut guard) = self.user_packs.lock() {
@@ -478,11 +503,42 @@ impl ReflexHub {
             policy_fingerprint: existing.policy_fingerprint.clone(),
             store,
             compiled: existing.compiled.clone(),
-            shadow_rates: existing.shadow_rates.clone(),
+            apply_probs: existing.apply_probs.clone(),
             rule_stages: existing.rule_stages.clone(),
         });
         if let Ok(mut guard) = self.user_packs.lock() {
             guard.insert(user_id.to_owned(), runtime);
+        }
+        if let Ok(mut cache) = self.audit_response_cache.lock() {
+            cache.retain(|(uid, _), _| uid != user_id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_or_load_eval_ledger(&self, user_id: &str) -> UserReflexEvalLedger {
+        if let Ok(guard) = self.eval_ledgers.lock()
+            && let Some(existing) = guard.get(user_id)
+        {
+            return existing.clone();
+        }
+        let loaded = load_user_eval_ledger(&self.data_dir, user_id);
+        if let Ok(mut guard) = self.eval_ledgers.lock() {
+            guard.insert(user_id.to_owned(), loaded.clone());
+        }
+        loaded
+    }
+
+    pub(super) fn store_eval_ledger(
+        &self,
+        user_id: &str,
+        ledger: UserReflexEvalLedger,
+        persist: bool,
+    ) -> Result<(), ApiError> {
+        if persist {
+            save_user_eval_ledger_atomic(&self.data_dir, user_id, &ledger)?;
+        }
+        if let Ok(mut guard) = self.eval_ledgers.lock() {
+            guard.insert(user_id.to_owned(), ledger);
         }
         if let Ok(mut cache) = self.audit_response_cache.lock() {
             cache.retain(|(uid, _), _| uid != user_id);
@@ -555,13 +611,14 @@ impl ReflexHub {
             return Arc::clone(existing);
         }
         let (store, pack_source) = load_user_store(&self.data_dir, user_id, self.shadow_rate);
-        let (_pack, compiled, shadow_rates) = store.compile_active().unwrap_or_else(|_| {
+        let (_pack, compiled, _shadow_rates) = store.compile_active().unwrap_or_else(|_| {
             let fallback =
                 UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin, self.shadow_rate);
             fallback
                 .compile_active()
                 .expect("built-in Reflex pack must compile")
         });
+        let apply_probs = store.apply_probs();
         let policy_fingerprint = store
             .runtime_policy_fingerprint()
             .unwrap_or_else(|_| compiled.pack_hash.clone());
@@ -575,7 +632,7 @@ impl ReflexHub {
             policy_fingerprint,
             store,
             compiled,
-            shadow_rates,
+            apply_probs,
             rule_stages,
         });
         if let Ok(mut guard) = self.user_packs.lock() {
@@ -727,10 +784,16 @@ impl ReflexHub {
 
         for stale in poll.dropped_stale {
             planned_seq += 1;
+            let stale_apply_prob = runtime
+                .apply_probs
+                .get(&stale.reflex_id)
+                .copied()
+                .unwrap_or(PRIOR_APPLY_PROB);
             feedback.push(FeedbackRecord {
                 hint: stale,
                 status: HintFeedbackStatus::DroppedStale,
                 shadow_scope: "stale",
+                apply_prob: Some(stale_apply_prob),
                 current_seq,
                 ack_seq: planned_seq,
                 created_at: ts_sec,
@@ -738,53 +801,78 @@ impl ReflexHub {
         }
 
         let delivered_hint = if let Some(hint) = poll.hint {
-            let rule_shadow_rate = runtime
-                .shadow_rates
+            let rule_apply_prob = runtime
+                .apply_probs
                 .get(&hint.reflex_id)
                 .copied()
-                .unwrap_or(self.shadow_rate);
+                .unwrap_or(PRIOR_APPLY_PROB);
+            #[cfg(test)]
+            let effective_apply_prob =
+                match (self.test_apply_prob_override, active_assignment.as_ref()) {
+                    (Some(p), None) => p,
+                    (Some(p), Some(_)) if p > 0.0 => p,
+                    _ => rule_apply_prob,
+                };
+            #[cfg(not(test))]
+            let effective_apply_prob = rule_apply_prob;
             let rule_stage = runtime
                 .rule_stages
                 .get(&hint.reflex_id)
                 .copied()
                 .unwrap_or(RuleStage::Active);
-            let (status, shadow_scope) = match active_assignment.as_ref() {
+            let (status, shadow_scope, recorded_apply_prob) = match active_assignment.as_ref() {
                 Some(assignment) => match assignment.arm {
-                    ExperimentArm::ShadowControl => {
-                        (HintFeedbackStatus::ShadowWithheld, "root_control")
-                    }
-                    ExperimentArm::Treatment => match rule_stage {
-                        RuleStage::Active => (HintFeedbackStatus::Delivered, "treatment"),
-                        RuleStage::Candidate | RuleStage::Pruned => {
-                            let base_p = assignment.shadow_rate.clamp(0.0, 1.0);
-                            if rule_shadow_rate > base_p && base_p < 1.0 {
-                                let extra_rate =
-                                    ((rule_shadow_rate - base_p) / (1.0 - base_p)).clamp(0.0, 1.0);
-                                if should_shadow_withhold(
-                                    &root_session_key,
-                                    &hint.reflex_id,
-                                    extra_rate,
-                                ) {
-                                    (
-                                        HintFeedbackStatus::ShadowWithheld,
-                                        "candidate_within_treatment",
-                                    )
-                                } else {
-                                    (HintFeedbackStatus::Delivered, "treatment")
-                                }
-                            } else {
-                                (HintFeedbackStatus::Delivered, "treatment")
-                            }
+                    ExperimentArm::ShadowControl => (
+                        HintFeedbackStatus::ShadowWithheld,
+                        "root_control",
+                        effective_apply_prob,
+                    ),
+                    ExperimentArm::Treatment => {
+                        if rule_stage == RuleStage::Pruned || effective_apply_prob <= 0.0 {
+                            (
+                                HintFeedbackStatus::ShadowWithheld,
+                                "bayesian_within_treatment",
+                                0.0,
+                            )
+                        } else if should_apply_bayesian(
+                            &root_session_key,
+                            &hint.reflex_id,
+                            effective_apply_prob,
+                        ) {
+                            (
+                                HintFeedbackStatus::Delivered,
+                                "treatment",
+                                effective_apply_prob,
+                            )
+                        } else {
+                            (
+                                HintFeedbackStatus::ShadowWithheld,
+                                "bayesian_within_treatment",
+                                effective_apply_prob,
+                            )
                         }
-                    },
+                    }
                 },
                 None => {
-                    // Legacy pre-existing root thread excluded from H2 ITT; keep safe per-rule behavior.
-                    if should_shadow_withhold(&root_session_key, &hint.reflex_id, rule_shadow_rate)
-                    {
-                        (HintFeedbackStatus::ShadowWithheld, "legacy_ineligible")
+                    // Legacy pre-existing root thread excluded from H2 ITT; still follows per-rule Bayesian apply_prob.
+                    if rule_stage == RuleStage::Pruned || effective_apply_prob <= 0.0 {
+                        (HintFeedbackStatus::ShadowWithheld, "legacy_ineligible", 0.0)
+                    } else if should_apply_bayesian(
+                        &root_session_key,
+                        &hint.reflex_id,
+                        effective_apply_prob,
+                    ) {
+                        (
+                            HintFeedbackStatus::Delivered,
+                            "legacy_ineligible",
+                            effective_apply_prob,
+                        )
                     } else {
-                        (HintFeedbackStatus::Delivered, "legacy_ineligible")
+                        (
+                            HintFeedbackStatus::ShadowWithheld,
+                            "legacy_ineligible",
+                            effective_apply_prob,
+                        )
                     }
                 }
             };
@@ -793,6 +881,7 @@ impl ReflexHub {
                 hint: hint.clone(),
                 status,
                 shadow_scope,
+                apply_prob: Some(recorded_apply_prob),
                 current_seq,
                 ack_seq: planned_seq,
                 created_at: ts_sec,
@@ -919,12 +1008,15 @@ impl ReflexHub {
             _ => ("30d", now_ts.saturating_sub(30 * 86_400)),
         };
 
+        let eval_ledger = self.take_or_load_eval_ledger(user_id);
+        let eval_ledger_len = eval_ledger.entries.len();
         let freshness_key = query_audit_freshness_key(connection)?;
         let cache_key = (user_id.to_owned(), window_label.to_owned());
         if let Ok(guard) = self.audit_response_cache.lock()
             && let Some(cached) = guard.get(&cache_key)
             && cached.policy_fingerprint == runtime.policy_fingerprint
             && cached.last_run_at == runtime.store.trainer.last_run_at
+            && cached.eval_ledger_len == eval_ledger_len
             && cached.freshness_key == freshness_key
             && now_ts.saturating_sub(cached.generated_at) < AUDIT_RESPONSE_CACHE_TTL_SECS
         {
@@ -965,6 +1057,8 @@ impl ReflexHub {
                 origin: item.origin,
                 stage: item.stage,
                 shadow_rate: item.shadow_rate,
+                apply_prob: item.effective_apply_prob(),
+                p_better: item.bayesian.p_better(),
                 pruned_reason: item.pruned_reason.clone(),
                 offline_replay: item.offline_replay.clone(),
             })
@@ -990,6 +1084,13 @@ impl ReflexHub {
         };
 
         let h2 = compute_h2_root_task_audit(connection, cutoff)?;
+        let bayesian_audit = build_bayesian_audit_summary(
+            connection,
+            &runtime.store,
+            &eval_ledger,
+            cutoff,
+            resolve_cooldown_secs(),
+        )?;
 
         let response = ReflexAuditResponse {
             enabled: self.enabled,
@@ -1005,6 +1106,7 @@ impl ReflexHub {
             h2,
             recent_events,
             evolution,
+            bayesian_audit,
         };
 
         if let Ok(mut guard) = self.audit_response_cache.lock() {
@@ -1013,6 +1115,7 @@ impl ReflexHub {
                 CachedAuditResponse {
                     policy_fingerprint: runtime.policy_fingerprint.clone(),
                     last_run_at: runtime.store.trainer.last_run_at,
+                    eval_ledger_len,
                     freshness_key,
                     generated_at: now_ts,
                     response: response.clone(),
@@ -1233,6 +1336,7 @@ pub(super) fn persist_feedback(
             "root_thread_id": root_thread_id,
             "experiment_arm": experiment_arm_label,
             "shadow_scope": record.shadow_scope,
+            "apply_prob": record.apply_prob,
             "prompt": record.hint.prompt,
         });
         let id = persist_history_record(
@@ -1755,6 +1859,12 @@ pub(super) fn build_audit_tape(
                     .get("current_seq")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                apply_prob: payload
+                    .get("apply_prob")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0)),
+                shadow_scope: (!shadow_scope.is_empty()).then(|| shadow_scope.to_owned()),
             });
         }
         if let Some(event) =
