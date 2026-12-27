@@ -3293,3 +3293,37 @@ fn reflex_h2_and_subtree_usage_queries_use_indexes_without_table_scans() {
         "load_thread SUBTREE_USAGE_SELECT must search reasoning_audits by thread_id:\n{subtree_plan}"
     );
 }
+
+#[test]
+fn upgrading_from_schema_78_and_79_creates_reflex_partial_index_and_runs_audit() {
+    for fixture in ["78.sql", "79.sql"] {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let sql = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/user-schema/{fixture}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        connection.execute_batch(&sql).unwrap();
+        // Simulate a database stamped at 79 without the partial index (v0.9.39).
+        if fixture == "79.sql" {
+            connection
+                .execute("DROP INDEX IF EXISTS history_records_reflex_activity", [])
+                .unwrap();
+        }
+        ensure_user_schema(&mut connection).unwrap();
+        let has_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='history_records_reflex_activity')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_index,
+            "upgrading from {fixture} must create history_records_reflex_activity"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let hub = reflex_runtime::ReflexHub::new(dir.path());
+        hub.audit_user_db("u-upgrade", &connection, "30d").unwrap();
+    }
+}
