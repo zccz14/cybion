@@ -3129,3 +3129,167 @@ fn r3_p1_5a_per_feedback_timestamp_wins_within_root_rule_even_when_sibling_fired
     assert_eq!(rule_r_audit.delivered_n, 0);
     assert_eq!(rule_r_audit.shadow_n, 1);
 }
+
+#[test]
+fn reflex_h2_and_subtree_usage_queries_use_indexes_without_table_scans() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+
+    fn explain(connection: &Connection, sql: &str) -> String {
+        let mut stmt = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.join("\n")
+    }
+
+    // Q1: Reflex assignment discovery must hit the partial index rather than
+    // scanning `history_records_created_id` across all activity rows.
+    let q1_plan = explain(
+        &connection,
+        "SELECT h.thread_id, t.status, t.blocked, h.created_at
+         FROM history_records h INDEXED BY history_records_reflex_activity
+         CROSS JOIN threads t ON t.id = h.thread_id
+         WHERE h.created_at >= 100
+           AND h.kind = 'activity'
+           AND t.parent_thread_id IS NULL
+           AND json_valid(h.payload)
+           AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+           AND json_extract(h.payload, '$.type') = 'reflex_assignment'
+           AND NOT EXISTS (
+             SELECT 1 FROM history_records h2 INDEXED BY history_records_reflex_activity
+             WHERE h2.thread_id = h.thread_id
+               AND h2.kind = 'activity'
+               AND h2.id < h.id
+               AND json_valid(h2.payload)
+               AND json_extract(h2.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(h2.payload, '$.type') = 'reflex_assignment'
+           )
+         ORDER BY h.created_at DESC, h.thread_id ASC",
+    );
+    assert!(
+        q1_plan.contains("history_records_reflex_activity"),
+        "Q1 must use history_records_reflex_activity:\n{q1_plan}"
+    );
+    assert!(
+        !q1_plan.contains("history_records_created_id") && !q1_plan.contains("SCAN h"),
+        "Q1 must not scan history_records:\n{q1_plan}"
+    );
+
+    // Q2: Unassigned root count must drive from threads and probe the partial index.
+    let q2_plan = explain(
+        &connection,
+        "SELECT COUNT(*)
+         FROM threads t
+         WHERE t.parent_thread_id IS NULL
+           AND t.created_at >= 100
+           AND EXISTS (
+             SELECT 1 FROM reasoning_audits a
+             WHERE a.thread_id = t.id AND a.started_at >= 100
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM history_records h INDEXED BY history_records_reflex_activity
+             WHERE h.thread_id = t.id
+               AND h.kind = 'activity'
+               AND json_valid(h.payload)
+               AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(h.payload, '$.type') = 'reflex_assignment'
+           )",
+    );
+    assert!(
+        q2_plan.contains("history_records_reflex_activity"),
+        "Q2 must use history_records_reflex_activity:\n{q2_plan}"
+    );
+    assert!(
+        !q2_plan.contains("SCAN a") && !q2_plan.contains("SCAN h"),
+        "Q2 must not full-scan reasoning_audits or history_records:\n{q2_plan}"
+    );
+
+    // Q3: Batch worker_calls rollup must drive from materialized `sub` via index.
+    let q3_plan = explain(
+        &connection,
+        "WITH RECURSIVE
+           roots(root_id) AS (VALUES ('r1'),('r2')),
+           sub(root_id, id, depth) AS MATERIALIZED (
+             SELECT root_id, root_id, 0 FROM roots
+             UNION ALL
+             SELECT sub.root_id, t.id, sub.depth + 1
+             FROM sub JOIN threads t ON t.parent_thread_id = sub.id
+             WHERE sub.depth < 32
+           )
+         SELECT sub.root_id, COUNT(*)
+         FROM sub CROSS JOIN worker_calls w ON w.thread_id = sub.id
+         WHERE w.machine_id IS NULL
+         GROUP BY sub.root_id",
+    );
+    assert!(
+        q3_plan.contains("SEARCH w USING INDEX worker_calls_thread_created"),
+        "Q3 must probe worker_calls by thread_id:\n{q3_plan}"
+    );
+    assert!(
+        !q3_plan.contains("SCAN w"),
+        "Q3 must not full-scan worker_calls:\n{q3_plan}"
+    );
+
+    // Q4: Batch reflex_feedback rollup must probe `history_records_reflex_activity`.
+    let q4_plan = explain(
+        &connection,
+        "WITH RECURSIVE
+           roots(root_id) AS (VALUES ('r1'),('r2')),
+           sub(root_id, id, depth) AS MATERIALIZED (
+             SELECT root_id, root_id, 0 FROM roots
+             UNION ALL
+             SELECT sub.root_id, t.id, sub.depth + 1
+             FROM sub JOIN threads t ON t.parent_thread_id = sub.id
+             WHERE sub.depth < 32
+           )
+         SELECT d.root_id, COUNT(*)
+         FROM (
+           SELECT DISTINCT sub.root_id, h.thread_id
+           FROM sub CROSS JOIN history_records h INDEXED BY history_records_reflex_activity ON h.thread_id = sub.id
+           WHERE h.kind = 'activity'
+             AND json_valid(h.payload)
+             AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+             AND json_extract(h.payload, '$.type') = 'reflex_feedback'
+         ) d
+         GROUP BY d.root_id",
+    );
+    assert!(
+        q4_plan.contains("history_records_reflex_activity"),
+        "Q4 must use history_records_reflex_activity:\n{q4_plan}"
+    );
+    assert!(
+        !q4_plan.contains("SCAN h"),
+        "Q4 must not full-scan history_records:\n{q4_plan}"
+    );
+
+    // SUBTREE_USAGE_SELECT must probe reasoning_audits by thread_id, never SCAN a.
+    let subtree_plan = explain(
+        &connection,
+        &format!(
+            "WITH RECURSIVE sub(root_id,id) AS MATERIALIZED (
+               SELECT 'r1','r1'
+               UNION ALL
+               SELECT sub.root_id,c.id FROM sub JOIN threads c ON c.parent_thread_id=sub.id
+             )
+             {THREAD_VIEW_SELECT}
+             LEFT JOIN ({THREAD_USAGE_SELECT} WHERE thread_id='r1' GROUP BY thread_id) usage
+               ON usage.thread_id=t.id
+             LEFT JOIN ({SUBTREE_USAGE_SELECT}) subtree_usage
+               ON subtree_usage.thread_id=t.id
+             WHERE t.id='r1'"
+        ),
+    );
+    assert!(
+        !subtree_plan.contains("SCAN a"),
+        "load_thread SUBTREE_USAGE_SELECT must not full-scan reasoning_audits:\n{subtree_plan}"
+    );
+    assert!(
+        subtree_plan.contains("SEARCH a USING INDEX reasoning_audits_thread"),
+        "load_thread SUBTREE_USAGE_SELECT must search reasoning_audits by thread_id:\n{subtree_plan}"
+    );
+}

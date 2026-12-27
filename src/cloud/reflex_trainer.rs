@@ -12,8 +12,8 @@
 //!    into `ReflexHub` at 50% Shadow RCT.
 
 use super::reflex_runtime::{
-    AUDIT_MAX_THREADS, AuditTape, RuleClusterCounts, audit_tapes_root_clustered, build_thread_tape,
-    collect_audit_tapes_in_window,
+    AUDIT_MAX_THREADS, AuditTape, RuleClusterCounts, audit_tapes_root_clustered, build_audit_tape,
+    build_thread_tape, thread_has_reflex_feedback,
 };
 use super::reflex_store::{
     CANDIDATE_SHADOW_RATE, CandidateReplaySummary, MAX_PAIN_POINT_SNAPSHOTS, ManagedReflexRule,
@@ -143,12 +143,7 @@ async fn train_user_once(
         return Ok(TrainingCycleSummary::default());
     }
 
-    let inputs = state
-        .user_databases
-        .run(db_path, false, move |connection| {
-            collect_training_inputs(connection, now_ts)
-        })
-        .await?;
+    let inputs = collect_training_inputs_chunked(state, db_path, now_ts).await?;
 
     if inputs.audit_tapes.is_empty() && inputs.mining_tapes.is_empty() {
         store.trainer.last_run_at = Some(now_ts);
@@ -214,34 +209,120 @@ async fn train_user_once(
     Ok(summary)
 }
 
-pub(super) fn collect_training_inputs(
+struct TrainingScanPlan {
+    candidates: Vec<(String, String, bool)>,
+    upstream: Option<upstreams::Upstream>,
+    model: Option<String>,
+}
+
+fn prepare_training_scan_plan(
     connection: &Connection,
     now_ts: i64,
-) -> Result<UserTrainingInputs, ApiError> {
+) -> Result<TrainingScanPlan, ApiError> {
     let cutoff = now_ts.saturating_sub(TRAIN_WINDOW_SECS);
-    let (audit_tapes, _) = collect_audit_tapes_in_window(connection, cutoff)?;
-
-    let mut stmt = connection
-        .prepare("SELECT id FROM threads WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?")?;
-    let thread_ids: Vec<String> = stmt
-        .query_map(params![cutoff, AUDIT_MAX_THREADS], |row| row.get(0))?
+    let mut stmt = connection.prepare(
+        "SELECT id, title FROM threads WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+    )?;
+    let threads: Vec<(String, String)> = stmt
+        .query_map(params![cutoff, AUDIT_MAX_THREADS], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut mining_tapes = Vec::with_capacity(thread_ids.len());
-    for thread_id in thread_ids {
-        let mining_tape = build_thread_tape(connection, &thread_id)?;
-        if !mining_tape.is_empty() {
-            mining_tapes.push(mining_tape);
-        }
+    let mut candidates = Vec::with_capacity(threads.len());
+    for (thread_id, title) in threads {
+        let has_feedback = thread_has_reflex_feedback(connection, &thread_id)?;
+        candidates.push((thread_id, title, has_feedback));
     }
 
     let upstream = upstreams::account(connection)?;
     let model = resolve_training_model(connection)?;
+    Ok(TrainingScanPlan {
+        candidates,
+        upstream,
+        model,
+    })
+}
+
+fn collect_thread_training_tapes(
+    connection: &Connection,
+    thread_id: &str,
+    title: &str,
+    has_feedback: bool,
+) -> Result<(Option<AuditTape>, Option<Vec<Event>>), ApiError> {
+    let audit_tape = if has_feedback {
+        let (tape, _) = build_audit_tape(connection, thread_id, title)?;
+        (!tape.events.is_empty()).then_some(tape)
+    } else {
+        None
+    };
+    let mining_tape = build_thread_tape(connection, thread_id)?;
+    let mining_tape = (!mining_tape.is_empty()).then_some(mining_tape);
+    Ok((audit_tape, mining_tape))
+}
+
+async fn collect_training_inputs_chunked(
+    state: &AppState,
+    db_path: &Path,
+    now_ts: i64,
+) -> Result<UserTrainingInputs, ApiError> {
+    let plan = state
+        .user_databases
+        .run(db_path, false, move |connection| {
+            prepare_training_scan_plan(connection, now_ts)
+        })
+        .await?;
+
+    let mut audit_tapes = Vec::new();
+    let mut mining_tapes = Vec::with_capacity(plan.candidates.len());
+    for (thread_id, title, has_feedback) in plan.candidates {
+        let (audit_tape, mining_tape) = state
+            .user_databases
+            .run(db_path, false, move |connection| {
+                collect_thread_training_tapes(connection, &thread_id, &title, has_feedback)
+            })
+            .await?;
+        if let Some(tape) = audit_tape {
+            audit_tapes.push(tape);
+        }
+        if let Some(tape) = mining_tape {
+            mining_tapes.push(tape);
+        }
+        tokio::task::yield_now().await;
+    }
+
     Ok(UserTrainingInputs {
         audit_tapes,
         mining_tapes,
-        upstream,
-        model,
+        upstream: plan.upstream,
+        model: plan.model,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn collect_training_inputs(
+    connection: &Connection,
+    now_ts: i64,
+) -> Result<UserTrainingInputs, ApiError> {
+    let plan = prepare_training_scan_plan(connection, now_ts)?;
+    let mut audit_tapes = Vec::new();
+    let mut mining_tapes = Vec::with_capacity(plan.candidates.len());
+    for (thread_id, title, has_feedback) in plan.candidates {
+        let (audit_tape, mining_tape) =
+            collect_thread_training_tapes(connection, &thread_id, &title, has_feedback)?;
+        if let Some(tape) = audit_tape {
+            audit_tapes.push(tape);
+        }
+        if let Some(tape) = mining_tape {
+            mining_tapes.push(tape);
+        }
+    }
+
+    Ok(UserTrainingInputs {
+        audit_tapes,
+        mining_tapes,
+        upstream: plan.upstream,
+        model: plan.model,
     })
 }
 
