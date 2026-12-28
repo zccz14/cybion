@@ -8,6 +8,9 @@ pub const DEFAULT_MAX_RULES: usize = 64;
 pub const DEFAULT_MAX_PROMPT_CHARS: usize = 600;
 pub const DEFAULT_MAX_LAG: u64 = 1;
 pub const DEFAULT_REFRACTORY_EVENTS: u64 = 8;
+pub const DEFAULT_DECISION_GATE_THRESHOLD: f64 = 0.65;
+pub const MIN_SEQUENCE_STEPS: usize = 2;
+pub const MAX_SEQUENCE_STEPS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackError {
@@ -100,6 +103,10 @@ fn default_max_fires() -> u32 {
     1
 }
 
+fn default_decision_gate_threshold() -> f64 {
+    DEFAULT_DECISION_GATE_THRESHOLD
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReflexPack {
     #[serde(default = "default_schema_version")]
@@ -111,6 +118,13 @@ pub struct ReflexPack {
     pub max_prompt_chars: usize,
     #[serde(default)]
     pub rules: Vec<ReflexRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DecisionGate {
+    pub question: String,
+    #[serde(default = "default_decision_gate_threshold")]
+    pub threshold: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +140,10 @@ pub struct ReflexRule {
     pub refractory_events: u64,
     #[serde(default = "default_max_fires")]
     pub max_fires_per_session: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_if: Option<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_gate: Option<DecisionGate>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,6 +158,17 @@ pub enum LexicalScope {
 pub struct WeightedTerm {
     pub term: String,
     pub weight: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricField {
+    DurationMs,
+    ArgsBytes,
+    SubthreadCount,
+    PresetCount { preset: String },
+    CompactionCount,
+    TurnCostUsd,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +223,22 @@ pub enum Condition {
         threshold: f32,
         scope: LexicalScope,
     },
+    Count {
+        condition: Box<Condition>,
+        min_count: u32,
+        within_events: usize,
+    },
+    Sequence {
+        steps: Vec<Condition>,
+        within_events: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unless: Option<Box<Condition>>,
+    },
+    MetricGte {
+        field: MetricField,
+        value: f64,
+    },
+    PreCompactionErrorRepeat,
     All {
         conditions: Vec<Condition>,
     },
@@ -235,6 +280,21 @@ pub enum CompiledCondition {
         threshold: f32,
         scope: LexicalScope,
     },
+    Count {
+        condition: Box<CompiledCondition>,
+        min_count: u32,
+        within_events: usize,
+    },
+    Sequence {
+        steps: Vec<CompiledCondition>,
+        within_events: usize,
+        unless: Option<Box<CompiledCondition>>,
+    },
+    MetricGte {
+        field: MetricField,
+        value: f64,
+    },
+    PreCompactionErrorRepeat,
     All(Vec<CompiledCondition>),
     Any(Vec<CompiledCondition>),
     Not(Box<CompiledCondition>),
@@ -248,12 +308,15 @@ pub struct CompiledRule {
     pub refractory_events: u64,
     pub max_fires_per_session: u32,
     pub condition: CompiledCondition,
+    pub cancel_if: Option<CompiledCondition>,
+    pub decision_gate: Option<DecisionGate>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CompiledPack {
     pub pack_id: String,
     pub pack_hash: String,
+    pub max_prompt_chars: usize,
     pub rules: Vec<CompiledRule>,
 }
 
@@ -293,6 +356,26 @@ impl ReflexPack {
                 });
             }
             let compiled_condition = compile_condition(&rule.id, &rule.condition)?;
+            let compiled_cancel_if = rule
+                .cancel_if
+                .as_ref()
+                .map(|cond| compile_condition(&rule.id, cond))
+                .transpose()?;
+            if let Some(gate) = rule.decision_gate.as_ref() {
+                if gate.question.trim().is_empty() {
+                    return Err(PackError::InvalidThreshold {
+                        rule_id: rule.id.clone(),
+                        message: "decision_gate.question must not be empty".to_string(),
+                    });
+                }
+                if !gate.threshold.is_finite() || gate.threshold <= 0.0 || gate.threshold > 1.0 {
+                    return Err(PackError::InvalidThreshold {
+                        rule_id: rule.id.clone(),
+                        message: "decision_gate.threshold must be finite and within (0.0, 1.0]"
+                            .to_string(),
+                    });
+                }
+            }
             compiled_rules.push(CompiledRule {
                 id: rule.id.clone(),
                 prompt: rule.prompt.clone(),
@@ -300,6 +383,8 @@ impl ReflexPack {
                 refractory_events: rule.refractory_events,
                 max_fires_per_session: rule.max_fires_per_session,
                 condition: compiled_condition,
+                cancel_if: compiled_cancel_if,
+                decision_gate: rule.decision_gate.clone(),
             });
         }
 
@@ -310,6 +395,7 @@ impl ReflexPack {
         Ok(CompiledPack {
             pack_id: self.pack_id.clone(),
             pack_hash,
+            max_prompt_chars: self.max_prompt_chars,
             rules: compiled_rules,
         })
     }
@@ -431,6 +517,91 @@ fn compile_condition(rule_id: &str, condition: &Condition) -> Result<CompiledCon
                 scope: *scope,
             })
         }
+        Condition::Count {
+            condition,
+            min_count,
+            within_events,
+        } => {
+            if *min_count == 0 || *within_events == 0 {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: "count min_count and within_events must be >= 1".to_string(),
+                });
+            }
+            if *within_events > super::state::MAX_WINDOW_EVENTS {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: format!(
+                        "count.within_events ({within_events}) exceeds MAX_WINDOW_EVENTS ({})",
+                        super::state::MAX_WINDOW_EVENTS
+                    ),
+                });
+            }
+            let inner = compile_condition(rule_id, condition)?;
+            Ok(CompiledCondition::Count {
+                condition: Box::new(inner),
+                min_count: *min_count,
+                within_events: *within_events,
+            })
+        }
+        Condition::Sequence {
+            steps,
+            within_events,
+            unless,
+        } => {
+            if steps.len() < MIN_SEQUENCE_STEPS || steps.len() > MAX_SEQUENCE_STEPS {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: format!(
+                        "sequence.steps length ({}) must be within {MIN_SEQUENCE_STEPS}..={MAX_SEQUENCE_STEPS}",
+                        steps.len()
+                    ),
+                });
+            }
+            if *within_events == 0 || *within_events > super::state::MAX_WINDOW_EVENTS {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: format!(
+                        "sequence.within_events ({within_events}) must be within 1..={}",
+                        super::state::MAX_WINDOW_EVENTS
+                    ),
+                });
+            }
+            let mut compiled_steps = Vec::with_capacity(steps.len());
+            for step in steps {
+                compiled_steps.push(compile_condition(rule_id, step)?);
+            }
+            let compiled_unless = unless
+                .as_deref()
+                .map(|cond| compile_condition(rule_id, cond).map(Box::new))
+                .transpose()?;
+            Ok(CompiledCondition::Sequence {
+                steps: compiled_steps,
+                within_events: *within_events,
+                unless: compiled_unless,
+            })
+        }
+        Condition::MetricGte { field, value } => {
+            if !value.is_finite() || *value < 0.0 {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: "metric_gte.value must be finite and >= 0".to_string(),
+                });
+            }
+            if let MetricField::PresetCount { preset } = field
+                && preset.trim().is_empty()
+            {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: "metric_gte preset_count.preset must not be empty".to_string(),
+                });
+            }
+            Ok(CompiledCondition::MetricGte {
+                field: field.clone(),
+                value: *value,
+            })
+        }
+        Condition::PreCompactionErrorRepeat => Ok(CompiledCondition::PreCompactionErrorRepeat),
         Condition::All { conditions } => {
             let mut compiled = Vec::with_capacity(conditions.len());
             for item in conditions {
