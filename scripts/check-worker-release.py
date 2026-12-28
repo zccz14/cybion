@@ -34,7 +34,7 @@ if android:
         assert name in assets, f"Missing release asset: {name}"
 
 exe_assets = released_assets("zccz14/eXe", exe_manifest["version"])
-for entry in exe_manifest["desktop"] + exe_manifest["cli"]:
+for entry in exe_manifest["desktop"] + exe_manifest.get("mobile", []) + exe_manifest["cli"]:
     name = entry["asset"]
     assert name in exe_assets and name + ".sha256" in exe_assets, f"Missing eXe release asset: {name}"
 for name in ("install.sh", "install.ps1", "manifest.json", "manifest.json.sig"):
@@ -43,5 +43,5 @@ for name in ("install.sh", "install.ps1", "manifest.json", "manifest.json.sig"):
 print(
     f"Verified Worker {manifest['version']}"
     + (f" + Android {android['version']}" if android else "")
-    + f" + eXe {exe_manifest['version']} ({len(exe_manifest['desktop'])} desktop, {len(exe_manifest['cli'])} CLI): all assets and checksums are published"
+    + f" + eXe {exe_manifest['version']} ({len(exe_manifest['desktop'])} desktop, {len(exe_manifest.get('mobile', []))} mobile, {len(exe_manifest['cli'])} CLI): all assets and checksums are published"
 )

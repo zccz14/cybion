@@ -35,7 +35,7 @@ Trust is configured on the device and nowhere else:
 exe trust <the address shown on the 连接设备 page>   # on the device
 ```
 
-Then paste the address the device prints (`exe status`) into **接入设备**. The
+On desktop and mobile apps (macOS / Windows / Linux / Android APK / iOS unsigned IPA, all mirrored from Cybion's 连接设备 install guide), add this account's address directly in the app's trust list and copy the device address; on headless servers run `exe status`. Then paste the device address into **接入设备**. The
 Controller records the address as an eXe device, asks the relay whether it is
 registered and online, and from then on it is one more device in the list.
 

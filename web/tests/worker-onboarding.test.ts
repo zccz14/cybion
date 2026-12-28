@@ -102,8 +102,9 @@ test("the upgrade button shows the device-specific target version", () => {
 test("eXe release manifest drives proxied desktop and CLI downloads and trust install commands", () => {
   const exeRelease: ExeRelease = JSON.parse(readFileSync(new URL("../../exe-release.json", import.meta.url), "utf8"))
   assert.equal(exeRelease.desktop.length, 4)
+  assert.equal(exeRelease.mobile?.length, 2)
   assert.equal(exeRelease.cli.length, 5)
-  for (const app of exeRelease.desktop) {
+  for (const app of [...exeRelease.desktop, ...(exeRelease.mobile ?? [])]) {
     const url = exeDownloadUrl(exeRelease, app.asset, origin)
     assert.equal(url, `${origin}/exe-release/${exeRelease.version}/${app.asset}`)
     assert.equal(exeDownloadUrl(exeRelease, `${app.asset}.sha256`, `${origin}//`), `${url}.sha256`)

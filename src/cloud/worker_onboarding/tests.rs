@@ -1012,6 +1012,23 @@ async fn mock_exe_release_mirror(uri: axum::http::Uri) -> Response {
             b"exe-app-checksum".to_vec(),
         )
             .into_response()
+    } else if path == "/v0.13.0/exe-app-android-aarch64.apk" {
+        (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "application/vnd.android.package-archive",
+            )],
+            b"exe-android-apk-bytes".to_vec(),
+        )
+            .into_response()
+    } else if path == "/v0.13.0/exe-app-ios-aarch64.ipa" {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            b"exe-ios-ipa-bytes".to_vec(),
+        )
+            .into_response()
     } else if path == "/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz" {
         (
             StatusCode::OK,
@@ -1069,6 +1086,7 @@ async fn exe_release_downloads_mirror_official_assets_and_validate_requests() {
         .await
         .unwrap();
     assert_eq!(manifest["desktop"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["mobile"].as_array().unwrap().len(), 2);
     assert_eq!(manifest["cli"].as_array().unwrap().len(), 5);
 
     let desktop = client
@@ -1135,6 +1153,32 @@ async fn exe_release_downloads_mirror_official_assets_and_validate_requests() {
         .unwrap();
     assert_eq!(signed_manifest.status(), StatusCode::OK);
 
+    let android_apk = client
+        .get(format!(
+            "{base}/exe-release/v0.13.0/exe-app-android-aarch64.apk"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(android_apk.status(), StatusCode::OK);
+    assert_eq!(
+        &android_apk.bytes().await.unwrap()[..],
+        "exe-android-apk-bytes".as_bytes()
+    );
+
+    let ios_ipa = client
+        .get(format!(
+            "{base}/exe-release/v0.13.0/exe-app-ios-aarch64.ipa"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ios_ipa.status(), StatusCode::OK);
+    assert_eq!(
+        &ios_ipa.bytes().await.unwrap()[..],
+        "exe-ios-ipa-bytes".as_bytes()
+    );
+
     for path in [
         "exe-release/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz.exe",
         "exe-release/0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz",
@@ -1186,10 +1230,12 @@ fn exe_release_manifest_and_validation() {
         format!("https://github.com/zccz14/eXe/releases/tag/{version}")
     );
     let desktop = manifest["desktop"].as_array().unwrap();
+    let mobile = manifest["mobile"].as_array().unwrap();
     let cli = manifest["cli"].as_array().unwrap();
     assert_eq!(desktop.len(), 4);
+    assert_eq!(mobile.len(), 2);
     assert_eq!(cli.len(), 5);
-    for entry in desktop.iter().chain(cli.iter()) {
+    for entry in desktop.iter().chain(mobile.iter()).chain(cli.iter()) {
         let asset = entry["asset"].as_str().unwrap();
         assert!(
             exe_release_asset_allowed(asset),

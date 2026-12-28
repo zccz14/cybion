@@ -47,8 +47,11 @@ download(f"/worker-release/{release['version']}/cybion-worker-plan9-x86_64.tar.g
 
 exe_release = request("/api/exe-release")
 assert len(exe_release["desktop"]) == 4
+assert len(exe_release["mobile"]) == 2
 assert len(exe_release["cli"]) == 5
 verify_mirrored_asset("/exe-release", exe_release["version"], "exe-app-aarch64-apple-darwin.zip")
+verify_mirrored_asset("/exe-release", exe_release["version"], "exe-app-android-aarch64.apk")
+verify_mirrored_asset("/exe-release", exe_release["version"], "exe-app-ios-aarch64.ipa")
 verify_mirrored_asset("/exe-release", exe_release["version"], "exe-x86_64-unknown-linux-gnu.tar.gz")
 download(f"/exe-release/{exe_release['version']}/exe-plan9-x86_64.tar.gz", expected=404)
 
@@ -59,4 +62,4 @@ poll = request("/worker/v1/pairings/" + started["id"], token=secret)
 assert poll["status"] == "pending" and poll["user_id"] is None
 request("/api/worker-pairings/" + started["user_code"], data={"label": "must-not-be-created"}, expected=401)
 request("/worker/v1/pairings/" + started["id"], token=secrets.token_hex(32), expected=401)
-print(json.dumps({"controller_version": config["version"], "worker_version": release["version"], "release_download": "verified", "platforms": 5, "android_version": android["version"], "android_download": "verified", "exe_version": exe_release["version"], "exe_desktop_download": "verified", "exe_cli_download": "verified", "pairing_status": "pending", "unauthorized_approval": "rejected", "wrong_device_proof": "rejected"}))
+print(json.dumps({"controller_version": config["version"], "worker_version": release["version"], "release_download": "verified", "platforms": 5, "android_version": android["version"], "android_download": "verified", "exe_version": exe_release["version"], "exe_desktop_download": "verified", "exe_mobile_download": "verified", "exe_cli_download": "verified", "pairing_status": "pending", "unauthorized_approval": "rejected", "wrong_device_proof": "rejected"}))
