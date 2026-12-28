@@ -11,6 +11,12 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { ReflexSankey, type BayesianSankeyFlow } from "@/components/reflex-sankey"
+import {
+  ReflexArcCard,
+  type ReflexRuleSummary,
+  type RuleOrigin,
+  type RuleStage,
+} from "@/components/reflex-arc-card"
 
 type Language = "en" | "zh"
 type ReflexWindow = "24h" | "7d" | "30d"
@@ -25,8 +31,6 @@ type ReceiptCounts = {
 }
 
 type RuleVerdict = "keep_proven" | "prune_no_lift" | "prune_harmful" | "collecting"
-type RuleOrigin = "builtin" | "learned"
-type RuleStage = "active" | "candidate" | "pruned"
 
 type RuleAudit = {
   rule_id: string
@@ -136,30 +140,6 @@ type H2RootTaskAudit = {
   includes_offline_amortization: boolean
 }
 
-type CandidateReplaySummary = {
-  target_tapes: number
-  target_hits: number
-  hit_rate: number
-  clean_tapes: number
-  clean_fp_tapes: number
-  false_positive_rate: number
-}
-
-type ReflexRuleSummary = {
-  id: string
-  description: string
-  prompt: string
-  max_lag: number
-  refractory_events: number
-  max_fires_per_session: number
-  origin?: RuleOrigin
-  stage?: RuleStage
-  shadow_rate?: number
-  apply_prob?: number
-  p_better?: number
-  pruned_reason?: string | null
-  offline_replay?: CandidateReplaySummary | null
-}
 
 type PainPointSnapshot = {
   cluster_id: string
@@ -384,8 +364,8 @@ const copy = {
     colRecord: "Record",
     jumpConversation: "Context",
     jumpArchive: "Raw JSON",
-    activeRulesTitle: "Rule pack lifecycle",
-    activeRulesDesc: "Zero-LLM incremental rules running off-path per user with automatic hot-reload.",
+    activeRulesTitle: "Reflex arc details",
+    activeRulesDesc: "Complete trigger conditions (receptors), response prompts & guards (effectors), provenance, replay gates, and two-arm Bayesian posteriors.",
     originBuiltin: "Built-in",
     originLearned: "Learned",
     stageActive: "Active",
@@ -531,8 +511,8 @@ const copy = {
     colRecord: "定位记录",
     jumpConversation: "对话位置",
     jumpArchive: "原始记录",
-    activeRulesTitle: "规则包生命周期",
-    activeRulesDesc: "零 LLM、非阻塞并行运行在每条 Thread 上的用户级规则包，自动学习更新后立即热重载。",
+    activeRulesTitle: "反射弧明细",
+    activeRulesDesc: "完整呈现每条反射弧的感受器触发条件、效应器注入提示与护栏、形成溯源、离线门禁与双臂贝叶斯后验解剖。",
     originBuiltin: "内置",
     originLearned: "自动习得",
     stageActive: "正式生效",
@@ -1242,29 +1222,9 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
           <CardTitle>{t.activeRulesTitle}</CardTitle>
           <CardDescription>{t.activeRulesDesc}</CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
+        <CardContent className="flex flex-col gap-4">
           {data.rules.map((rule) => (
-            <div key={rule.id} className="rounded-md border p-3 text-sm">
-              <div className="flex flex-wrap items-center gap-2">
-                <code className="text-xs font-medium">{rule.id}</code>
-                {stageBadge(rule.stage)}
-                <Badge variant="outline">{rule.origin === "learned" ? t.originLearned : t.originBuiltin}</Badge>
-                {typeof rule.apply_prob === "number" && (
-                  <Badge variant="outline">
-                    {t.applyProbTag.replace("{pct}", fmtPct(rule.apply_prob))}
-                  </Badge>
-                )}
-                {typeof rule.shadow_rate === "number" && (
-                  <Badge variant="outline">target shadow {Math.round(rule.shadow_rate * 100)}%</Badge>
-                )}
-                <Badge variant="outline">lag ≤ {rule.max_lag}</Badge>
-                <Badge variant="outline">refractory {rule.refractory_events}</Badge>
-                <Badge variant="outline">max {rule.max_fires_per_session}/thread</Badge>
-              </div>
-              {rule.description && <p className="mt-1 text-xs text-muted-foreground">{rule.description}</p>}
-              {rule.pruned_reason && <p className="mt-1 text-xs text-muted-foreground">{rule.pruned_reason}</p>}
-              <p className="mt-2 font-mono text-xs">{rule.prompt}</p>
-            </div>
+            <ReflexArcCard key={rule.id} rule={rule} language={language} />
           ))}
         </CardContent>
       </Card>

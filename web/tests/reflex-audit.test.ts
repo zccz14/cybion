@@ -30,6 +30,8 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
           origin: "learned",
           stage: "candidate",
           shadow_rate: 0.5,
+          apply_prob: 0.5,
+          p_better: 0.5,
         },
       ],
       rule_clusters: {
@@ -223,7 +225,6 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
       assert.ok(html.includes("#908777"))
       assert.ok(html.includes("learned-pnpm-path"))
       assert.ok(html.includes("zsh:#: command not found: pnpm"))
-      assert.ok(html.includes("shadow 50%"))
       assert.ok(html.includes("+28.5 pp"))
       assert.ok(html.includes("+9.7"))
       assert.ok(html.includes("&lt;0.001"))
@@ -236,7 +237,8 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
       assert.ok(html.includes(language === "en" ? "H2 Root-Task End-to-End ITT Comparison" : "H2 根任务级端到端 ITT 对比"))
       assert.ok(html.includes(language === "en" ? "7 legacy root tasks with pre-existing execution history" : "7 个存在既有执行历史的旧根任务"))
       assert.ok(html.includes(language === "en" ? "32 of 520" : "32 / 520"))
-      assert.ok(html.includes("target shadow 50%"))
+      assert.ok(!html.includes("target shadow 50%"))
+      assert.ok(html.includes(language === "en" ? "apply 50.0%" : "应用概率 50.0%"))
     }
   } finally {
     client.clear()
@@ -564,6 +566,147 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
     }
   } finally {
     client.clear()
+    await server.close()
+  }
+})
+
+test("reflex arc card renders full nested condition AST, all primitive detectors, guards, provenance, replay gate, pruned reason, and Bayesian posterior in en & zh", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  try {
+    const { ReflexArcCard } = await server.ssrLoadModule("/src/components/reflex-arc-card.tsx")
+    const learnedRule = {
+      id: "learned-complex-arc",
+      description: "Break out of repeated bash pnpm/path failures",
+      condition: {
+        type: "all",
+        conditions: [
+          { type: "event_kind", kind: "tool_result" },
+          { type: "tool_name", tool: "bash" },
+          { type: "exit_non_zero" },
+          {
+            type: "any",
+            conditions: [
+              { type: "stderr_regex", pattern: "command not found: pnpm" },
+              { type: "stdout_regex", pattern: "ERR_PNPM" },
+              { type: "args_regex", pattern: "pnpm\\s+run" },
+              { type: "text_regex", pattern: "retry failed" },
+              { type: "cwd_regex", pattern: "/Projects/cybion" },
+              { type: "goal_regex", pattern: "deploy" },
+              { type: "consecutive_failures", min_count: 4, tool: "bash" },
+              { type: "repeated_error_signature", min_count: 3, window_events: 24 },
+              { type: "target_churn", min_touches: 5, window_events: 24 },
+              { type: "min_steps", min_events: 6 },
+              {
+                type: "lexical_score",
+                threshold: 2.5,
+                scope: "window",
+                terms: [
+                  { term: "timeout", weight: 1.5 },
+                  { term: "econnreset", weight: 2.0 },
+                ],
+              },
+            ],
+          },
+          {
+            type: "not",
+            condition: { type: "exit_code", code: 0 },
+          },
+        ],
+      },
+      prompt: "Prepend /opt/homebrew/bin before running pnpm and inspect PATH once.",
+      max_lag: 4,
+      refractory_events: 8,
+      max_fires_per_session: 2,
+      origin: "learned",
+      stage: "candidate",
+      apply_prob: 0.785,
+      p_better: 0.812,
+      created_at: 1789370000,
+      updated_at: 1789373400,
+      source_cluster_id: "cluster-pnpm-127",
+      offline_replay: {
+        target_tapes: 5,
+        target_hits: 4,
+        hit_rate: 0.8,
+        clean_tapes: 20,
+        clean_fp_tapes: 1,
+        false_positive_rate: 0.05,
+      },
+      bayesian: {
+        alpha_t: 6.5,
+        beta_t: 2.5,
+        alpha_c: 3.0,
+        beta_c: 5.0,
+        derailed_alpha_t: 1.2,
+        derailed_beta_t: 11.8,
+        derailed_alpha_c: 1.8,
+        derailed_beta_c: 10.2,
+        n_t: 5,
+        n_c: 4,
+        resolved_sum_t: 4.2,
+        stuck_sum_t: 0.6,
+        derailed_sum_t: 0.2,
+        resolved_sum_c: 1.1,
+        stuck_sum_c: 2.5,
+        derailed_sum_c: 0.4,
+        unobservable_n: 1,
+        pending_cooldown_n: 2,
+      },
+    }
+
+    const prunedRule = {
+      id: "pruned-noisy-arc",
+      description: "Noisy rule that was auto-pruned",
+      condition: { type: "consecutive_failures", min_count: 2 },
+      prompt: "Stop and re-read stderr.",
+      max_lag: 1,
+      refractory_events: 8,
+      max_fires_per_session: 1,
+      origin: "learned",
+      stage: "pruned",
+      apply_prob: 0,
+      p_better: 0.03,
+      pruned_reason: "Bayesian auto-prune no-lift (roots=5/5, P(T>C)=3.0% < 5.0%)",
+    }
+
+    for (const language of ["en", "zh"] as const) {
+      const html = renderToStaticMarkup(createElement(ReflexArcCard, { rule: learnedRule, language }))
+      assert.ok(html.includes("learned-complex-arc"))
+      assert.ok(html.includes("AND"))
+      assert.ok(html.includes("OR"))
+      assert.ok(html.includes("NOT"))
+      assert.ok(html.includes("event = tool_result"))
+      assert.ok(html.includes("tool = bash"))
+      assert.ok(html.includes("exit_code ≠ 0"))
+      assert.ok(html.includes("exit_code = 0"))
+      assert.ok(html.includes("stderr ~ /command not found: pnpm/"))
+      assert.ok(html.includes("stdout ~ /ERR_PNPM/"))
+      assert.ok(html.includes("args ~ /pnpm\\s+run/"))
+      assert.ok(html.includes("text ~ /retry failed/"))
+      assert.ok(html.includes("cwd ~ //Projects/cybion/"))
+      assert.ok(html.includes("goal ~ /deploy/"))
+      assert.ok(html.includes("timeout×1.5"))
+      assert.ok(html.includes("<details"))
+      assert.ok(html.includes("cluster-pnpm-127"))
+      assert.ok(html.includes("4/5 (80.0%)"))
+      assert.ok(html.includes("1/20 (5.0%)"))
+      assert.ok(html.includes("T: Beta(6.50, 2.50) · n=5"))
+      assert.ok(html.includes("C: Beta(3.00, 5.00) · n=4"))
+      assert.ok(html.includes("P(T &gt; C) 81.2%"))
+      assert.ok(html.includes(language === "en" ? "Receptor · Trigger Condition" : "感受器 · 触发条件"))
+      assert.ok(html.includes(language === "en" ? "Effector · Response Prompt &amp; Guards" : "效应器 · 注入提示与护栏"))
+      assert.ok(html.includes(language === "en" ? "Origin, Replay Gate &amp; Posterior" : "形成溯源、门禁与后验解剖"))
+      assert.ok(html.includes(language === "en" ? "Same error signature ≥ 3 in 24-step window" : "24 步滑窗内相同报错签名 ≥ 3 次"))
+      assert.ok(html.includes(language === "en" ? "Same target touched ≥ 5 in 24 steps" : "24 步内重复操作同一目标 ≥ 5 次"))
+      assert.ok(html.includes(language === "en" ? "Consecutive failures ≥ 4 (bash)" : "连续失败 ≥ 4 次（bash）"))
+      assert.ok(html.includes(language === "en" ? "Steps ≥ 6" : "步数 ≥ 6"))
+      assert.ok(html.includes(language === "en" ? "Pending cooldown 2" : "待冷却 2"))
+
+      const prunedHtml = renderToStaticMarkup(createElement(ReflexArcCard, { rule: prunedRule, language }))
+      assert.ok(prunedHtml.includes("Bayesian auto-prune no-lift"))
+      assert.ok(prunedHtml.includes(language === "en" ? "0% (Pruned)" : "0%（已淘汰）"))
+    }
+  } finally {
     await server.close()
   }
 })
