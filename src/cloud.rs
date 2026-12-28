@@ -204,7 +204,10 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 82 stores per-user Reflex rules, trainer state, evolution log, pain-point
 // snapshots, incremental thread scan watermarks, and immutable eval ledger
 // directly in each user's SQLite database (retiring sidecar JSON files).
-const USER_SCHEMA_VERSION: i64 = 83;
+// 84 removes legacy RCT `stage`, `shadow_rate`, and `pruned_reason` columns from
+// `reflex_rules` and introduces the `reflex_retired_rules` tombstone table so
+// every rule in `reflex_rules` evolves purely via continuous Bayesian `apply_prob`.
+const USER_SCHEMA_VERSION: i64 = 84;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2382,6 +2385,12 @@ CREATE TABLE IF NOT EXISTS voice_settings (
   filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS reflex_retired_rules (
+  rule_id TEXT PRIMARY KEY,
+  source_cluster_id TEXT,
+  retired_at INTEGER NOT NULL,
+  reason TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reflex_rules (
   id TEXT PRIMARY KEY,
   description TEXT NOT NULL,
@@ -2393,11 +2402,8 @@ CREATE TABLE IF NOT EXISTS reflex_rules (
   refractory_events INTEGER NOT NULL,
   max_fires_per_session INTEGER NOT NULL,
   origin TEXT NOT NULL CHECK(origin IN ('builtin','learned')),
-  stage TEXT NOT NULL CHECK(stage IN ('active','candidate','pruned')),
-  shadow_rate REAL NOT NULL,
   source_cluster_id TEXT,
   offline_replay_json TEXT,
-  pruned_reason TEXT,
   bayesian_json TEXT NOT NULL,
   apply_prob REAL NOT NULL,
   created_at INTEGER NOT NULL,
@@ -2974,6 +2980,68 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
                 )
                 .map_err(ApiError::internal)?;
         }
+    }
+    // Schema 84 retires the legacy RCT `stage`, `shadow_rate`, and `pruned_reason`
+    // columns from `reflex_rules`: existing `stage = 'pruned'` rows move into
+    // `reflex_retired_rules` (tombstone table preventing built-in resurrection or
+    // duplicate cluster re-learning) and `reflex_rules` is rebuilt cleanly.
+    let has_legacy_reflex_stage: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reflex_rules') WHERE name IN ('stage','shadow_rate','pruned_reason'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_legacy_reflex_stage {
+        let now_ts = now();
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO reflex_retired_rules (rule_id, source_cluster_id, retired_at, reason)
+                 SELECT id,
+                        source_cluster_id,
+                        CASE WHEN updated_at > 0 THEN updated_at ELSE ?1 END,
+                        COALESCE(NULLIF(TRIM(pruned_reason), ''), 'migrated_from_pruned')
+                 FROM reflex_rules
+                 WHERE stage = 'pruned'",
+                [now_ts],
+            )
+            .map_err(ApiError::internal)?;
+        transaction
+            .execute_batch(
+                "CREATE TABLE reflex_rules_v84 (
+                   id TEXT PRIMARY KEY,
+                   description TEXT NOT NULL,
+                   condition_json TEXT NOT NULL,
+                   cancel_if_json TEXT,
+                   decision_gate_json TEXT,
+                   prompt TEXT NOT NULL,
+                   max_lag INTEGER NOT NULL,
+                   refractory_events INTEGER NOT NULL,
+                   max_fires_per_session INTEGER NOT NULL,
+                   origin TEXT NOT NULL CHECK(origin IN ('builtin','learned')),
+                   source_cluster_id TEXT,
+                   offline_replay_json TEXT,
+                   bayesian_json TEXT NOT NULL,
+                   apply_prob REAL NOT NULL,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   sort_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO reflex_rules_v84 (
+                   id, description, condition_json, cancel_if_json, decision_gate_json,
+                   prompt, max_lag, refractory_events, max_fires_per_session, origin,
+                   source_cluster_id, offline_replay_json, bayesian_json, apply_prob,
+                   created_at, updated_at, sort_order
+                 )
+                 SELECT
+                   id, description, condition_json, cancel_if_json, decision_gate_json,
+                   prompt, max_lag, refractory_events, max_fires_per_session, origin,
+                   source_cluster_id, offline_replay_json, bayesian_json, apply_prob,
+                   created_at, updated_at, sort_order
+                 FROM reflex_rules
+                 WHERE stage != 'pruned';
+                 DROP TABLE reflex_rules;
+                 ALTER TABLE reflex_rules_v84 RENAME TO reflex_rules;",
+            )
+            .map_err(ApiError::internal)?;
     }
     // Schema 74 adds `master_thread_id` to `voice_settings` so Voice Desk runs
     // on a real persistent Cybion Thread with multi-turn memory, prompt caching,

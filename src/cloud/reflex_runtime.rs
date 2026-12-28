@@ -32,7 +32,7 @@ use super::reflex_scan_cache::{
 };
 use super::reflex_store::{
     CandidateReplaySummary, EvolutionEvent, ManagedReflexRule, PainPointSnapshot, RuleOrigin,
-    RuleStage, UserReflexStore, load_user_store_from_db,
+    UserReflexStore, load_user_store_from_db,
 };
 use super::*;
 use regex::Regex;
@@ -206,16 +206,12 @@ pub(super) struct ReflexRuleSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) decision_gate: Option<DecisionGate>,
     pub(super) origin: RuleOrigin,
-    pub(super) stage: RuleStage,
-    pub(super) shadow_rate: f64,
     pub(super) apply_prob: f64,
     pub(super) p_better: f64,
     pub(super) created_at: i64,
     pub(super) updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) source_cluster_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) pruned_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) offline_replay: Option<CandidateReplaySummary>,
     pub(super) bayesian: BayesianRuleSnapshot,
@@ -226,10 +222,9 @@ pub(super) struct ReflexEvolutionSummary {
     pub(super) auto_train_enabled: bool,
     pub(super) last_run_at: Option<i64>,
     pub(super) last_consolidate_at: Option<i64>,
-    pub(super) active_rules: usize,
-    pub(super) candidate_rules: usize,
-    pub(super) pruned_rules: usize,
+    pub(super) total_rules: usize,
     pub(super) learned_rules: usize,
+    pub(super) retired_rules: usize,
     pub(super) uncovered_pain_points: Vec<PainPointSnapshot>,
     pub(super) recent_evolution: Vec<EvolutionEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -358,7 +353,6 @@ struct UserPackRuntime {
     store: UserReflexStore,
     compiled: CompiledPack,
     apply_probs: HashMap<String, f64>,
-    rule_stages: HashMap<String, RuleStage>,
 }
 
 struct CachedAuditResponse {
@@ -565,14 +559,9 @@ impl ReflexHub {
         enabled: bool,
     ) -> Result<Self, super::reflex::pack::PackError> {
         let shadow_rate = shadow_rate.clamp(0.0, 1.0);
-        let store = UserReflexStore::from_pack(pack, RuleOrigin::Builtin, shadow_rate);
-        let (_pack, compiled, _shadow_rates) = store.compile_active()?;
+        let store = UserReflexStore::from_pack(pack, RuleOrigin::Builtin);
+        let (_pack, compiled) = store.compile_active()?;
         let apply_probs = store.apply_probs();
-        let rule_stages = store
-            .rules
-            .iter()
-            .map(|r| (r.rule.id.clone(), r.stage))
-            .collect();
         let policy_fingerprint = store.runtime_policy_fingerprint()?;
         let runtime = Arc::new(UserPackRuntime {
             pack_source: "custom".to_owned(),
@@ -580,7 +569,6 @@ impl ReflexHub {
             store,
             compiled,
             apply_probs,
-            rule_stages,
         });
         Ok(Self {
             data_dir: PathBuf::new(),
@@ -639,16 +627,11 @@ impl ReflexHub {
         user_id: &str,
         store: UserReflexStore,
     ) -> Result<(), super::reflex::pack::PackError> {
-        let (_pack, compiled, _shadow_rates) = store.compile_active()?;
+        let (_pack, compiled) = store.compile_active()?;
         let apply_probs = store.apply_probs();
         let policy_fingerprint = store.runtime_policy_fingerprint()?;
         let has_learned = store.rules.iter().any(|r| r.origin == RuleOrigin::Learned)
             || !store.evolution_log.is_empty();
-        let rule_stages = store
-            .rules
-            .iter()
-            .map(|r| (r.rule.id.clone(), r.stage))
-            .collect();
         let runtime = Arc::new(UserPackRuntime {
             pack_source: if has_learned {
                 "evolved".to_owned()
@@ -659,7 +642,6 @@ impl ReflexHub {
             store,
             compiled,
             apply_probs,
-            rule_stages,
         });
         let policy_changed = if let Ok(mut guard) = self.user_packs.lock() {
             let prev = guard.insert(user_id.to_owned(), runtime);
@@ -705,7 +687,6 @@ impl ReflexHub {
             store,
             compiled: existing.compiled.clone(),
             apply_probs: existing.apply_probs.clone(),
-            rule_stages: existing.rule_stages.clone(),
         });
         if let Ok(mut guard) = self.user_packs.lock() {
             guard.insert(user_id.to_owned(), runtime);
@@ -726,8 +707,7 @@ impl ReflexHub {
         {
             return Ok(existing.clone());
         }
-        let loaded =
-            load_user_eval_ledger_from_db(connection, &self.data_dir, user_id, self.shadow_rate)?;
+        let loaded = load_user_eval_ledger_from_db(connection, &self.data_dir, user_id)?;
         if let Ok(mut guard) = self.eval_ledgers.lock() {
             guard.insert(user_id.to_owned(), loaded.clone());
         }
@@ -753,8 +733,7 @@ impl ReflexHub {
         {
             return Ok(existing.clone());
         }
-        let loaded =
-            load_user_scan_cache_from_db(connection, &self.data_dir, user_id, self.shadow_rate)?;
+        let loaded = load_user_scan_cache_from_db(connection, &self.data_dir, user_id)?;
         if let Ok(mut guard) = self.scan_caches.lock() {
             guard.insert(user_id.to_owned(), loaded.clone());
         }
@@ -807,11 +786,9 @@ impl ReflexHub {
         {
             return Ok(Arc::clone(existing));
         }
-        let (store, pack_source) =
-            load_user_store_from_db(connection, &self.data_dir, user_id, self.shadow_rate)?;
-        let (_pack, compiled, _shadow_rates) = store.compile_active().unwrap_or_else(|_| {
-            let fallback =
-                UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin, self.shadow_rate);
+        let (store, pack_source) = load_user_store_from_db(connection, &self.data_dir, user_id)?;
+        let (_pack, compiled) = store.compile_active().unwrap_or_else(|_| {
+            let fallback = UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin);
             fallback
                 .compile_active()
                 .expect("built-in Reflex pack must compile")
@@ -820,18 +797,12 @@ impl ReflexHub {
         let policy_fingerprint = store
             .runtime_policy_fingerprint()
             .unwrap_or_else(|_| compiled.pack_hash.clone());
-        let rule_stages = store
-            .rules
-            .iter()
-            .map(|r| (r.rule.id.clone(), r.stage))
-            .collect();
         let runtime = Arc::new(UserPackRuntime {
             pack_source,
             policy_fingerprint,
             store,
             compiled,
             apply_probs,
-            rule_stages,
         });
         if let Ok(mut guard) = self.user_packs.lock() {
             guard.insert(user_id.to_owned(), Arc::clone(&runtime));
@@ -1068,11 +1039,6 @@ impl ReflexHub {
                 };
             #[cfg(not(test))]
             let effective_apply_prob = rule_apply_prob;
-            let rule_stage = runtime
-                .rule_stages
-                .get(&hint.reflex_id)
-                .copied()
-                .unwrap_or(RuleStage::Active);
             let (status, shadow_scope, recorded_apply_prob) = match active_assignment.as_ref() {
                 Some(assignment) => match assignment.arm {
                     ExperimentArm::ShadowControl => (
@@ -1081,7 +1047,7 @@ impl ReflexHub {
                         effective_apply_prob,
                     ),
                     ExperimentArm::Treatment => {
-                        if rule_stage == RuleStage::Pruned || effective_apply_prob <= 0.0 {
+                        if effective_apply_prob <= 0.0 {
                             (
                                 HintFeedbackStatus::ShadowWithheld,
                                 "bayesian_within_treatment",
@@ -1108,7 +1074,7 @@ impl ReflexHub {
                 },
                 None => {
                     // Legacy pre-existing root thread excluded from H2 ITT; still follows per-rule Bayesian apply_prob.
-                    if rule_stage == RuleStage::Pruned || effective_apply_prob <= 0.0 {
+                    if effective_apply_prob <= 0.0 {
                         (HintFeedbackStatus::ShadowWithheld, "legacy_ineligible", 0.0)
                     } else if should_apply_bayesian(
                         &root_session_key,
@@ -1319,7 +1285,7 @@ impl ReflexHub {
             .map(|row| (row.rule_id.as_str(), row.window_pending_cooldown))
             .collect();
 
-        let rules = runtime
+        let mut rules: Vec<ReflexRuleSummary> = runtime
             .store
             .rules
             .iter()
@@ -1331,9 +1297,16 @@ impl ReflexHub {
                 build_rule_summary(item, pending_cooldown_n)
             })
             .collect();
+        rules.sort_by(|a, b| {
+            b.apply_prob
+                .total_cmp(&a.apply_prob)
+                .then_with(|| {
+                    (b.bayesian.n_t + b.bayesian.n_c).cmp(&(a.bayesian.n_t + a.bayesian.n_c))
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
-        let (active_rules, candidate_rules, pruned_rules, learned_rules) =
-            runtime.store.stage_counts();
+        let (total_rules, learned_rules, retired_rules) = runtime.store.rule_counts();
         let mut recent_evolution = runtime.store.evolution_log.clone();
         recent_evolution.reverse();
         recent_evolution.truncate(20);
@@ -1342,10 +1315,9 @@ impl ReflexHub {
             auto_train_enabled: self.auto_train_enabled,
             last_run_at: runtime.store.trainer.last_run_at,
             last_consolidate_at: runtime.store.trainer.last_consolidate_at,
-            active_rules,
-            candidate_rules,
-            pruned_rules,
+            total_rules,
             learned_rules,
+            retired_rules,
             uncovered_pain_points: runtime.store.trainer.uncovered_pain_points.clone(),
             recent_evolution,
             last_error: runtime.store.trainer.last_error.clone(),
@@ -1473,14 +1445,11 @@ fn build_rule_summary(item: &ManagedReflexRule, pending_cooldown_n: usize) -> Re
         cancel_if: item.rule.cancel_if.clone(),
         decision_gate: item.rule.decision_gate.clone(),
         origin: item.origin,
-        stage: item.stage,
-        shadow_rate: item.shadow_rate,
         apply_prob: item.effective_apply_prob(),
         p_better: item.bayesian.p_better(),
         created_at: item.created_at,
         updated_at: item.updated_at,
         source_cluster_id: item.source_cluster_id.clone(),
-        pruned_reason: item.pruned_reason.clone(),
         offline_replay: item.offline_replay.clone(),
         bayesian: BayesianRuleSnapshot {
             alpha_t: item.bayesian.alpha_t,

@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
-import type { ReflexRuleSummary, RuleOrigin, RuleStage } from "@/components/reflex-arc-card"
+import type { ReflexRuleSummary, RuleOrigin } from "@/components/reflex-arc-card"
 import {
   classifyRuleEffectiveness,
   fmtNum,
@@ -28,12 +28,9 @@ import {
   type ReflexWindow,
 } from "@/components/reflex-shared"
 
-type StageFilter = "all" | RuleStage
-
 type MergedArcItem = {
   id: string
   description: string
-  stage: RuleStage
   origin: RuleOrigin
   applyProb: number
   priorApplyProb: number
@@ -68,28 +65,19 @@ const copy = {
     engineNoNorm: "Norm key not configured",
     engineCost: "{calls} evals · {cost}",
     cooldownPill: "{hours}h cooldown",
-    kpiActiveArcs: "Active reflex arcs",
-    kpiTrialArcs: "In trial",
-    kpiPrunedArcs: "Pruned",
+    kpiTotalArcs: "Reflex arcs",
+    kpiLearnedArcs: "Auto-learned",
     kpiDelivered: "Delivered in window",
     kpiCooldownPending: "24h cooldown pending",
+    kpiRetiredArcs: "Auto-retired",
     arcsTitle: "Reflex arcs",
-    arcsDesc: "Each reflex arc is an isolated closed loop with its own trigger condition, prompt, Sankey flow, and two-arm Bayesian posterior. Select an arc to inspect its evidence.",
-    filterAll: "All",
-    filterActive: "Active",
-    filterCandidate: "Trial",
-    filterPruned: "Pruned",
-    arcsEmpty: "No reflex arcs match this filter.",
+    arcsDesc: "Ordered by continuous Bayesian strength (apply_prob). Every arc starts at a 50% Beta(2, 2) prior, adapts in [5%, 95%] from blinded 24h evaluations, and retires automatically if proven harmful or ineffective.",
+    arcsEmpty: "No reflex arcs configured yet.",
     originBuiltin: "Built-in",
     originLearned: "Learned",
-    stageActive: "Active",
-    stageCandidate: "Trial",
-    stagePruned: "Pruned",
     effScaling: "Effective · Scaling up",
     effObserving: "Observing · Collecting",
     effDecaying: "Underperforming · Watch",
-    effPrunedHarmful: "Harmful · Pruned",
-    effPrunedNoLift: "No lift · Pruned",
     colArc: "Reflex arc",
     colApplyProb: "Apply prob (50% → now)",
     colPBetter: "P(T > C)",
@@ -98,7 +86,6 @@ const copy = {
     colResolved: "Resolved (T / C)",
     colCooldown: "Cooldown",
     viewDetails: "Inspect",
-    prunedZero: "0% (Pruned)",
     h2Title: "H2 Root-Task End-to-End ITT Comparison",
     h2Desc: "Global product-level economics: compares hint injection vs. shadow withhold across pre-assigned root tasks (including subthreads and unexposed roots).",
     h2StatusCollecting: "Collecting (need ≥ {n} settled/arm)",
@@ -129,7 +116,7 @@ const copy = {
     h2NoteLegacyIneligible: "{n} legacy root tasks with pre-existing execution history were marked ineligible and excluded from ITT.",
     h2NoteUnassigned: "{n} legacy root tasks in this window had no pre-trigger assignment and are excluded from ITT.",
     evolutionTitle: "Autonomous learning & uncovered pain points",
-    evolutionDesc: "Background conditioning mines uncovered repeating failures, gates candidates via offline replay, and automatically promotes or prunes reflex arcs.",
+    evolutionDesc: "Background conditioning mines uncovered repeating failures, gates synthesized arcs via offline replay, and retires arcs proven harmful or without lift.",
     metricLearned: "Auto-learned",
     lastTrainRun: "Last patrol",
     lastConsolidate: "Last consolidation",
@@ -141,11 +128,9 @@ const copy = {
     colAffectedTapes: "Threads",
     colUncoveredRepeats: "Uncovered repeats",
     evolutionLogHeading: "Recent global evolution decisions",
-    evolutionEmpty: "No automatic promotions, prunings, or newly synthesized rules yet. The trainer runs silently in the background.",
-    evLearned: "Trial admitted",
-    evPromoted: "Promoted",
-    evPrunedNoLift: "Pruned (no lift)",
-    evPrunedHarmful: "Pruned (harmful)",
+    evolutionEmpty: "No newly learned or auto-retired reflex arcs yet. The trainer runs silently in the background.",
+    evLearned: "Learned",
+    evRetired: "Auto-retired",
     evRejected: "Gate rejected",
   },
   zh: {
@@ -169,28 +154,19 @@ const copy = {
     engineNoNorm: "未配置 Norm 密钥",
     engineCost: "{calls} 次盲评 · {cost}",
     cooldownPill: "{hours}h 冷却",
-    kpiActiveArcs: "活跃反射弧",
-    kpiTrialArcs: "试跑中",
-    kpiPrunedArcs: "已淘汰",
-    kpiDelivered: "窗口内总送达",
+    kpiTotalArcs: "反射弧数",
+    kpiLearnedArcs: "自动习得",
+    kpiDelivered: "窗口内触发送达",
     kpiCooldownPending: "24h 冷却待评",
+    kpiRetiredArcs: "已自动退场",
     arcsTitle: "反射弧列表",
-    arcsDesc: "每条反射弧都是逻辑隔离的独立闭环，拥有专属的触发条件、提示词、桑基图流向与双臂贝叶斯后验。点击任意一条进入详情页解剖。",
-    filterAll: "全部",
-    filterActive: "正式生效",
-    filterCandidate: "试跑中",
-    filterPruned: "已淘汰",
-    arcsEmpty: "当前筛选条件下暂无反射弧。",
+    arcsDesc: "按连续贝叶斯强度（apply_prob）降序排列。每条反射弧均以 50% Beta(2, 2) 对称先验起步，依据 24h 冷却后匿名盲评在 [5%, 95%] 连续自适应演化，证实有害或无效时自动退场。",
+    arcsEmpty: "当前暂无反射弧。",
     originBuiltin: "内置",
     originLearned: "自动习得",
-    stageActive: "正式生效",
-    stageCandidate: "试跑中",
-    stagePruned: "已淘汰",
     effScaling: "有效放量中",
     effObserving: "观察收集中",
     effDecaying: "衰减观察",
-    effPrunedHarmful: "有害已淘汰",
-    effPrunedNoLift: "无效已淘汰",
     colArc: "反射弧",
     colApplyProb: "贝叶斯应用概率",
     colPBetter: "P(T > C)",
@@ -199,7 +175,6 @@ const copy = {
     colResolved: "破局率 (T / C)",
     colCooldown: "待评",
     viewDetails: "查看详情",
-    prunedZero: "0%（已淘汰）",
     h2Title: "H2 根任务级端到端 ITT 对比",
     h2Desc: "产品级全局经济账本：按触发前预分配的根任务（含整棵子线程树与未触发根任务）评估开启整套条件反射是否节省成本、Token 与耗时。",
     h2StatusCollecting: "样本收集中（每臂需 ≥ {n} 已结算根任务）",
@@ -230,7 +205,7 @@ const copy = {
     h2NoteLegacyIneligible: "窗口内有 {n} 个存在既有执行历史的旧根任务已标记为不入组（legacy_ineligible），未混入 ITT。",
     h2NoteUnassigned: "窗口内另有 {n} 个尚未写入触发前分配账本的旧根任务，未混入 ITT 统计。",
     evolutionTitle: "自动学习与未覆盖痛点",
-    evolutionDesc: "后台持续挖掘未被覆盖的复犯痛点、经历史磁带离线回放门禁合成候选反射弧，并基于双臂贝叶斯后验自动晋升或淘汰。",
+    evolutionDesc: "后台持续挖掘未被覆盖的复犯痛点、经历史磁带离线回放门禁习得新反射弧，并对证实有害或无增益的反射弧执行自动退场。",
     metricLearned: "自动习得反射弧",
     lastTrainRun: "上次巡检",
     lastConsolidate: "上次巩固",
@@ -242,11 +217,9 @@ const copy = {
     colAffectedTapes: "涉及线程",
     colUncoveredRepeats: "未覆盖复犯",
     evolutionLogHeading: "最近全局演化决策",
-    evolutionEmpty: "尚无自动晋升、自动淘汰或新学规则记录。后台学习器正静默巡检中。",
-    evLearned: "新学入试跑",
-    evPromoted: "自动晋升",
-    evPrunedNoLift: "无增益自动淘汰",
-    evPrunedHarmful: "有害自动淘汰",
+    evolutionEmpty: "尚无新学或自动退场记录。后台学习器正静默巡检中。",
+    evLearned: "自动习得",
+    evRetired: "自动退场",
     evRejected: "离线门禁拦截",
   },
 } as const
@@ -272,9 +245,8 @@ function mergeArcs(
   for (const rule of rules) {
     seen.add(rule.id)
     const row = bayesMap.get(rule.id)
-    const stage: RuleStage = row?.stage ?? rule.stage ?? "active"
     const origin: RuleOrigin = row?.origin ?? rule.origin ?? "builtin"
-    const applyProb = stage === "pruned" ? 0 : (row?.apply_prob ?? rule.apply_prob ?? 0.5)
+    const applyProb = row?.apply_prob ?? rule.apply_prob ?? 0.5
     const priorApplyProb = row?.prior_apply_prob ?? 0.5
     const pBetter = row?.p_better ?? rule.p_better ?? 0.5
     const nT = row?.n_t ?? rule.bayesian?.n_t ?? 0
@@ -295,7 +267,6 @@ function mergeArcs(
     merged.push({
       id: rule.id,
       description: rule.description,
-      stage,
       origin,
       applyProb,
       priorApplyProb,
@@ -314,9 +285,8 @@ function mergeArcs(
     merged.push({
       id: row.rule_id,
       description: "",
-      stage: row.stage,
       origin: row.origin,
-      applyProb: row.stage === "pruned" ? 0 : row.apply_prob,
+      applyProb: row.apply_prob,
       priorApplyProb: row.prior_apply_prob,
       pBetter: row.p_better,
       nT: row.n_t,
@@ -324,17 +294,22 @@ function mergeArcs(
       resolvedRateT: row.resolved_rate_t,
       resolvedRateC: row.resolved_rate_c,
       pendingCooldown: row.window_pending_cooldown,
-      effectiveness: classifyRuleEffectiveness({ stage: row.stage, pruned_reason: row.pruned_reason }, row),
+      effectiveness: classifyRuleEffectiveness({ apply_prob: row.apply_prob, p_better: row.p_better }, row),
     })
   }
 
+  merged.sort((a, b) => {
+    if (b.applyProb !== a.applyProb) return b.applyProb - a.applyProb
+    const nDiff = (b.nT + b.nC) - (a.nT + a.nC)
+    if (nDiff !== 0) return nDiff
+    return a.id.localeCompare(b.id)
+  })
   return merged
 }
 
 export function ReflexAudit({ language, sessionId, request }: Props) {
   const t = copy[language]
   const [window, setWindow] = useState<ReflexWindow>("30d")
-  const [stageFilter, setStageFilter] = useState<StageFilter>("all")
   const query = useQuery({
     queryKey: ["reflex-audit", sessionId, window],
     queryFn: ({ signal }) => request<ReflexAuditResponse>(`/api/reflex/audit?window=${window}`, { signal }),
@@ -369,16 +344,13 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
   const bayesian = data.bayesian_audit
   const allArcs = mergeArcs(data.rules, bayesian?.rules)
 
-  const activeCount = evolution?.active_rules ?? allArcs.filter((a) => a.stage === "active").length
-  const candidateCount = evolution?.candidate_rules ?? allArcs.filter((a) => a.stage === "candidate").length
-  const prunedCount = evolution?.pruned_rules ?? allArcs.filter((a) => a.stage === "pruned").length
+  const totalCount = evolution?.total_rules ?? allArcs.length
+  const learnedCount = evolution?.learned_rules ?? allArcs.filter((a) => a.origin === "learned").length
+  const retiredCount = evolution?.retired_rules ?? 0
   const totalDelivered = bayesian?.sankey.delivered_t ?? data.audit?.total_delivered ?? 0
   const totalPendingCooldown = bayesian
     ? bayesian.sankey.t_pending_cooldown + bayesian.sankey.c_pending_cooldown
     : allArcs.reduce((sum, arc) => sum + arc.pendingCooldown, 0)
-
-  const filteredArcs =
-    stageFilter === "all" ? allArcs : allArcs.filter((arc) => arc.stage === stageFilter)
 
   const packSourceLabel =
     data.pack_source === "evolved"
@@ -387,22 +359,12 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
         ? t.packSourceCustom
         : t.packSourceBuiltin
 
-  const stageBadge = (stage: RuleStage) => {
-    if (stage === "candidate") return <Badge variant="secondary">{t.stageCandidate}</Badge>
-    if (stage === "pruned") return <Badge variant="outline">{t.stagePruned}</Badge>
-    return <Badge>{t.stageActive}</Badge>
-  }
-
   const effectivenessBadge = (kind: EffectivenessKind) => {
     switch (kind) {
       case "effective_scaling":
         return <Badge className="border-emerald-500/30 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300">{t.effScaling}</Badge>
       case "decaying_watch":
         return <Badge className="border-amber-500/30 bg-amber-500/15 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300">{t.effDecaying}</Badge>
-      case "pruned_harmful":
-        return <Badge variant="destructive">{t.effPrunedHarmful}</Badge>
-      case "pruned_no_lift":
-        return <Badge variant="secondary">{t.effPrunedNoLift}</Badge>
       case "observing":
       default:
         return <Badge variant="outline">{t.effObserving}</Badge>
@@ -410,19 +372,12 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
   }
 
   const evolutionBadge = (kind: string) => {
-    if (kind === "promoted_active") return <Badge>{t.evPromoted}</Badge>
-    if (kind === "learned_candidate") return <Badge variant="secondary">{t.evLearned}</Badge>
-    if (kind === "pruned_harmful") return <Badge variant="destructive">{t.evPrunedHarmful}</Badge>
-    if (kind === "pruned_no_lift") return <Badge variant="secondary">{t.evPrunedNoLift}</Badge>
+    if (kind === "learned" || kind === "learned_candidate") return <Badge variant="secondary">{t.evLearned}</Badge>
+    if (kind === "retired" || kind === "pruned_harmful" || kind === "pruned_no_lift") {
+      return <Badge variant="destructive">{t.evRetired}</Badge>
+    }
     return <Badge variant="outline">{t.evRejected}</Badge>
   }
-
-  const filterOptions: Array<{ key: StageFilter; label: string; count: number }> = [
-    { key: "all", label: t.filterAll, count: allArcs.length },
-    { key: "active", label: t.filterActive, count: allArcs.filter((a) => a.stage === "active").length },
-    { key: "candidate", label: t.filterCandidate, count: allArcs.filter((a) => a.stage === "candidate").length },
-    { key: "pruned", label: t.filterPruned, count: allArcs.filter((a) => a.stage === "pruned").length },
-  ]
 
   return (
     <div className="flex flex-col gap-6">
@@ -469,40 +424,22 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
           </div>
 
           <dl className="grid grid-cols-2 gap-x-6 gap-y-4 border-t pt-4 sm:grid-cols-3 lg:grid-cols-5">
-            <div><dt className="text-xs text-muted-foreground">{t.kpiActiveArcs}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{activeCount}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">{t.kpiTrialArcs}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{candidateCount}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">{t.kpiPrunedArcs}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{prunedCount}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.kpiTotalArcs}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{totalCount}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.kpiLearnedArcs}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{learnedCount}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.kpiDelivered}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{totalDelivered}</dd></div>
             <div><dt className="text-xs text-muted-foreground">{t.kpiCooldownPending}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{totalPendingCooldown}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t.kpiRetiredArcs}</dt><dd className="mt-1 font-mono text-xl font-semibold tabular-nums">{retiredCount}</dd></div>
           </dl>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <CardTitle>{t.arcsTitle}</CardTitle>
-              <CardDescription className="mt-1">{t.arcsDesc}</CardDescription>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t.arcsTitle}>
-              {filterOptions.map((opt) => (
-                <Button
-                  key={opt.key}
-                  type="button"
-                  size="sm"
-                  variant={stageFilter === opt.key ? "default" : "outline"}
-                  onClick={() => setStageFilter(opt.key)}
-                  className="h-7 px-2.5 text-xs tabular-nums"
-                >
-                  {opt.label} ({opt.count})
-                </Button>
-              ))}
-            </div>
-          </div>
+          <CardTitle>{t.arcsTitle}</CardTitle>
+          <CardDescription>{t.arcsDesc}</CardDescription>
         </CardHeader>
         <CardContent>
-          {filteredArcs.length === 0 ? (
+          {allArcs.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">{t.arcsEmpty}</p>
           ) : (
             <div className="overflow-x-auto">
@@ -520,8 +457,7 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {filteredArcs.map((arc) => {
-                    const isPruned = arc.stage === "pruned"
+                  {allArcs.map((arc) => {
                     const pct = Math.round(arc.applyProb * 1000) / 10
                     const priorPct = Math.round(arc.priorApplyProb * 100)
                     const barWidth = Math.max(0, Math.min(100, arc.applyProb * 100))
@@ -532,7 +468,6 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                           <Link to={href} className="flex flex-col gap-1 focus:outline-none">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <code className="font-mono text-xs font-semibold text-foreground group-hover:underline">{arc.id}</code>
-                              {stageBadge(arc.stage)}
                               <Badge variant="outline" className="text-[11px]">
                                 {arc.origin === "learned" ? t.originLearned : t.originBuiltin}
                               </Badge>
@@ -545,15 +480,14 @@ export function ReflexAudit({ language, sessionId, request }: Props) {
                         <td className="px-3 py-3 align-middle">
                           <div className="flex min-w-[8.5rem] flex-col gap-1">
                             <div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
-                              {isPruned ? <span className="text-destructive">{t.prunedZero}</span> : <span>{priorPct}% → {pct.toFixed(1)}%</span>}
+                              <span>{priorPct}% → {pct.toFixed(1)}%</span>
                             </div>
                             <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                               <div
                                 className={
-                                  isPruned ? "h-full bg-destructive"
-                                    : arc.applyProb >= 0.65 ? "h-full bg-emerald-500"
-                                      : arc.applyProb <= 0.35 ? "h-full bg-amber-500"
-                                        : "h-full bg-foreground/70"
+                                  arc.applyProb >= 0.65 ? "h-full bg-emerald-500"
+                                    : arc.applyProb <= 0.35 ? "h-full bg-amber-500"
+                                      : "h-full bg-foreground/70"
                                 }
                                 style={{ width: `${barWidth}%` }}
                               />

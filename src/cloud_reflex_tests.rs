@@ -701,8 +701,7 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
         .find(|r| r.rule.id == "learned-pnpm-path")
         .expect("learned rule added");
     assert_eq!(candidate.origin, reflex_store::RuleOrigin::Learned);
-    assert_eq!(candidate.stage, reflex_store::RuleStage::Candidate);
-    assert!((candidate.shadow_rate - reflex_store::CANDIDATE_SHADOW_RATE).abs() < 1e-6);
+    assert!((candidate.effective_apply_prob() - 0.50).abs() < 1e-6);
 
     // Persist into user SQLite and hot-reload into ReflexHub, then verify live firing without restart.
     reflex_store::save_user_store_to_db(&conn, &store).unwrap();
@@ -872,28 +871,11 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
     )
     .await
     .unwrap();
-    assert_eq!(sum_evolve.promoted, 1);
-    assert_eq!(sum_evolve.pruned, 1);
+    assert_eq!(sum_evolve.retired, 0);
 
-    let promoted = store
-        .rules
-        .iter()
-        .find(|r| r.rule.id == "learned-pnpm-path")
-        .unwrap();
-    assert_eq!(promoted.stage, reflex_store::RuleStage::Active);
-    assert!((promoted.shadow_rate - 0.20).abs() < 1e-6);
-
-    let pruned = store
-        .rules
-        .iter()
-        .find(|r| r.rule.id == "github-403-use-gh")
-        .unwrap();
-    assert_eq!(pruned.stage, reflex_store::RuleStage::Pruned);
-    assert!(pruned.pruned_reason.is_some());
-
-    // Active compiled pack now excludes the pruned rule.
-    let (_pack, compiled, _) = store.compile_active().unwrap();
-    assert!(compiled.rules.iter().all(|r| r.id != "github-403-use-gh"));
+    // Active compiled pack contains both builtin and learned rules under continuous Bayesian strength.
+    let (_pack, compiled) = store.compile_active().unwrap();
+    assert!(compiled.rules.iter().any(|r| r.id == "github-403-use-gh"));
     assert!(compiled.rules.iter().any(|r| r.id == "learned-pnpm-path"));
 }
 
@@ -1054,7 +1036,6 @@ fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candid
     let mut store = reflex_store::UserReflexStore::from_pack(
         reflex_runtime::builtin_pack(),
         reflex_store::RuleOrigin::Builtin,
-        0.20,
     );
     store.rules.push(reflex_store::ManagedReflexRule {
         rule: super::reflex::pack::ReflexRule {
@@ -1079,11 +1060,8 @@ fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candid
             decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
-        stage: reflex_store::RuleStage::Candidate,
-        shadow_rate: 0.50,
         created_at: now_ts,
         updated_at: now_ts,
-        pruned_reason: None,
         offline_replay: None,
         source_cluster_id: None,
         bayesian: reflex_bayesian::BayesianRuleState::default(),
@@ -1818,7 +1796,6 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
     let mut store = reflex_store::UserReflexStore::from_pack(
         reflex_runtime::builtin_pack(),
         reflex_store::RuleOrigin::Builtin,
-        0.95, // Even if rule store carries a stale high shadow_rate on an Active rule...
     );
     store.rules.push(reflex_store::ManagedReflexRule {
         rule: super::reflex::pack::ReflexRule {
@@ -1843,11 +1820,8 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
             decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
-        stage: reflex_store::RuleStage::Candidate,
-        shadow_rate: 0.50,
         created_at: t0,
         updated_at: t0,
-        pruned_reason: None,
         offline_replay: None,
         source_cluster_id: None,
         bayesian: reflex_bayesian::BayesianRuleState::default(),
@@ -2075,7 +2049,6 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
     let mut store = reflex_store::UserReflexStore::from_pack(
         reflex_runtime::builtin_pack(),
         reflex_store::RuleOrigin::Builtin,
-        0.20,
     );
     store.rules.push(reflex_store::ManagedReflexRule {
         rule: super::reflex::pack::ReflexRule {
@@ -2100,11 +2073,8 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
             decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
-        stage: reflex_store::RuleStage::Candidate,
-        shadow_rate: 0.50,
         created_at: t0,
         updated_at: t0,
-        pruned_reason: None,
         offline_replay: None,
         source_cluster_id: None,
         bayesian: reflex_bayesian::BayesianRuleState::default(),
@@ -2196,15 +2166,8 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
     .await
     .unwrap();
 
-    // Only 1 distinct root per arm (< 5), so trainer MUST refuse automatic promotion!
-    assert_eq!(summary.promoted, 0);
-    assert_eq!(summary.pruned, 0);
-    let cand = store
-        .rules
-        .iter()
-        .find(|r| r.rule.id == "cand-fanout")
-        .unwrap();
-    assert_eq!(cand.stage, reflex_store::RuleStage::Candidate);
+    assert_eq!(summary.retired, 0);
+    assert!(store.rules.iter().any(|r| r.rule.id == "cand-fanout"));
 }
 
 #[test]
@@ -2955,7 +2918,6 @@ async fn r2_p1_9_trainer_collect_inputs_skips_stale_pack_hash_tapes_and_does_not
     let mut store = reflex_store::UserReflexStore::from_pack(
         reflex_runtime::builtin_pack(),
         reflex_store::RuleOrigin::Builtin,
-        0.2,
     );
     // Add a Candidate rule targeting github-403-use-gh-like failure with a distinct id
     let mut cand_rule = reflex_runtime::builtin_pack()
@@ -2967,11 +2929,8 @@ async fn r2_p1_9_trainer_collect_inputs_skips_stale_pack_hash_tapes_and_does_not
     store.rules.push(reflex_store::ManagedReflexRule {
         rule: cand_rule,
         origin: reflex_store::RuleOrigin::Learned,
-        stage: reflex_store::RuleStage::Candidate,
-        shadow_rate: reflex_store::CANDIDATE_SHADOW_RATE,
         created_at: t0 - 1000,
         updated_at: t0 - 1000,
-        pruned_reason: None,
         bayesian: reflex_bayesian::BayesianRuleState::default(),
         source_cluster_id: None,
         offline_replay: None,
@@ -3070,19 +3029,15 @@ async fn r2_p1_9_trainer_collect_inputs_skips_stale_pack_hash_tapes_and_does_not
     .unwrap();
 
     assert_eq!(
-        summary.promoted, 0,
-        "stale pack_hash tapes must never trigger automatic promotion"
+        summary.retired, 0,
+        "stale pack_hash tapes must never trigger automatic retirement"
     );
-    assert_eq!(
-        summary.pruned, 0,
-        "stale pack_hash tapes must never trigger automatic pruning"
+    assert!(
+        store
+            .rules
+            .iter()
+            .any(|r| r.rule.id == "learned-stale-pack-test")
     );
-    let cand = store
-        .rules
-        .iter()
-        .find(|r| r.rule.id == "learned-stale-pack-test")
-        .unwrap();
-    assert_eq!(cand.stage, reflex_store::RuleStage::Candidate);
 }
 
 #[test]
@@ -4166,8 +4121,7 @@ async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions()
     let s1 = super::reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 10, true)
         .await
         .unwrap();
-    assert_eq!(s1.promoted, 0);
-    assert_eq!(s1.pruned, 0);
+    assert_eq!(s1.retired, 0);
     assert_eq!(s1.learned, 0);
     assert_eq!(
         state.reflex.session_ptr(&user.id, "th-live"),
@@ -4204,7 +4158,7 @@ async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions()
         "reload_user_store with unchanged runtime policy must preserve active sessions"
     );
 
-    // 4. Actual runtime policy change (changing shadow_rate) MUST evict the session.
+    // 4. Actual runtime policy change (changing Bayesian apply_prob) MUST evict the session.
     let reflex_for_s4 = Arc::clone(&state.reflex);
     let uid_for_s4 = user.id.clone();
     let mut evolved_store = user_db(&state, &user, true, move |conn| {
@@ -4212,7 +4166,7 @@ async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions()
     })
     .await
     .unwrap();
-    evolved_store.rules[0].shadow_rate = 0.50;
+    evolved_store.rules[0].bayesian.alpha_t = 12.0;
     state
         .reflex
         .reload_user_store(&user.id, evolved_store)
@@ -4996,7 +4950,7 @@ fn schema_v81_to_v82_upgrade_creates_all_reflex_tables_and_seeds_symmetric_prior
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(after_ver, USER_SCHEMA_VERSION);
-    assert_eq!(after_ver, 83);
+    assert_eq!(after_ver, USER_SCHEMA_VERSION);
 
     for table in [
         "reflex_rules",
@@ -5067,7 +5021,6 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
     let mut legacy_store = reflex_store::UserReflexStore::from_pack(
         reflex_store::builtin_pack(),
         reflex_store::RuleOrigin::Builtin,
-        0.20,
     );
     legacy_store.decision_model = Some("jev-1.16".to_owned());
     legacy_store.trainer.last_run_at = Some(1_700_000_111);
@@ -5121,13 +5074,10 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
             decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
-        stage: reflex_store::RuleStage::Candidate,
-        shadow_rate: 0.50,
         created_at: 1_700_000_050,
         updated_at: 1_700_000_060,
         source_cluster_id: Some("cluster-abc".to_owned()),
         offline_replay: None,
-        pruned_reason: None,
         bayesian: learned_bayes,
     });
     legacy_store.push_evolution(
@@ -5137,7 +5087,7 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
         "mined from cluster-abc",
     );
 
-    let (_, compiled, _) = legacy_store.compile_active().unwrap();
+    let (_, compiled) = legacy_store.compile_active().unwrap();
     let mut legacy_scan = reflex_scan_cache::UserReflexScanCache {
         version: reflex_scan_cache::SCAN_CACHE_VERSION,
         pack_hash: compiled.pack_hash.clone(),
@@ -5260,7 +5210,6 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
     let bogus = reflex_store::UserReflexStore::from_pack(
         reflex_store::builtin_pack(),
         reflex_store::RuleOrigin::Builtin,
-        0.20,
     );
     std::fs::write(&pack_json_path, serde_json::to_vec(&bogus).unwrap()).unwrap();
     let hub3 = reflex_runtime::ReflexHub::new(dir.path());
@@ -5391,10 +5340,9 @@ async fn atomic_eval_ledger_and_bayesian_update_in_single_tx_with_zero_json_writ
         ledger_rows_after_abort, 1,
         "aborted eval ledger insert must roll back"
     );
-    let reloaded_store =
-        reflex_store::load_user_store_from_db(&conn, &state.data_dir, &user.id, 0.20)
-            .unwrap()
-            .0;
+    let reloaded_store = reflex_store::load_user_store_from_db(&conn, &state.data_dir, &user.id)
+        .unwrap()
+        .0;
     let db_rule = reloaded_store
         .rules
         .iter()
@@ -5492,8 +5440,6 @@ fn reflex_audit_rule_summary_exposes_condition_timestamps_origin_and_bayesian_sn
             decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
-        stage: reflex_store::RuleStage::Candidate,
-        shadow_rate: 0.50,
         created_at: t0 - 3600,
         updated_at: t0 - 120,
         source_cluster_id: Some("cluster-pnpm-127".to_owned()),
@@ -5505,7 +5451,6 @@ fn reflex_audit_rule_summary_exposes_condition_timestamps_origin_and_bayesian_sn
             clean_fp_tapes: 1,
             false_positive_rate: 0.05,
         }),
-        pruned_reason: None,
         bayesian: learned_bayes,
     });
     reflex_store::save_user_store_to_db(&conn, &store).unwrap();
@@ -6541,25 +6486,31 @@ fn dsl_v1_tool_result_correlates_args_duration_and_bash_target_churn() {
 }
 
 #[test]
-fn dsl_v1_backfill_missing_builtin_rules_preserves_legacy_posteriors_and_pruned() {
+fn dsl_v1_backfill_missing_builtin_rules_preserves_legacy_posteriors_and_retired() {
     use super::reflex::pack::{Condition, ReflexRule};
     use super::reflex_store::{
-        ManagedReflexRule, RuleOrigin, RuleStage, UserReflexStore, load_user_store_from_db,
+        ManagedReflexRule, RetiredReflexRule, RuleOrigin, UserReflexStore, load_user_store_from_db,
         save_user_store_to_db,
     };
 
     let mut conn = Connection::open_in_memory().unwrap();
     ensure_user_schema(&mut conn).unwrap();
 
-    // Seed an existing user DB with ONLY the original 6 built-in rules (simulating pre-v83 user),
-    // with customized posterior alpha_t = 15.0 on one rule, one rule pruned, plus one learned rule.
+    // Seed an existing user DB with ONLY the original 6 built-in rules,
+    // with customized posterior alpha_t = 15.0 on rule[0], rule[1] retired in tombstone,
+    // plus one learned rule.
     let mut legacy_pack = reflex_store::builtin_pack();
     legacy_pack.rules.truncate(6);
-    let mut legacy_store = UserReflexStore::from_pack(legacy_pack, RuleOrigin::Builtin, 0.2);
+    let mut legacy_store = UserReflexStore::from_pack(legacy_pack, RuleOrigin::Builtin);
     legacy_store.rules[0].bayesian.alpha_t = 15.0;
     legacy_store.rules[0].bayesian.beta_t = 3.0;
-    legacy_store.rules[1].stage = RuleStage::Pruned;
-    legacy_store.rules[1].pruned_reason = Some("manually pruned in test".to_owned());
+    let retired_builtin = legacy_store.rules.remove(1);
+    legacy_store.retired_rules.push(RetiredReflexRule {
+        rule_id: retired_builtin.rule.id.clone(),
+        source_cluster_id: None,
+        retired_at: 1_700_000_050,
+        reason: "manually retired in test".to_owned(),
+    });
     legacy_store.rules.push(ManagedReflexRule {
         rule: ReflexRule {
             id: "custom-learned-rule".to_owned(),
@@ -6575,24 +6526,31 @@ fn dsl_v1_backfill_missing_builtin_rules_preserves_legacy_posteriors_and_pruned(
             decision_gate: None,
         },
         origin: RuleOrigin::Learned,
-        stage: RuleStage::Candidate,
-        shadow_rate: 0.5,
         created_at: 1700000000,
         updated_at: 1700000000,
         source_cluster_id: None,
         offline_replay: None,
-        pruned_reason: None,
         bayesian: Default::default(),
     });
     save_user_store_to_db(&conn, &legacy_store).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let (loaded, _src) = load_user_store_from_db(&conn, dir.path(), "legacy-u", 0.2).unwrap();
+    let (loaded, _src) = load_user_store_from_db(&conn, dir.path(), "legacy-u").unwrap();
 
-    // 6 legacy + 6 newly backfilled built-ins + 1 learned = 13 rules
-    assert_eq!(loaded.rules.len(), 13);
+    // 5 remaining legacy + 6 newly backfilled built-ins + 1 learned = 12 rules (retired builtin NOT resurrected!)
+    assert_eq!(loaded.rules.len(), 12);
+    assert!(
+        loaded
+            .rules
+            .iter()
+            .all(|r| r.rule.id != retired_builtin.rule.id),
+        "retired built-in rule must never be resurrected by backfill"
+    );
+    assert_eq!(loaded.retired_rules.len(), 1);
+    assert_eq!(loaded.retired_rules[0].rule_id, retired_builtin.rule.id);
+    assert_eq!(loaded.retired_rules[0].reason, "manually retired in test");
 
-    // Existing posteriors, pruned state, and learned rule must be untouched
+    // Existing posteriors and learned rule must be untouched
     let r0 = loaded
         .rules
         .iter()
@@ -6600,14 +6558,6 @@ fn dsl_v1_backfill_missing_builtin_rules_preserves_legacy_posteriors_and_pruned(
         .unwrap();
     assert!((r0.bayesian.alpha_t - 15.0).abs() < 1e-9);
     assert!((r0.bayesian.beta_t - 3.0).abs() < 1e-9);
-
-    let r1 = loaded
-        .rules
-        .iter()
-        .find(|r| r.rule.id == legacy_store.rules[1].rule.id)
-        .unwrap();
-    assert_eq!(r1.stage, RuleStage::Pruned);
-    assert_eq!(r1.pruned_reason.as_deref(), Some("manually pruned in test"));
 
     assert!(
         loaded
@@ -6630,7 +6580,6 @@ fn dsl_v1_backfill_missing_builtin_rules_preserves_legacy_posteriors_and_pruned(
             .iter()
             .find(|r| r.rule.id == new_id)
             .unwrap_or_else(|| panic!("missing backfilled built-in rule {new_id}"));
-        assert_eq!(nr.stage, RuleStage::Active);
         assert!((nr.bayesian.alpha_t - 2.0).abs() < 1e-9);
         assert!((nr.bayesian.beta_t - 2.0).abs() < 1e-9);
     }
@@ -6868,4 +6817,271 @@ fn dsl_v1_turn_metrics_emits_preset_counts_and_triggers_adversarial_review_stop(
         "{}",
         hint.prompt
     );
+}
+
+#[test]
+fn schema_v83_to_v84_migrates_pruned_rows_to_retired_tombstone_and_drops_legacy_columns() {
+    let fixture_83 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/user-schema/83.sql"
+    ))
+    .unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&fixture_83).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        83
+    );
+
+    let cond_json = r#"{"type":"exit_non_zero"}"#;
+    let bayes_json = serde_json::to_string(&reflex_bayesian::BayesianRuleState::default()).unwrap();
+    // Insert one active builtin, one candidate learned, and one pruned builtin + one pruned learned.
+    conn.execute(
+        "INSERT INTO reflex_rules (
+           id, description, condition_json, prompt, max_lag, refractory_events,
+           max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
+           pruned_reason, bayesian_json, apply_prob, created_at, updated_at, sort_order
+         ) VALUES
+           ('github-403-use-gh', 'active builtin', ?1, 'Use gh api', 4, 8, 1, 'builtin', 'active', 0.2, NULL, NULL, ?2, 0.72, 100, 200, 0),
+           ('learned-good', 'candidate learned', ?1, 'Helpful hint', 4, 8, 1, 'learned', 'candidate', 0.5, 'cluster-good', NULL, ?2, 0.50, 100, 200, 1),
+           ('cargo-locked-out-of-sync', 'pruned builtin', ?1, 'Bad hint', 4, 8, 1, 'builtin', 'pruned', 1.0, NULL, 'Bayesian auto-prune harmful', ?2, 0.0, 100, 300, 2),
+           ('learned-bad', 'pruned learned', ?1, 'No lift', 4, 8, 1, 'learned', 'pruned', 1.0, 'cluster-bad', '', ?2, 0.0, 100, 400, 3)",
+        params![cond_json, bayes_json],
+    )
+    .unwrap();
+
+    // Run migration to v84
+    ensure_user_schema(&mut conn).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        USER_SCHEMA_VERSION
+    );
+
+    // Verify reflex_rules has NO stage, shadow_rate, or pruned_reason columns.
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('reflex_rules')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!cols.contains(&"stage".to_owned()));
+    assert!(!cols.contains(&"shadow_rate".to_owned()));
+    assert!(!cols.contains(&"pruned_reason".to_owned()));
+
+    // Verify retired tombstones contain the two pruned rows and reflex_rules dropped them.
+    let retired: Vec<(String, Option<String>, i64, String)> = conn
+        .prepare("SELECT rule_id, source_cluster_id, retired_at, reason FROM reflex_retired_rules ORDER BY rule_id ASC")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(retired.len(), 2);
+    assert_eq!(retired[0].0, "cargo-locked-out-of-sync");
+    assert_eq!(retired[0].2, 300);
+    assert_eq!(retired[0].3, "Bayesian auto-prune harmful");
+    assert_eq!(retired[1].0, "learned-bad");
+    assert_eq!(retired[1].1.as_deref(), Some("cluster-bad"));
+    assert_eq!(retired[1].2, 400);
+    assert_eq!(retired[1].3, "migrated_from_pruned");
+
+    // Load store via ReflexHub/load_user_store_from_db (triggers backfill_missing_builtin_rules)
+    // and verify the retired builtin is NEVER resurrected.
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = reflex_store::load_user_store_from_db(&conn, dir.path(), "u-v84").unwrap();
+    assert!(
+        store
+            .rules
+            .iter()
+            .all(|r| r.rule.id != "cargo-locked-out-of-sync" && r.rule.id != "learned-bad"),
+        "migrated retired rules must stay absent from reflex_rules even after backfill"
+    );
+    assert!(store.rules.iter().any(|r| r.rule.id == "github-403-use-gh"));
+    assert!(store.rules.iter().any(|r| r.rule.id == "learned-good"));
+    assert_eq!(store.retired_rules.len(), 2);
+}
+
+#[test]
+fn bayesian_auto_retire_deletes_rule_writes_tombstone_and_logs_retired_event() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut conn).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) =
+        reflex_store::load_user_store_from_db(&conn, dir.path(), "u-retire").unwrap();
+    let mut ledger = reflex_eval::UserReflexEvalLedger::default();
+
+    // Prime `github-403-use-gh` with 5 harmful treatment observations and 4 clean control observations
+    // so the next control observation crosses AUTO_PRUNE_MIN_TOTAL_N = 10 and triggers auto-retire.
+    let target = store
+        .rules
+        .iter_mut()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    for _ in 0..5 {
+        target
+            .bayesian
+            .record_observable(reflex_bayesian::BayesianObservation {
+                is_treatment: true,
+                p_resolved: 0.02,
+                p_stuck: 0.08,
+                p_derailed: 0.90,
+                harm_or_derail_prob: 0.92,
+                post_steps: 4,
+                post_inference_secs: 6.0,
+            });
+    }
+    for _ in 0..4 {
+        target
+            .bayesian
+            .record_observable(reflex_bayesian::BayesianObservation {
+                is_treatment: false,
+                p_resolved: 0.92,
+                p_stuck: 0.06,
+                p_derailed: 0.02,
+                harm_or_derail_prob: 0.02,
+                post_steps: 2,
+                post_inference_secs: 3.0,
+            });
+    }
+    reflex_store::save_user_store_to_db(&conn, &store).unwrap();
+
+    let entry = reflex_eval::EvalLedgerEntry {
+        root_thread_id: "root-retire-10".to_owned(),
+        rule_id: "github-403-use-gh".to_owned(),
+        hint_id: "h-10".to_owned(),
+        thread_id: "root-retire-10".to_owned(),
+        status: "shadow_withheld".to_owned(),
+        shadow_scope: "root_control".to_owned(),
+        apply_prob: Some(0.15),
+        exposure_created_at: 1_700_000_000,
+        evaluated_at: 1_700_090_000,
+        outcome: reflex_eval::EvalOutcomeLabel::Resolved,
+        observable_prob: 0.95,
+        p_resolved: 0.94,
+        p_stuck: 0.04,
+        p_derailed: 0.02,
+        harm_or_derail_prob: 0.02,
+        mechanical_gate: false,
+        model_used: Some("jev-1.16".to_owned()),
+        cost_usd_nanos: 100,
+        post_tokens: 500,
+        post_inference_secs: 3.0,
+        post_steps: 2,
+        applied_to_bayesian: false,
+    };
+    let mut summary = reflex_eval::EvalBatchSummary::default();
+    let committed = reflex_eval::commit_eval_entry_and_bayesian_update_atomic(
+        &conn,
+        &mut store,
+        &mut ledger,
+        entry,
+        1_700_090_000,
+        &mut summary,
+    )
+    .unwrap();
+    assert!(committed);
+    assert_eq!(summary.retired, 1);
+
+    // 1. Removed from in-memory store and SQLite reflex_rules
+    assert!(store.rules.iter().all(|r| r.rule.id != "github-403-use-gh"));
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM reflex_rules WHERE id = 'github-403-use-gh'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    // 2. Recorded in reflex_retired_rules tombstone table
+    let (reason, retired_at): (String, i64) = conn
+        .query_row(
+            "SELECT reason, retired_at FROM reflex_retired_rules WHERE rule_id = 'github-403-use-gh'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(retired_at, 1_700_090_000);
+    assert!(reason.contains("harmful") || reason.contains("no lift"));
+
+    // 3. Appended `retired` event to reflex_evolution_log
+    let ev_kind: String = conn
+        .query_row(
+            "SELECT kind FROM reflex_evolution_log WHERE rule_id = 'github-403-use-gh' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ev_kind, "retired");
+
+    // 4. Reloading from DB (which runs backfill_missing_builtin_rules) does NOT resurrect it
+    let (reloaded, _) =
+        reflex_store::load_user_store_from_db(&conn, dir.path(), "u-retire").unwrap();
+    assert!(
+        reloaded
+            .rules
+            .iter()
+            .all(|r| r.rule.id != "github-403-use-gh")
+    );
+    assert_eq!(reloaded.retired_rules.len(), 1);
+    assert_eq!(reloaded.rule_counts().2, 1);
+}
+
+#[test]
+fn reflex_audit_sorts_rules_by_apply_prob_desc_and_reports_clean_evolution_counts() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut conn).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    let (mut store, _) =
+        reflex_store::load_user_store_from_db(&conn, dir.path(), "u-sort").unwrap();
+
+    // Give 3 rules distinct apply_prob values so we can verify descending sort.
+    for rule in &mut store.rules {
+        if rule.rule.id == "github-403-use-gh" {
+            // High apply_prob
+            rule.bayesian.alpha_t = 16.0;
+            rule.bayesian.beta_t = 2.0;
+            rule.bayesian.alpha_c = 2.0;
+            rule.bayesian.beta_c = 12.0;
+            rule.bayesian.n_t = 14;
+            rule.bayesian.n_c = 10;
+        } else if rule.rule.id == "cargo-locked-out-of-sync" {
+            // Low apply_prob
+            rule.bayesian.alpha_t = 2.0;
+            rule.bayesian.beta_t = 12.0;
+            rule.bayesian.alpha_c = 12.0;
+            rule.bayesian.beta_c = 2.0;
+            rule.bayesian.n_t = 10;
+            rule.bayesian.n_c = 10;
+        }
+    }
+    store.retired_rules.push(reflex_store::RetiredReflexRule {
+        rule_id: "learned-retired-one".to_owned(),
+        source_cluster_id: Some("cluster-ret".to_owned()),
+        retired_at: 1_700_000_000,
+        reason: "auto-retired".to_owned(),
+    });
+    reflex_store::save_user_store_to_db(&conn, &store).unwrap();
+    hub.reload_user_store("u-sort", store).unwrap();
+
+    let audit = hub.audit_user_db("u-sort", &conn, "30d").unwrap();
+    assert_eq!(audit.evolution.total_rules, audit.rules.len());
+    assert_eq!(audit.evolution.retired_rules, 1);
+    assert_eq!(audit.rules.first().unwrap().id, "github-403-use-gh");
+    assert_eq!(audit.rules.last().unwrap().id, "cargo-locked-out-of-sync");
+    for pair in audit.rules.windows(2) {
+        assert!(
+            pair[0].apply_prob >= pair[1].apply_prob,
+            "rules must be sorted by apply_prob descending: {} ({}) < {} ({})",
+            pair[0].id,
+            pair[0].apply_prob,
+            pair[1].id,
+            pair[1].apply_prob
+        );
+    }
 }

@@ -19,7 +19,6 @@ use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const STORE_VERSION: u32 = 1;
-pub(super) const CANDIDATE_SHADOW_RATE: f64 = 0.50;
 pub(super) const MAX_EVOLUTION_LOG: usize = 50;
 pub(super) const MAX_PAIN_POINT_SNAPSHOTS: usize = 6;
 
@@ -42,32 +41,6 @@ impl RuleOrigin {
         match raw {
             "learned" => Self::Learned,
             _ => Self::Builtin,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RuleStage {
-    Active,
-    Candidate,
-    Pruned,
-}
-
-impl RuleStage {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Candidate => "candidate",
-            Self::Pruned => "pruned",
-        }
-    }
-
-    pub(super) fn from_db_str(raw: &str) -> Self {
-        match raw {
-            "candidate" => Self::Candidate,
-            "pruned" => Self::Pruned,
-            _ => Self::Active,
         }
     }
 }
@@ -99,28 +72,29 @@ impl From<&CandidateVerification> for CandidateReplaySummary {
 pub(super) struct ManagedReflexRule {
     pub(super) rule: ReflexRule,
     pub(super) origin: RuleOrigin,
-    pub(super) stage: RuleStage,
-    pub(super) shadow_rate: f64,
     pub(super) created_at: i64,
     pub(super) updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source_cluster_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) offline_replay: Option<CandidateReplaySummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) pruned_reason: Option<String>,
     #[serde(default)]
     pub(super) bayesian: BayesianRuleState,
 }
 
 impl ManagedReflexRule {
     pub(super) fn effective_apply_prob(&self) -> f64 {
-        if self.stage == RuleStage::Pruned {
-            0.0
-        } else {
-            self.bayesian.apply_prob()
-        }
+        self.bayesian.apply_prob()
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct RetiredReflexRule {
+    pub(super) rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_cluster_id: Option<String>,
+    pub(super) retired_at: i64,
+    pub(super) reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +148,8 @@ pub(super) struct UserReflexStore {
     pub(super) pack_id: String,
     pub(super) rules: Vec<ManagedReflexRule>,
     #[serde(default)]
+    pub(super) retired_rules: Vec<RetiredReflexRule>,
+    #[serde(default)]
     pub(super) trainer: TrainerState,
     #[serde(default)]
     pub(super) evolution_log: Vec<EvolutionEvent>,
@@ -182,7 +158,7 @@ pub(super) struct UserReflexStore {
 }
 
 impl UserReflexStore {
-    pub(super) fn from_pack(pack: ReflexPack, origin: RuleOrigin, shadow_rate: f64) -> Self {
+    pub(super) fn from_pack(pack: ReflexPack, origin: RuleOrigin) -> Self {
         let ts = now();
         let rules = pack
             .rules
@@ -190,13 +166,10 @@ impl UserReflexStore {
             .map(|rule| ManagedReflexRule {
                 rule,
                 origin,
-                stage: RuleStage::Active,
-                shadow_rate: shadow_rate.clamp(0.0, 1.0),
                 created_at: ts,
                 updated_at: ts,
                 source_cluster_id: None,
                 offline_replay: None,
-                pruned_reason: None,
                 bayesian: BayesianRuleState::default(),
             })
             .collect();
@@ -204,6 +177,7 @@ impl UserReflexStore {
             version: STORE_VERSION,
             pack_id: pack.pack_id,
             rules,
+            retired_rules: Vec::new(),
             trainer: TrainerState::default(),
             evolution_log: Vec::new(),
             decision_model: None,
@@ -229,39 +203,27 @@ impl UserReflexStore {
         }
     }
 
-    pub(super) fn active_pack_and_rates(&self) -> (ReflexPack, HashMap<String, f64>) {
-        let mut active_rules = Vec::new();
-        let mut shadow_rates = HashMap::new();
-        for managed in &self.rules {
-            if managed.stage == RuleStage::Pruned {
-                continue;
-            }
-            active_rules.push(managed.rule.clone());
-            shadow_rates.insert(managed.rule.id.clone(), managed.shadow_rate.clamp(0.0, 1.0));
-        }
-        let pack = ReflexPack {
+    pub(super) fn active_pack(&self) -> ReflexPack {
+        ReflexPack {
             schema_version: PROTOCOL_VERSION.to_owned(),
             pack_id: self.pack_id.clone(),
             max_rules: 64,
             max_prompt_chars: 600,
-            rules: active_rules,
-        };
-        (pack, shadow_rates)
+            rules: self.rules.iter().map(|m| m.rule.clone()).collect(),
+        }
     }
 
-    pub(super) fn compile_active(
-        &self,
-    ) -> Result<(ReflexPack, CompiledPack, HashMap<String, f64>), PackError> {
-        let (pack, shadow_rates) = self.active_pack_and_rates();
+    pub(super) fn compile_active(&self) -> Result<(ReflexPack, CompiledPack), PackError> {
+        let pack = self.active_pack();
         let compiled = pack.compile()?;
-        Ok((pack, compiled, shadow_rates))
+        Ok((pack, compiled))
     }
 
     /// Deterministic fingerprint of everything in `UserReflexStore` that affects
-    /// online session evaluation (`pack_hash`, rule stages, and per-rule shadow
-    /// rates / Bayesian `apply_prob`). Trainer-only metadata (`last_run_at`,
-    /// `uncovered_pain_points`, watermarks) is intentionally excluded so metadata
-    /// refreshes never evict live `AsyncReflexWorker` sessions.
+    /// online session evaluation (`pack_hash` and per-rule Bayesian `apply_prob`).
+    /// Trainer-only metadata (`last_run_at`, `uncovered_pain_points`, watermarks)
+    /// is intentionally excluded so metadata refreshes never evict live
+    /// `AsyncReflexWorker` sessions.
     pub(super) fn apply_probs(&self) -> HashMap<String, f64> {
         self.rules
             .iter()
@@ -270,15 +232,13 @@ impl UserReflexStore {
     }
 
     pub(super) fn runtime_policy_fingerprint(&self) -> Result<String, PackError> {
-        let (_pack, compiled, _rates) = self.compile_active()?;
-        let mut entries: Vec<(&str, RuleStage, u64, u64)> = self
+        let (_pack, compiled) = self.compile_active()?;
+        let mut entries: Vec<(&str, u64)> = self
             .rules
             .iter()
             .map(|r| {
                 (
                     r.rule.id.as_str(),
-                    r.stage,
-                    r.shadow_rate.clamp(0.0, 1.0).to_bits(),
                     (r.effective_apply_prob() * 10_000.0).round() as u64,
                 )
             })
@@ -287,22 +247,15 @@ impl UserReflexStore {
         Ok(format!("{}|{entries:?}", compiled.pack_hash))
     }
 
-    pub(super) fn stage_counts(&self) -> (usize, usize, usize, usize) {
-        let mut active = 0usize;
-        let mut candidate = 0usize;
-        let mut pruned = 0usize;
-        let mut learned = 0usize;
-        for item in &self.rules {
-            match item.stage {
-                RuleStage::Active => active += 1,
-                RuleStage::Candidate => candidate += 1,
-                RuleStage::Pruned => pruned += 1,
-            }
-            if item.origin == RuleOrigin::Learned {
-                learned += 1;
-            }
-        }
-        (active, candidate, pruned, learned)
+    pub(super) fn rule_counts(&self) -> (usize, usize, usize) {
+        let total = self.rules.len();
+        let learned = self
+            .rules
+            .iter()
+            .filter(|item| item.origin == RuleOrigin::Learned)
+            .count();
+        let retired = self.retired_rules.len();
+        (total, learned, retired)
     }
 }
 
@@ -381,14 +334,98 @@ fn user_reflex_tables_populated(connection: &Connection) -> Result<bool, ApiErro
 ///   succeeds.
 /// - Otherwise seeds the default built-in rules (symmetric `Beta(2, 2)` priors,
 ///   50% initial `apply_prob`) directly into `<user_id>.sqlite3`.
+#[derive(Debug, Deserialize)]
+struct LegacyManagedReflexRuleJson {
+    rule: ReflexRule,
+    origin: RuleOrigin,
+    #[serde(default)]
+    stage: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(default)]
+    source_cluster_id: Option<String>,
+    #[serde(default)]
+    offline_replay: Option<CandidateReplaySummary>,
+    #[serde(default)]
+    pruned_reason: Option<String>,
+    #[serde(default)]
+    bayesian: BayesianRuleState,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyUserReflexStoreJson {
+    version: u32,
+    pack_id: String,
+    rules: Vec<LegacyManagedReflexRuleJson>,
+    #[serde(default)]
+    retired_rules: Vec<RetiredReflexRule>,
+    #[serde(default)]
+    trainer: TrainerState,
+    #[serde(default)]
+    evolution_log: Vec<EvolutionEvent>,
+    #[serde(default)]
+    decision_model: Option<String>,
+}
+
+impl LegacyUserReflexStoreJson {
+    fn into_store(self) -> UserReflexStore {
+        let now_ts = now();
+        let mut rules = Vec::with_capacity(self.rules.len());
+        let mut retired_rules = self.retired_rules;
+        let mut retired_ids: HashSet<String> =
+            retired_rules.iter().map(|r| r.rule_id.clone()).collect();
+        for item in self.rules {
+            if item.stage.as_deref() == Some("pruned") {
+                if retired_ids.insert(item.rule.id.clone()) {
+                    let reason = item
+                        .pruned_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("migrated_from_pruned")
+                        .to_owned();
+                    retired_rules.push(RetiredReflexRule {
+                        rule_id: item.rule.id,
+                        source_cluster_id: item.source_cluster_id,
+                        retired_at: if item.updated_at > 0 {
+                            item.updated_at
+                        } else {
+                            now_ts
+                        },
+                        reason,
+                    });
+                }
+            } else {
+                rules.push(ManagedReflexRule {
+                    rule: item.rule,
+                    origin: item.origin,
+                    created_at: item.created_at,
+                    updated_at: item.updated_at,
+                    source_cluster_id: item.source_cluster_id,
+                    offline_replay: item.offline_replay,
+                    bayesian: item.bayesian,
+                });
+            }
+        }
+        UserReflexStore {
+            version: self.version,
+            pack_id: self.pack_id,
+            rules,
+            retired_rules,
+            trainer: self.trainer,
+            evolution_log: self.evolution_log,
+            decision_model: self.decision_model,
+        }
+    }
+}
+
 pub(super) fn ensure_user_reflex_initialized(
     connection: &Connection,
     data_dir: &Path,
     user_id: &str,
-    default_shadow_rate: f64,
 ) -> Result<(), ApiError> {
     if user_reflex_tables_populated(connection)? {
-        backfill_missing_builtin_rules(connection, default_shadow_rate)?;
+        backfill_missing_builtin_rules(connection)?;
         return Ok(());
     }
 
@@ -403,7 +440,9 @@ pub(super) fn ensure_user_reflex_initialized(
             match fs::read_to_string(&pack_path)
                 .map_err(|err| err.to_string())
                 .and_then(|raw| {
-                    serde_json::from_str::<UserReflexStore>(&raw).map_err(|err| err.to_string())
+                    serde_json::from_str::<LegacyUserReflexStoreJson>(&raw)
+                        .map(LegacyUserReflexStoreJson::into_store)
+                        .map_err(|err| err.to_string())
                 })
                 .and_then(|store| {
                     store
@@ -472,9 +511,8 @@ pub(super) fn ensure_user_reflex_initialized(
         }
     }
 
-    let store_to_write = legacy_store.unwrap_or_else(|| {
-        UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin, default_shadow_rate)
-    });
+    let store_to_write = legacy_store
+        .unwrap_or_else(|| UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin));
     let autocommit = connection.is_autocommit();
     let initialized = run_in_tx(connection, |tx| {
         if user_reflex_tables_populated(tx)? {
@@ -529,7 +567,7 @@ pub(super) fn ensure_user_reflex_initialized(
         );
     }
 
-    backfill_missing_builtin_rules(connection, default_shadow_rate)?;
+    backfill_missing_builtin_rules(connection)?;
     Ok(())
 }
 
@@ -537,12 +575,13 @@ pub(super) fn ensure_user_reflex_initialized(
 /// user's SQLite database with a symmetric `Beta(2, 2)` (50% initial apply_prob)
 /// prior, without overwriting, resetting, or resurrecting existing built-in,
 /// learned, or pruned rules and their Bayesian posteriors.
-pub(super) fn backfill_missing_builtin_rules(
-    connection: &Connection,
-    default_shadow_rate: f64,
-) -> Result<usize, ApiError> {
+pub(super) fn backfill_missing_builtin_rules(connection: &Connection) -> Result<usize, ApiError> {
     let existing_ids: HashSet<String> = {
-        let mut stmt = connection.prepare("SELECT id FROM reflex_rules")?;
+        let mut stmt = connection.prepare(
+            "SELECT id FROM reflex_rules
+             UNION
+             SELECT rule_id FROM reflex_retired_rules",
+        )?;
         stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?
     };
@@ -556,7 +595,6 @@ pub(super) fn backfill_missing_builtin_rules(
         return Ok(0);
     }
     let ts = now();
-    let shadow = default_shadow_rate.clamp(0.0, 1.0);
     let inserted = run_in_tx(connection, |tx| {
         let mut next_order: i64 = tx
             .query_row(
@@ -570,13 +608,10 @@ pub(super) fn backfill_missing_builtin_rules(
             let managed = ManagedReflexRule {
                 rule: rule.clone(),
                 origin: RuleOrigin::Builtin,
-                stage: RuleStage::Active,
-                shadow_rate: shadow,
                 created_at: ts,
                 updated_at: ts,
                 source_cluster_id: None,
                 offline_replay: None,
-                pruned_reason: None,
                 bayesian: BayesianRuleState::default(),
             };
             if insert_missing_rule_in_tx(tx, &managed, next_order)? {
@@ -622,15 +657,15 @@ fn insert_missing_rule_in_tx(
         "INSERT OR IGNORE INTO reflex_rules (
            id, description, condition_json, cancel_if_json, decision_gate_json,
            prompt, max_lag, refractory_events,
-           max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
-           offline_replay_json, pruned_reason, bayesian_json, apply_prob,
+           max_fires_per_session, origin, source_cluster_id,
+           offline_replay_json, bayesian_json, apply_prob,
            created_at, updated_at, sort_order
          ) VALUES (
            ?1, ?2, ?3, ?4, ?5,
            ?6, ?7, ?8,
-           ?9, ?10, ?11, ?12, ?13,
-           ?14, ?15, ?16, ?17,
-           ?18, ?19, ?20
+           ?9, ?10, ?11,
+           ?12, ?13, ?14,
+           ?15, ?16, ?17
          )",
         params![
             managed.rule.id,
@@ -643,11 +678,8 @@ fn insert_missing_rule_in_tx(
             i64::try_from(managed.rule.refractory_events).unwrap_or(i64::MAX),
             i64::from(managed.rule.max_fires_per_session),
             managed.origin.as_str(),
-            managed.stage.as_str(),
-            managed.shadow_rate.clamp(0.0, 1.0),
             managed.source_cluster_id,
             offline_replay_json,
-            managed.pruned_reason,
             bayesian_json,
             apply_prob,
             managed.created_at,
@@ -691,15 +723,15 @@ pub(super) fn upsert_managed_rule_in_tx(
         "INSERT INTO reflex_rules (
            id, description, condition_json, cancel_if_json, decision_gate_json,
            prompt, max_lag, refractory_events,
-           max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
-           offline_replay_json, pruned_reason, bayesian_json, apply_prob,
+           max_fires_per_session, origin, source_cluster_id,
+           offline_replay_json, bayesian_json, apply_prob,
            created_at, updated_at, sort_order
          ) VALUES (
            ?1, ?2, ?3, ?4, ?5,
            ?6, ?7, ?8,
-           ?9, ?10, ?11, ?12, ?13,
-           ?14, ?15, ?16, ?17,
-           ?18, ?19, ?20
+           ?9, ?10, ?11,
+           ?12, ?13, ?14,
+           ?15, ?16, ?17
          )
          ON CONFLICT(id) DO UPDATE SET
            description = excluded.description,
@@ -711,11 +743,8 @@ pub(super) fn upsert_managed_rule_in_tx(
            refractory_events = excluded.refractory_events,
            max_fires_per_session = excluded.max_fires_per_session,
            origin = excluded.origin,
-           stage = excluded.stage,
-           shadow_rate = excluded.shadow_rate,
            source_cluster_id = excluded.source_cluster_id,
            offline_replay_json = excluded.offline_replay_json,
-           pruned_reason = excluded.pruned_reason,
            bayesian_json = excluded.bayesian_json,
            apply_prob = excluded.apply_prob,
            created_at = excluded.created_at,
@@ -732,16 +761,35 @@ pub(super) fn upsert_managed_rule_in_tx(
             i64::try_from(managed.rule.refractory_events).unwrap_or(i64::MAX),
             i64::from(managed.rule.max_fires_per_session),
             managed.origin.as_str(),
-            managed.stage.as_str(),
-            managed.shadow_rate.clamp(0.0, 1.0),
             managed.source_cluster_id,
             offline_replay_json,
-            managed.pruned_reason,
             bayesian_json,
             apply_prob,
             managed.created_at,
             managed.updated_at,
             sort_order,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn delete_managed_rule_in_tx(tx: &Connection, rule_id: &str) -> Result<(), ApiError> {
+    tx.execute("DELETE FROM reflex_rules WHERE id = ?1", [rule_id])?;
+    Ok(())
+}
+
+pub(super) fn insert_retired_rule_in_tx(
+    tx: &Connection,
+    retired: &RetiredReflexRule,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO reflex_retired_rules (rule_id, source_cluster_id, retired_at, reason)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            retired.rule_id,
+            retired.source_cluster_id,
+            retired.retired_at,
+            retired.reason,
         ],
     )?;
     Ok(())
@@ -834,6 +882,9 @@ pub(super) fn write_store_in_tx(tx: &Connection, store: &UserReflexStore) -> Res
     for (idx, managed) in store.rules.iter().enumerate() {
         upsert_managed_rule_in_tx(tx, managed, i64::try_from(idx).unwrap_or(0))?;
     }
+    for retired in &store.retired_rules {
+        insert_retired_rule_in_tx(tx, retired)?;
+    }
 
     tx.execute("DELETE FROM reflex_cluster_cooldowns", [])?;
     if !store.trainer.cluster_cooldowns.is_empty() {
@@ -881,9 +932,8 @@ pub(super) fn load_user_store_from_db(
     connection: &Connection,
     data_dir: &Path,
     user_id: &str,
-    default_shadow_rate: f64,
 ) -> Result<(UserReflexStore, String), ApiError> {
-    ensure_user_reflex_initialized(connection, data_dir, user_id, default_shadow_rate)?;
+    ensure_user_reflex_initialized(connection, data_dir, user_id)?;
 
     let (
         pack_id,
@@ -935,8 +985,8 @@ pub(super) fn load_user_store_from_db(
     let mut rule_stmt = connection.prepare(
         "SELECT id, description, condition_json, cancel_if_json, decision_gate_json,
                 prompt, max_lag, refractory_events,
-                max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
-                offline_replay_json, pruned_reason, bayesian_json, created_at, updated_at
+                max_fires_per_session, origin, source_cluster_id,
+                offline_replay_json, bayesian_json, created_at, updated_at
          FROM reflex_rules
          ORDER BY sort_order ASC, rowid ASC",
     )?;
@@ -952,14 +1002,11 @@ pub(super) fn load_user_store_from_db(
             row.get::<_, i64>(7)?,
             row.get::<_, i64>(8)?,
             row.get::<_, String>(9)?,
-            row.get::<_, String>(10)?,
-            row.get::<_, f64>(11)?,
-            row.get::<_, Option<String>>(12)?,
-            row.get::<_, Option<String>>(13)?,
-            row.get::<_, Option<String>>(14)?,
-            row.get::<_, String>(15)?,
-            row.get::<_, i64>(16)?,
-            row.get::<_, i64>(17)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<String>>(11)?,
+            row.get::<_, String>(12)?,
+            row.get::<_, i64>(13)?,
+            row.get::<_, i64>(14)?,
         ))
     })?;
 
@@ -976,11 +1023,8 @@ pub(super) fn load_user_store_from_db(
             refractory_events,
             max_fires_per_session,
             origin_raw,
-            stage_raw,
-            shadow_rate,
             source_cluster_id,
             offline_replay_json,
-            pruned_reason,
             bayesian_json,
             created_at,
             updated_at,
@@ -1031,16 +1075,29 @@ pub(super) fn load_user_store_from_db(
                 decision_gate,
             },
             origin: RuleOrigin::from_db_str(&origin_raw),
-            stage: RuleStage::from_db_str(&stage_raw),
-            shadow_rate: shadow_rate.clamp(0.0, 1.0),
             created_at,
             updated_at,
             source_cluster_id,
             offline_replay,
-            pruned_reason,
             bayesian,
         });
     }
+
+    let mut ret_stmt = connection.prepare(
+        "SELECT rule_id, source_cluster_id, retired_at, reason
+         FROM reflex_retired_rules
+         ORDER BY retired_at ASC, rule_id ASC",
+    )?;
+    let retired_rules: Vec<RetiredReflexRule> = ret_stmt
+        .query_map([], |row| {
+            Ok(RetiredReflexRule {
+                rule_id: row.get(0)?,
+                source_cluster_id: row.get(1)?,
+                retired_at: row.get(2)?,
+                reason: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut cd_stmt =
         connection.prepare("SELECT cluster_id, cooldown_until FROM reflex_cluster_cooldowns")?;
@@ -1088,6 +1145,7 @@ pub(super) fn load_user_store_from_db(
         version: STORE_VERSION,
         pack_id,
         rules,
+        retired_rules,
         trainer: TrainerState {
             last_run_at,
             last_consolidate_at,

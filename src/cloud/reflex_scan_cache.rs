@@ -219,9 +219,8 @@ pub(super) fn load_user_scan_cache_from_db(
     connection: &Connection,
     data_dir: &Path,
     user_id: &str,
-    default_shadow_rate: f64,
 ) -> Result<UserReflexScanCache, ApiError> {
-    ensure_user_reflex_initialized(connection, data_dir, user_id, default_shadow_rate)?;
+    ensure_user_reflex_initialized(connection, data_dir, user_id)?;
 
     let (pack_hash, last_trainer_history_id, next_cooldown_due_at): (
         String,
