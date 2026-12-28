@@ -6,7 +6,9 @@
 //! files are created or written during normal operation.
 
 use super::reflex::mine::{CandidateVerification, PainPointCluster};
-use super::reflex::pack::{CompiledPack, Condition, PackError, ReflexPack, ReflexRule};
+use super::reflex::pack::{
+    CompiledPack, Condition, DecisionGate, MetricField, PackError, ReflexPack, ReflexRule,
+};
 use super::reflex::protocol::PROTOCOL_VERSION;
 use super::reflex_bayesian::BayesianRuleState;
 use super::reflex_eval::{
@@ -386,6 +388,7 @@ pub(super) fn ensure_user_reflex_initialized(
     default_shadow_rate: f64,
 ) -> Result<(), ApiError> {
     if user_reflex_tables_populated(connection)? {
+        backfill_missing_builtin_rules(connection, default_shadow_rate)?;
         return Ok(());
     }
 
@@ -526,7 +529,133 @@ pub(super) fn ensure_user_reflex_initialized(
         );
     }
 
+    backfill_missing_builtin_rules(connection, default_shadow_rate)?;
     Ok(())
+}
+
+/// Smoothly inserts any newly shipped built-in reflex rules into an existing
+/// user's SQLite database with a symmetric `Beta(2, 2)` (50% initial apply_prob)
+/// prior, without overwriting, resetting, or resurrecting existing built-in,
+/// learned, or pruned rules and their Bayesian posteriors.
+pub(super) fn backfill_missing_builtin_rules(
+    connection: &Connection,
+    default_shadow_rate: f64,
+) -> Result<usize, ApiError> {
+    let existing_ids: HashSet<String> = {
+        let mut stmt = connection.prepare("SELECT id FROM reflex_rules")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    let builtin = builtin_pack();
+    let missing: Vec<ReflexRule> = builtin
+        .rules
+        .into_iter()
+        .filter(|rule| !existing_ids.contains(&rule.id))
+        .collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let ts = now();
+    let shadow = default_shadow_rate.clamp(0.0, 1.0);
+    let inserted = run_in_tx(connection, |tx| {
+        let mut next_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM reflex_rules",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let mut count = 0usize;
+        for rule in &missing {
+            let managed = ManagedReflexRule {
+                rule: rule.clone(),
+                origin: RuleOrigin::Builtin,
+                stage: RuleStage::Active,
+                shadow_rate: shadow,
+                created_at: ts,
+                updated_at: ts,
+                source_cluster_id: None,
+                offline_replay: None,
+                pruned_reason: None,
+                bayesian: BayesianRuleState::default(),
+            };
+            if insert_missing_rule_in_tx(tx, &managed, next_order)? {
+                next_order += 1;
+                count += 1;
+            }
+        }
+        Ok(count)
+    })?;
+    Ok(inserted)
+}
+
+fn insert_missing_rule_in_tx(
+    tx: &Connection,
+    managed: &ManagedReflexRule,
+    sort_order: i64,
+) -> Result<bool, ApiError> {
+    let condition_json =
+        serde_json::to_string(&managed.rule.condition).map_err(ApiError::internal)?;
+    let cancel_if_json = managed
+        .rule
+        .cancel_if
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let decision_gate_json = managed
+        .rule
+        .decision_gate
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let offline_replay_json = managed
+        .offline_replay
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let bayesian_json = serde_json::to_string(&managed.bayesian).map_err(ApiError::internal)?;
+    let apply_prob = managed.effective_apply_prob();
+    let changed = tx.execute(
+        "INSERT OR IGNORE INTO reflex_rules (
+           id, description, condition_json, cancel_if_json, decision_gate_json,
+           prompt, max_lag, refractory_events,
+           max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
+           offline_replay_json, pruned_reason, bayesian_json, apply_prob,
+           created_at, updated_at, sort_order
+         ) VALUES (
+           ?1, ?2, ?3, ?4, ?5,
+           ?6, ?7, ?8,
+           ?9, ?10, ?11, ?12, ?13,
+           ?14, ?15, ?16, ?17,
+           ?18, ?19, ?20
+         )",
+        params![
+            managed.rule.id,
+            managed.rule.description,
+            condition_json,
+            cancel_if_json,
+            decision_gate_json,
+            managed.rule.prompt,
+            i64::try_from(managed.rule.max_lag).unwrap_or(i64::MAX),
+            i64::try_from(managed.rule.refractory_events).unwrap_or(i64::MAX),
+            i64::from(managed.rule.max_fires_per_session),
+            managed.origin.as_str(),
+            managed.stage.as_str(),
+            managed.shadow_rate.clamp(0.0, 1.0),
+            managed.source_cluster_id,
+            offline_replay_json,
+            managed.pruned_reason,
+            bayesian_json,
+            apply_prob,
+            managed.created_at,
+            managed.updated_at,
+            sort_order,
+        ],
+    )?;
+    Ok(changed > 0)
 }
 
 pub(super) fn upsert_managed_rule_in_tx(
@@ -536,6 +665,20 @@ pub(super) fn upsert_managed_rule_in_tx(
 ) -> Result<(), ApiError> {
     let condition_json =
         serde_json::to_string(&managed.rule.condition).map_err(ApiError::internal)?;
+    let cancel_if_json = managed
+        .rule
+        .cancel_if
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let decision_gate_json = managed
+        .rule
+        .decision_gate
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
     let offline_replay_json = managed
         .offline_replay
         .as_ref()
@@ -546,19 +689,23 @@ pub(super) fn upsert_managed_rule_in_tx(
     let apply_prob = managed.effective_apply_prob();
     tx.execute(
         "INSERT INTO reflex_rules (
-           id, description, condition_json, prompt, max_lag, refractory_events,
+           id, description, condition_json, cancel_if_json, decision_gate_json,
+           prompt, max_lag, refractory_events,
            max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
            offline_replay_json, pruned_reason, bayesian_json, apply_prob,
            created_at, updated_at, sort_order
          ) VALUES (
-           ?1, ?2, ?3, ?4, ?5, ?6,
-           ?7, ?8, ?9, ?10, ?11,
-           ?12, ?13, ?14, ?15,
-           ?16, ?17, ?18
+           ?1, ?2, ?3, ?4, ?5,
+           ?6, ?7, ?8,
+           ?9, ?10, ?11, ?12, ?13,
+           ?14, ?15, ?16, ?17,
+           ?18, ?19, ?20
          )
          ON CONFLICT(id) DO UPDATE SET
            description = excluded.description,
            condition_json = excluded.condition_json,
+           cancel_if_json = excluded.cancel_if_json,
+           decision_gate_json = excluded.decision_gate_json,
            prompt = excluded.prompt,
            max_lag = excluded.max_lag,
            refractory_events = excluded.refractory_events,
@@ -578,6 +725,8 @@ pub(super) fn upsert_managed_rule_in_tx(
             managed.rule.id,
             managed.rule.description,
             condition_json,
+            cancel_if_json,
+            decision_gate_json,
             managed.rule.prompt,
             i64::try_from(managed.rule.max_lag).unwrap_or(i64::MAX),
             i64::try_from(managed.rule.refractory_events).unwrap_or(i64::MAX),
@@ -784,7 +933,8 @@ pub(super) fn load_user_store_from_db(
         serde_json::from_str(&synthesis_timestamps_raw).unwrap_or_default();
 
     let mut rule_stmt = connection.prepare(
-        "SELECT id, description, condition_json, prompt, max_lag, refractory_events,
+        "SELECT id, description, condition_json, cancel_if_json, decision_gate_json,
+                prompt, max_lag, refractory_events,
                 max_fires_per_session, origin, stage, shadow_rate, source_cluster_id,
                 offline_replay_json, pruned_reason, bayesian_json, created_at, updated_at
          FROM reflex_rules
@@ -795,19 +945,21 @@ pub(super) fn load_user_store_from_db(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, i64>(5)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
             row.get::<_, i64>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, f64>(9)?,
-            row.get::<_, Option<String>>(10)?,
-            row.get::<_, Option<String>>(11)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, f64>(11)?,
             row.get::<_, Option<String>>(12)?,
-            row.get::<_, String>(13)?,
-            row.get::<_, i64>(14)?,
-            row.get::<_, i64>(15)?,
+            row.get::<_, Option<String>>(13)?,
+            row.get::<_, Option<String>>(14)?,
+            row.get::<_, String>(15)?,
+            row.get::<_, i64>(16)?,
+            row.get::<_, i64>(17)?,
         ))
     })?;
 
@@ -817,6 +969,8 @@ pub(super) fn load_user_store_from_db(
             id,
             description,
             condition_json,
+            cancel_if_json,
+            decision_gate_json,
             prompt,
             max_lag,
             refractory_events,
@@ -836,6 +990,24 @@ pub(super) fn load_user_store_from_db(
                 "invalid condition_json for reflex rule {id}: {err}"
             ))
         })?;
+        let cancel_if: Option<Condition> = cancel_if_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| {
+                ApiError::internal(format!(
+                    "invalid cancel_if_json for reflex rule {id}: {err}"
+                ))
+            })?;
+        let decision_gate: Option<DecisionGate> = decision_gate_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| {
+                ApiError::internal(format!(
+                    "invalid decision_gate_json for reflex rule {id}: {err}"
+                ))
+            })?;
         let offline_replay: Option<CandidateReplaySummary> = offline_replay_json
             .as_deref()
             .map(serde_json::from_str)
@@ -855,6 +1027,8 @@ pub(super) fn load_user_store_from_db(
                 max_lag: u64::try_from(max_lag).unwrap_or(4),
                 refractory_events: u64::try_from(refractory_events).unwrap_or(8),
                 max_fires_per_session: u32::try_from(max_fires_per_session).unwrap_or(1),
+                cancel_if,
+                decision_gate,
             },
             origin: RuleOrigin::from_db_str(&origin_raw),
             stage: RuleStage::from_db_str(&stage_raw),
@@ -961,6 +1135,8 @@ pub(super) fn builtin_pack() -> ReflexPack {
                 max_lag: 4,
                 refractory_events: 8,
                 max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
             },
             ReflexRule {
                 id: "same-error-repeat-stop-retrying".to_owned(),
@@ -984,6 +1160,8 @@ pub(super) fn builtin_pack() -> ReflexPack {
                 max_lag: 4,
                 refractory_events: 12,
                 max_fires_per_session: 2,
+                cancel_if: None,
+                decision_gate: None,
             },
             ReflexRule {
                 id: "consecutive-tool-failures-reassess".to_owned(),
@@ -1008,6 +1186,8 @@ pub(super) fn builtin_pack() -> ReflexPack {
                 max_lag: 4,
                 refractory_events: 12,
                 max_fires_per_session: 2,
+                cancel_if: None,
+                decision_gate: None,
             },
             ReflexRule {
                 id: "bash-long-sleep-use-delay-seconds".to_owned(),
@@ -1031,6 +1211,8 @@ pub(super) fn builtin_pack() -> ReflexPack {
                 max_lag: 4,
                 refractory_events: 12,
                 max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
             },
             ReflexRule {
                 id: "git-worktree-branch-collision".to_owned(),
@@ -1054,6 +1236,8 @@ pub(super) fn builtin_pack() -> ReflexPack {
                 max_lag: 4,
                 refractory_events: 8,
                 max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
             },
             ReflexRule {
                 id: "cargo-locked-out-of-sync".to_owned(),
@@ -1076,6 +1260,245 @@ pub(super) fn builtin_pack() -> ReflexPack {
                 max_lag: 4,
                 refractory_events: 8,
                 max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
+            },
+            ReflexRule {
+                id: "adversarial-review-3-round-stop".to_owned(),
+                description: "Stop expanding adversarial review scope after 3 reviewer rounds and report structural debt tradeoffs".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "turn_metrics".to_owned(),
+                        },
+                        Condition::MetricGte {
+                            field: MetricField::PresetCount {
+                                preset: "reviewer".to_owned(),
+                            },
+                            value: 3.0,
+                        },
+                    ],
+                },
+                prompt: "You have dispatched {metric_value} reviewer subthreads. Strictly lock review scope to previous fixes and regression checks, cap at 2-3 rounds, and if issues keep resurfacing stop patching and report structural tradeoffs.".to_owned(),
+                max_lag: 4,
+                refractory_events: 16,
+                max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
+            },
+            ReflexRule {
+                id: "long-command-cache-ttl-guard".to_owned(),
+                description: "Guard against long blocking bash commands (>180s or watch timeouts) that blow the 5-minute prompt cache TTL".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ToolName {
+                            tool: "bash".to_owned(),
+                        },
+                        Condition::Any {
+                            conditions: vec![
+                                Condition::MetricGte {
+                                    field: MetricField::DurationMs,
+                                    value: 180_000.0,
+                                },
+                                Condition::All {
+                                    conditions: vec![
+                                        Condition::ExitNonZero,
+                                        Condition::StderrRegex {
+                                            pattern: r"(?i)(timeout|timed out|killed|sigkill|signal 9)".to_owned(),
+                                        },
+                                        Condition::ArgsRegex {
+                                            pattern: r"gh\s+pr\s+checks.*--watch".to_owned(),
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                prompt: "That bash call ran for {duration_s}s or timed out, risking a 5-minute prompt cache TTL miss. Use non-blocking polling with `delay_seconds` or narrow the test/build target instead of blocking in one long command.".to_owned(),
+                max_lag: 4,
+                refractory_events: 12,
+                max_fires_per_session: 2,
+                cancel_if: None,
+                decision_gate: None,
+            },
+            ReflexRule {
+                id: "same-file-edit-error-churn".to_owned(),
+                description: "Detect repeated edit-and-error thrashing on the same file with recovery auto-cancel and semantic TDD gate".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ExitNonZero,
+                        Condition::StderrRegex {
+                            pattern: r"\S".to_owned(),
+                        },
+                        Condition::TargetChurn {
+                            min_touches: 4,
+                            window_events: 24,
+                        },
+                        Condition::Count {
+                            condition: Box::new(Condition::All {
+                                conditions: vec![
+                                    Condition::EventKind {
+                                        kind: "tool_result".to_owned(),
+                                    },
+                                    Condition::ExitNonZero,
+                                    Condition::StderrRegex {
+                                        pattern: r"\S".to_owned(),
+                                    },
+                                ],
+                            }),
+                            min_count: 3,
+                            within_events: 10,
+                        },
+                    ],
+                },
+                prompt: "Repeated edits and failures ({count} recent errors) are churning on `{target}`. Stop applying incremental local patches; read the full surrounding context and rethink the structure before editing again.".to_owned(),
+                max_lag: 4,
+                refractory_events: 12,
+                max_fires_per_session: 2,
+                cancel_if: Some(Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ExitCode { code: 0 },
+                    ],
+                }),
+                decision_gate: Some(DecisionGate {
+                    question: "Is the agent stuck thrashing in circles on the same target file rather than making productive incremental TDD progress?".to_owned(),
+                    threshold: 0.65,
+                }),
+            },
+            ReflexRule {
+                id: "cross-compaction-error-recall".to_owned(),
+                description: "Catch errors repeating after context compaction that already failed before compaction".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ExitNonZero,
+                        Condition::PreCompactionErrorRepeat,
+                    ],
+                },
+                prompt: "Error signature `{error_sig}` already occurred before context compaction. Do not repeat the failed pre-compaction path; inspect the root cause and choose a different approach.".to_owned(),
+                max_lag: 4,
+                refractory_events: 12,
+                max_fires_per_session: 2,
+                cancel_if: None,
+                decision_gate: None,
+            },
+            ReflexRule {
+                id: "untested-push-ci-guard".to_owned(),
+                description: "Remind to run local equivalent checks before git push after code edits or commits".to_owned(),
+                condition: Condition::Sequence {
+                    steps: vec![
+                        Condition::All {
+                            conditions: vec![
+                                Condition::EventKind {
+                                    kind: "tool_call".to_owned(),
+                                },
+                                Condition::ToolName {
+                                    tool: "bash".to_owned(),
+                                },
+                                Condition::ArgsRegex {
+                                    pattern: r"(?i)(git\s+commit|cat\s*<<|tee\s+|sed\s+-i|perl\s+-i|apply_patch|python3?\s+-c)".to_owned(),
+                                },
+                            ],
+                        },
+                        Condition::All {
+                            conditions: vec![
+                                Condition::EventKind {
+                                    kind: "tool_call".to_owned(),
+                                },
+                                Condition::ToolName {
+                                    tool: "bash".to_owned(),
+                                },
+                                Condition::ArgsRegex {
+                                    pattern: r"(?i)\bgit\s+push\b".to_owned(),
+                                },
+                            ],
+                        },
+                    ],
+                    within_events: 15,
+                    unless: Some(Box::new(Condition::All {
+                        conditions: vec![
+                            Condition::EventKind {
+                                kind: "tool_call".to_owned(),
+                            },
+                            Condition::ToolName {
+                                tool: "bash".to_owned(),
+                            },
+                            Condition::ArgsRegex {
+                                pattern: r"(?i)\b(cargo\s+(test|check|clippy|fmt)|pnpm\b.*(test|check|build|lint|typecheck)|npm\s+(test|run\s+(test|check|build|lint))|pytest|go\s+test|vitest|jest|sutra\s+check)\b".to_owned(),
+                            },
+                        ],
+                    })),
+                },
+                prompt: "You ran `git push` without running local equivalent checks (cargo/pnpm/npm/pytest/go test) since your last edit or commit. Run fast local verification before pushing to avoid wasting CI cycles.".to_owned(),
+                max_lag: 4,
+                refractory_events: 12,
+                max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
+            },
+            ReflexRule {
+                id: "windowed-bash-failure-density".to_owned(),
+                description: "Detect dense bash failures (>=3 in 8 events) even when interleaved with exit=0 probes, auto-cancelling on recovery".to_owned(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ToolName {
+                            tool: "bash".to_owned(),
+                        },
+                        Condition::ExitNonZero,
+                        Condition::StderrRegex {
+                            pattern: r"\S".to_owned(),
+                        },
+                        Condition::Count {
+                            condition: Box::new(Condition::All {
+                                conditions: vec![
+                                    Condition::EventKind {
+                                        kind: "tool_result".to_owned(),
+                                    },
+                                    Condition::ToolName {
+                                        tool: "bash".to_owned(),
+                                    },
+                                    Condition::ExitNonZero,
+                                    Condition::StderrRegex {
+                                        pattern: r"\S".to_owned(),
+                                    },
+                                ],
+                            }),
+                            min_count: 3,
+                            within_events: 8,
+                        },
+                    ],
+                },
+                prompt: "{count} bash commands have failed within the last 8 events despite intervening probes. Pause, inspect full stderr and preconditions, and change hypothesis instead of trial-and-error.".to_owned(),
+                max_lag: 4,
+                refractory_events: 12,
+                max_fires_per_session: 2,
+                cancel_if: Some(Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_owned(),
+                        },
+                        Condition::ToolName {
+                            tool: "bash".to_owned(),
+                        },
+                        Condition::ExitCode { code: 0 },
+                    ],
+                }),
+                decision_gate: None,
             },
         ],
     }

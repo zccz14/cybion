@@ -204,7 +204,7 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // 82 stores per-user Reflex rules, trainer state, evolution log, pain-point
 // snapshots, incremental thread scan watermarks, and immutable eval ledger
 // directly in each user's SQLite database (retiring sidecar JSON files).
-const USER_SCHEMA_VERSION: i64 = 82;
+const USER_SCHEMA_VERSION: i64 = 83;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -2386,6 +2386,8 @@ CREATE TABLE IF NOT EXISTS reflex_rules (
   id TEXT PRIMARY KEY,
   description TEXT NOT NULL,
   condition_json TEXT NOT NULL,
+  cancel_if_json TEXT,
+  decision_gate_json TEXT,
   prompt TEXT NOT NULL,
   max_lag INTEGER NOT NULL,
   refractory_events INTEGER NOT NULL,
@@ -2956,6 +2958,23 @@ fn migrate_user_schema(connection: &mut Connection) -> Result<(), ApiError> {
     // statement in it is `IF NOT EXISTS`/`OR IGNORE`, and running it again also
     // repairs a database an earlier runaway stamp skipped.
     transaction.execute_batch(USER_SCHEMA)?;
+    // Schema 83 adds optional `cancel_if_json` and `decision_gate_json` columns
+    // to `reflex_rules` for Reflex DSL v1 auto-revocation and semantic gating.
+    for col in ["cancel_if_json", "decision_gate_json"] {
+        let has_col: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reflex_rules') WHERE name=?)",
+            [col],
+            |row| row.get(0),
+        )?;
+        if !has_col {
+            transaction
+                .execute(
+                    &format!("ALTER TABLE reflex_rules ADD COLUMN {col} TEXT"),
+                    [],
+                )
+                .map_err(ApiError::internal)?;
+        }
+    }
     // Schema 74 adds `master_thread_id` to `voice_settings` so Voice Desk runs
     // on a real persistent Cybion Thread with multi-turn memory, prompt caching,
     // native tools, and live streamed sentence-by-sentence speech synthesis.
@@ -10139,7 +10158,7 @@ async fn append_tool_output_item(
     let payload = item.clone();
     let thread_id = thread.id.clone();
     let created_at = now();
-    let (id, superseded) = user_db(state, user, false, move |connection| {
+    let (id, superseded, duration_ms) = user_db(state, user, false, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let call = payload.get("call_id").and_then(Value::as_str);
         let existing: Option<i64> = transaction
@@ -10150,7 +10169,7 @@ async fn append_tool_output_item(
             )
             .optional()?;
         if let Some(id) = existing {
-            return Ok((id, true));
+            return Ok((id, true, None));
         }
         let superseded = request_superseded(&transaction, &thread_id, input_record_id)?;
         let kind = if superseded {
@@ -10171,14 +10190,35 @@ async fn append_tool_output_item(
             "UPDATE worker_calls SET output_record_id=? WHERE thread_id=? AND input_record_id=? AND responses_call_id=? AND output_record_id IS NULL",
             params![id, thread_id, input_record_id, call],
         )?;
+        let duration_ms: Option<u64> = transaction
+            .query_row(
+                "SELECT CASE
+                   WHEN completed_at IS NOT NULL THEN MAX(0, completed_at - COALESCE(started_at, created_at)) * 1000
+                   ELSE NULL
+                 END
+                 FROM worker_calls
+                 WHERE thread_id=? AND output_record_id=?
+                 LIMIT 1",
+                params![thread_id, id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok());
         transaction.commit()?;
-        Ok((id, superseded))
+        Ok((id, superseded, duration_ms))
     })
     .await?;
     if !superseded {
-        state
-            .reflex
-            .notify_record(&user.id, &thread.id, id, "tool_output", item, created_at);
+        state.reflex.notify_record_with_duration(
+            &user.id,
+            &thread.id,
+            id,
+            "tool_output",
+            item,
+            created_at,
+            duration_ms,
+        );
     }
     Ok(id)
 }
@@ -10333,7 +10373,7 @@ async fn persist_thread_checkpoint(
 ) -> Result<i64, ApiError> {
     let payload = json!({"role":"developer","content":summary});
     let thread_id = thread.id.clone();
-    let (id, manual) = user_db(state, user, false, move |connection| {
+    let (id, manual, ckpt_created_at, ckpt_payload) = user_db(state, user, false, move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if request_superseded(&transaction, &thread_id, source_record_idx)? {
             return Err(ApiError::cancelled());
@@ -10350,21 +10390,30 @@ async fn persist_thread_checkpoint(
                 "thread context changed while its checkpoint was being compacted",
             ));
         }
+        let ckpt_created_at = now();
         let id = persist_history_record(
             &transaction,
             HistoryRecordInsert {
                 thread_id: &thread_id,
                 kind: "checkpoint",
                 payload: &payload,
-                created_at: now(),
+                created_at: ckpt_created_at,
             },
         )?;
         let manual:bool=transaction.query_row("SELECT kind='activity' AND json_extract(payload,'$.action')='compact' FROM history_records WHERE id=?",[source_record_idx],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false);
         if manual {transaction.execute("UPDATE threads SET status='idle',retry_count=0,next_retry_at=NULL,updated_at=? WHERE id=? AND status='running'",params![now(),&thread_id])?;}
         transaction.commit()?;
-        Ok((id, manual))
+        Ok((id, manual, ckpt_created_at, payload))
     })
     .await?;
+    state.reflex.notify_record(
+        &user.id,
+        &thread.id,
+        id,
+        "checkpoint",
+        &ckpt_payload,
+        ckpt_created_at,
+    );
     if manual {
         state.notify_thread_settled(user, &thread.id);
     }

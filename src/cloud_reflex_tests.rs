@@ -529,7 +529,7 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
     let conn = open_user(&db_path, true).unwrap();
     let hub = reflex_runtime::ReflexHub::new(dir.path());
     let mut store = hub.user_store(&conn, user_id).unwrap();
-    assert_eq!(store.rules.len(), 6);
+    assert_eq!(store.rules.len(), 12);
 
     // Build tapes: 3 threads hitting an uncovered repeating error ("command not found: pnpm")
     // plus 4 clean threads so the offline replay gate can separate precise vs broad rules.
@@ -557,6 +557,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                     stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
             Event {
@@ -580,6 +582,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                     stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
         ]);
@@ -596,6 +600,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                 stderr_tail: String::new(),
                 duration_ms: 5,
                 target: None,
+                call_args: String::new(),
+                args_bytes: 0,
             },
         }]);
     }
@@ -633,6 +639,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                 max_lag: 4,
                 refractory_events: 8,
                 max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
             })
         },
     )
@@ -641,7 +649,7 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
     assert_eq!(sum_reject.uncovered_clusters, 1);
     assert_eq!(sum_reject.learned, 0);
     assert_eq!(sum_reject.rejected_by_gate, 1);
-    assert_eq!(store.rules.len(), 6);
+    assert_eq!(store.rules.len(), 12);
 
     // Clear cooldown to simulate next consolidation window with a precise candidate.
     store.trainer.cluster_cooldowns.clear();
@@ -678,6 +686,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                 max_lag: 4,
                 refractory_events: 8,
                 max_fires_per_session: 1,
+                cancel_if: None,
+                decision_gate: None,
             })
         },
     )
@@ -725,6 +735,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                     stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
             Event {
@@ -747,6 +759,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                     stderr_tail: String::new(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
         ]);
@@ -763,6 +777,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                     stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
             Event {
@@ -785,6 +801,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                     stderr_tail: "zsh:1: command not found: pnpm".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
         ]);
@@ -808,6 +826,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                         stderr_tail: "api.github.com 403 rate limit".to_owned(),
                         duration_ms: 5,
                         target: None,
+                        call_args: String::new(),
+                        args_bytes: 0,
                     },
                 },
                 Event {
@@ -830,6 +850,8 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
                         stderr_tail: "api.github.com 403 rate limit".to_owned(),
                         duration_ms: 5,
                         target: None,
+                        call_args: String::new(),
+                        args_bytes: 0,
                     },
                 },
             ]);
@@ -1053,6 +1075,8 @@ fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candid
             max_lag: 4,
             refractory_events: 6,
             max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
         stage: reflex_store::RuleStage::Candidate,
@@ -1815,6 +1839,8 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
             max_lag: 4,
             refractory_events: 6,
             max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
         stage: reflex_store::RuleStage::Candidate,
@@ -2070,6 +2096,8 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
             max_lag: 4,
             refractory_events: 6,
             max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
         stage: reflex_store::RuleStage::Candidate,
@@ -2113,6 +2141,8 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
                         stderr_tail: "fanout_err".to_owned(),
                         duration_ms: 5,
                         target: None,
+                        call_args: String::new(),
+                        args_bytes: 0,
                     },
                 },
                 Event {
@@ -2143,6 +2173,8 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
                         },
                         duration_ms: 5,
                         target: None,
+                        call_args: String::new(),
+                        args_bytes: 0,
                     },
                 },
             ]);
@@ -4964,7 +4996,7 @@ fn schema_v81_to_v82_upgrade_creates_all_reflex_tables_and_seeds_symmetric_prior
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(after_ver, USER_SCHEMA_VERSION);
-    assert_eq!(after_ver, 82);
+    assert_eq!(after_ver, 83);
 
     for table in [
         "reflex_rules",
@@ -5000,7 +5032,7 @@ fn schema_v81_to_v82_upgrade_creates_all_reflex_tables_and_seeds_symmetric_prior
     let dir = tempfile::tempdir().unwrap();
     let hub = reflex_runtime::ReflexHub::new(dir.path());
     let store = hub.user_store(&conn, "fresh-u").unwrap();
-    assert_eq!(store.rules.len(), 6);
+    assert_eq!(store.rules.len(), 12);
     for r in &store.rules {
         assert!((r.bayesian.alpha_t - 2.0).abs() < 1e-9);
         assert!((r.bayesian.beta_t - 2.0).abs() < 1e-9);
@@ -5011,7 +5043,7 @@ fn schema_v81_to_v82_upgrade_creates_all_reflex_tables_and_seeds_symmetric_prior
     let db_rule_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM reflex_rules", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(db_rule_count, 6);
+    assert_eq!(db_rule_count, 12);
     assert!(
         !dir.path()
             .join("users")
@@ -5085,6 +5117,8 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
             max_lag: 4,
             refractory_events: 8,
             max_fires_per_session: 1,
+            cancel_if: None,
+            decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
         stage: reflex_store::RuleStage::Candidate,
@@ -5185,7 +5219,7 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
         "legacy eval ledger json must be deleted after commit"
     );
 
-    assert_eq!(loaded_store.rules.len(), 7);
+    assert_eq!(loaded_store.rules.len(), 13);
     assert_eq!(loaded_store.decision_model.as_deref(), Some("jev-1.16"));
     assert_eq!(loaded_store.trainer.last_run_at, Some(1_700_000_111));
     assert_eq!(
@@ -5233,7 +5267,7 @@ fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() 
     let store3 = hub3.user_store(&conn, user_id).unwrap();
     assert_eq!(
         store3.rules.len(),
-        7,
+        13,
         "non-empty SQLite reflex_rules must never be overwritten by legacy JSON"
     );
 }
@@ -5454,6 +5488,8 @@ fn reflex_audit_rule_summary_exposes_condition_timestamps_origin_and_bayesian_sn
             max_lag: 4,
             refractory_events: 8,
             max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: None,
         },
         origin: reflex_store::RuleOrigin::Learned,
         stage: reflex_store::RuleStage::Candidate,
@@ -5717,5 +5753,1119 @@ fn reflex_rule_detail_isolates_low_frequency_events_evolution_and_returns_404_wh
     assert!(
         !plan.contains("SCAN h"),
         "per-rule recent events query must not full-scan history_records:\n{plan}"
+    );
+}
+
+#[test]
+fn dsl_v1_count_primitive_triggers_across_interleaved_exit_zero_probes() {
+    use super::reflex::pack::{Condition, ReflexPack, ReflexRule};
+    use super::reflex::protocol::{Event, EventKind};
+    use super::reflex::state::HiddenState;
+
+    let pack = ReflexPack {
+        schema_version: "reflex/v0".to_owned(),
+        pack_id: "dsl-v1-count-test".to_owned(),
+        max_rules: 16,
+        max_prompt_chars: 600,
+        rules: vec![ReflexRule {
+            id: "dense-bash-errors".to_owned(),
+            description: "3 bash errors in 8 events even with exit=0 probes".to_owned(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ToolName {
+                        tool: "bash".to_owned(),
+                    },
+                    Condition::ExitNonZero,
+                    Condition::StderrRegex {
+                        pattern: r"\S".to_owned(),
+                    },
+                    Condition::Count {
+                        condition: Box::new(Condition::All {
+                            conditions: vec![
+                                Condition::EventKind {
+                                    kind: "tool_result".to_owned(),
+                                },
+                                Condition::ToolName {
+                                    tool: "bash".to_owned(),
+                                },
+                                Condition::ExitNonZero,
+                                Condition::StderrRegex {
+                                    pattern: r"\S".to_owned(),
+                                },
+                            ],
+                        }),
+                        min_count: 3,
+                        within_events: 8,
+                    },
+                ],
+            },
+            prompt: "Seen {count} bash failures in window.".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: None,
+        }],
+    }
+    .compile()
+    .unwrap();
+
+    let mut state = HiddenState::init(&pack);
+    let make_res = |seq: u64, exit: i32, stderr: &str| Event {
+        seq,
+        ts_ms: seq * 1000,
+        kind: EventKind::ToolResult {
+            call_id: format!("c-{seq}"),
+            tool: "bash".to_owned(),
+            exit_code: exit,
+            stdout_tail: String::new(),
+            stderr_tail: stderr.to_owned(),
+            duration_ms: 100,
+            target: None,
+            call_args: String::new(),
+            args_bytes: 0,
+        },
+    };
+
+    // Fail #1, probe exit=0, Fail #2, probe exit=0, silent exit=1 probe (empty stderr) -> no fire
+    assert!(
+        state
+            .step(&pack, &make_res(1, 1, "err one"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.step(&pack, &make_res(2, 0, "")).unwrap().is_none());
+    assert!(
+        state
+            .step(&pack, &make_res(3, 1, "err two"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.step(&pack, &make_res(4, 0, "")).unwrap().is_none());
+    assert!(state.step(&pack, &make_res(5, 1, "")).unwrap().is_none());
+
+    // Fail #3 within 8 events -> triggers even though consecutive_failures == 1
+    let hint = state
+        .step(&pack, &make_res(6, 1, "err three"))
+        .unwrap()
+        .expect("Count must trigger despite interleaved exit=0 probes");
+    assert_eq!(hint.reflex_id, "dense-bash-errors");
+    assert!(
+        hint.prompt.contains("Seen 3 bash failures"),
+        "prompt={}",
+        hint.prompt
+    );
+
+    // Push past window + refractory with exit=0 events, then only 2 errors -> must NOT trigger
+    for s in 7..=20 {
+        assert!(state.step(&pack, &make_res(s, 0, "")).unwrap().is_none());
+    }
+    assert!(
+        state
+            .step(&pack, &make_res(21, 1, "err four"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .step(&pack, &make_res(22, 1, "err five"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn dsl_v1_sequence_primitive_with_and_without_unless() {
+    use super::reflex::protocol::{Event, EventKind};
+    use super::reflex::state::HiddenState;
+
+    let pack = reflex_store::builtin_pack().compile().unwrap();
+    let call_bash = |seq: u64, cmd: &str| Event {
+        seq,
+        ts_ms: seq * 1000,
+        kind: EventKind::ToolCall {
+            call_id: format!("c-{seq}"),
+            tool: "bash".to_owned(),
+            args: format!(r#"{{"command":"{cmd}"}}"#),
+            target: None,
+        },
+    };
+
+    // Case 1: commit -> push without local test -> fires untested-push-ci-guard
+    let mut state1 = HiddenState::init(&pack);
+    assert!(
+        state1
+            .step(&pack, &call_bash(1, "git commit -m feat"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state1
+            .step(&pack, &call_bash(2, "git status"))
+            .unwrap()
+            .is_none()
+    );
+    let hint = state1
+        .step(&pack, &call_bash(3, "git push origin main"))
+        .unwrap()
+        .expect("untested-push-ci-guard must fire when no test ran between commit and push");
+    assert_eq!(hint.reflex_id, "untested-push-ci-guard");
+
+    // Case 2: commit -> cargo test -> push -> suppressed by `unless`
+    let mut state2 = HiddenState::init(&pack);
+    assert!(
+        state2
+            .step(&pack, &call_bash(1, "git commit -m feat"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state2
+            .step(&pack, &call_bash(2, "cargo test --locked"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state2
+            .step(&pack, &call_bash(3, "git push origin main"))
+            .unwrap()
+            .is_none()
+    );
+
+    // Case 3: commit -> >15 filler events -> push -> outside within_events window
+    let mut state3 = HiddenState::init(&pack);
+    assert!(
+        state3
+            .step(&pack, &call_bash(1, "git commit -m feat"))
+            .unwrap()
+            .is_none()
+    );
+    for s in 2..=18 {
+        assert!(
+            state3
+                .step(&pack, &call_bash(s, "git status"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        state3
+            .step(&pack, &call_bash(19, "git push origin main"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn dsl_v1_metric_gte_all_six_fields() {
+    use super::reflex::pack::{Condition, MetricField, ReflexPack, ReflexRule};
+    use super::reflex::protocol::{Event, EventKind};
+    use super::reflex::state::HiddenState;
+    use std::collections::BTreeMap;
+
+    let make_rule = |id: &str, field: MetricField, value: f64| ReflexRule {
+        id: id.to_owned(),
+        description: id.to_owned(),
+        condition: Condition::MetricGte { field, value },
+        prompt: format!("{id} metric={{metric_value}} dur={{duration_s}}"),
+        max_lag: 4,
+        refractory_events: 1,
+        max_fires_per_session: 4,
+        cancel_if: None,
+        decision_gate: None,
+    };
+
+    let pack = ReflexPack {
+        schema_version: "reflex/v0".to_owned(),
+        pack_id: "dsl-v1-metrics-test".to_owned(),
+        max_rules: 16,
+        max_prompt_chars: 600,
+        rules: vec![
+            make_rule("m-dur", MetricField::DurationMs, 180_000.0),
+            make_rule("m-bytes", MetricField::ArgsBytes, 4096.0),
+            make_rule("m-sub", MetricField::SubthreadCount, 5.0),
+            make_rule(
+                "m-preset",
+                MetricField::PresetCount {
+                    preset: "reviewer".to_owned(),
+                },
+                3.0,
+            ),
+            make_rule("m-compact", MetricField::CompactionCount, 2.0),
+            make_rule("m-cost", MetricField::TurnCostUsd, 1.5),
+        ],
+    }
+    .compile()
+    .unwrap();
+
+    let mut state = HiddenState::init(&pack);
+
+    // Below duration and args_bytes -> no fire
+    assert!(
+        state
+            .step(
+                &pack,
+                &Event {
+                    seq: 1,
+                    ts_ms: 1000,
+                    kind: EventKind::ToolResult {
+                        call_id: "c-below".to_owned(),
+                        tool: "bash".to_owned(),
+                        exit_code: 0,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        duration_ms: 50_000,
+                        target: None,
+                        call_args: "x".repeat(100),
+                        args_bytes: 100,
+                    },
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // DurationMs >= 180_000
+    let h_dur = state
+        .step(
+            &pack,
+            &Event {
+                seq: 2,
+                ts_ms: 2000,
+                kind: EventKind::ToolResult {
+                    call_id: "c-m".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 0,
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    duration_ms: 185_000,
+                    target: None,
+                    call_args: String::new(),
+                    args_bytes: 10,
+                },
+            },
+        )
+        .unwrap()
+        .expect("DurationMs should trigger");
+    assert_eq!(h_dur.reflex_id, "m-dur");
+    assert!(h_dur.prompt.contains("dur=185"), "prompt={}", h_dur.prompt);
+
+    // ArgsBytes >= 4096
+    let h_bytes = state
+        .step(
+            &pack,
+            &Event {
+                seq: 3,
+                ts_ms: 3000,
+                kind: EventKind::ToolResult {
+                    call_id: "c-m".to_owned(),
+                    tool: "bash".to_owned(),
+                    exit_code: 0,
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    duration_ms: 100,
+                    target: None,
+                    call_args: "a".repeat(5000),
+                    args_bytes: 5000,
+                },
+            },
+        )
+        .unwrap()
+        .expect("ArgsBytes should trigger");
+    assert_eq!(h_bytes.reflex_id, "m-bytes");
+
+    // TurnMetrics: SubthreadCount
+    let h_sub = state
+        .step(
+            &pack,
+            &Event {
+                seq: 4,
+                ts_ms: 4000,
+                kind: EventKind::TurnMetrics {
+                    subthread_count: 5,
+                    preset_counts: BTreeMap::new(),
+                    compaction_count: 0,
+                    turn_cost_usd_nanos: 0,
+                },
+            },
+        )
+        .unwrap()
+        .expect("SubthreadCount should trigger");
+    assert_eq!(h_sub.reflex_id, "m-sub");
+
+    // TurnMetrics: PresetCount("reviewer") >= 3
+    let mut presets = BTreeMap::new();
+    presets.insert("reviewer".to_owned(), 3);
+    let h_preset = state
+        .step(
+            &pack,
+            &Event {
+                seq: 5,
+                ts_ms: 5000,
+                kind: EventKind::TurnMetrics {
+                    subthread_count: 3,
+                    preset_counts: presets,
+                    compaction_count: 0,
+                    turn_cost_usd_nanos: 0,
+                },
+            },
+        )
+        .unwrap()
+        .expect("PresetCount should trigger");
+    assert_eq!(h_preset.reflex_id, "m-preset");
+    assert!(
+        h_preset.prompt.contains("metric=3"),
+        "prompt={}",
+        h_preset.prompt
+    );
+
+    // TurnMetrics: CompactionCount >= 2
+    let h_compact = state
+        .step(
+            &pack,
+            &Event {
+                seq: 6,
+                ts_ms: 6000,
+                kind: EventKind::TurnMetrics {
+                    subthread_count: 0,
+                    preset_counts: BTreeMap::new(),
+                    compaction_count: 2,
+                    turn_cost_usd_nanos: 0,
+                },
+            },
+        )
+        .unwrap()
+        .expect("CompactionCount should trigger");
+    assert_eq!(h_compact.reflex_id, "m-compact");
+
+    // TurnMetrics: TurnCostUsd >= 1.5 (1_600_000_000 nanos = $1.60)
+    let h_cost = state
+        .step(
+            &pack,
+            &Event {
+                seq: 7,
+                ts_ms: 7000,
+                kind: EventKind::TurnMetrics {
+                    subthread_count: 0,
+                    preset_counts: BTreeMap::new(),
+                    compaction_count: 0,
+                    turn_cost_usd_nanos: 1_600_000_000,
+                },
+            },
+        )
+        .unwrap()
+        .expect("TurnCostUsd should trigger");
+    assert_eq!(h_cost.reflex_id, "m-cost");
+}
+
+#[test]
+fn dsl_v1_pre_compaction_error_repeat_and_cancel_if_sync_async() {
+    use super::reflex::engine::AsyncReflexWorker;
+    use super::reflex::pack::{Condition, ReflexPack, ReflexRule};
+    use super::reflex::protocol::{Event, EventKind};
+    use super::reflex::state::HiddenState;
+    use std::time::Duration;
+
+    // 1. PreCompactionErrorRepeat across Compaction boundary
+    let builtin = reflex_store::builtin_pack().compile().unwrap();
+    let mut st = HiddenState::init(&builtin);
+    let err_evt = |seq: u64, stderr: &str| Event {
+        seq,
+        ts_ms: seq * 1000,
+        kind: EventKind::ToolResult {
+            call_id: format!("c-{seq}"),
+            tool: "bash".to_owned(),
+            exit_code: 1,
+            stdout_tail: String::new(),
+            stderr_tail: stderr.to_owned(),
+            duration_ms: 200,
+            target: None,
+            call_args: String::new(),
+            args_bytes: 0,
+        },
+    };
+    assert!(
+        st.step(
+            &builtin,
+            &err_evt(1, "error[E0308]: mismatched types in foo.rs")
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Compaction checkpoints pre-compaction error signatures
+    assert!(
+        st.step(
+            &builtin,
+            &Event {
+                seq: 2,
+                ts_ms: 2000,
+                kind: EventKind::Compaction {},
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Brand-new error after compaction -> does NOT fire cross-compaction-error-recall
+    assert!(
+        st.step(&builtin, &err_evt(3, "fatal: remote origin already exists"))
+            .unwrap()
+            .is_none()
+    );
+    // Repeat of pre-compaction error -> fires cross-compaction-error-recall!
+    let recall = st
+        .step(
+            &builtin,
+            &err_evt(4, "error[E0308]: mismatched types in foo.rs"),
+        )
+        .unwrap()
+        .expect("PreCompactionErrorRepeat must fire when pre-compaction error recurs");
+    assert_eq!(recall.reflex_id, "cross-compaction-error-recall");
+    assert!(
+        recall.prompt.contains("Error signature `"),
+        "prompt={}",
+        recall.prompt
+    );
+
+    // 2. cancel_if auto-withdraws undelivered outbox hint in both sync HiddenState and AsyncReflexWorker
+    let cancel_pack = ReflexPack {
+        schema_version: "reflex/v0".to_owned(),
+        pack_id: "cancel-if-test".to_owned(),
+        max_rules: 8,
+        max_prompt_chars: 600,
+        rules: vec![ReflexRule {
+            id: "cancelable-fail".to_owned(),
+            description: "Fires on error, auto-cancels on exit=0".to_owned(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ExitNonZero,
+                ],
+            },
+            prompt: "Recover from error.".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 2,
+            cancel_if: Some(Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ExitCode { code: 0 },
+                ],
+            }),
+            decision_gate: None,
+        }],
+    }
+    .compile()
+    .unwrap();
+
+    let ok_evt = |seq: u64| Event {
+        seq,
+        ts_ms: seq * 1000,
+        kind: EventKind::ToolResult {
+            call_id: format!("c-{seq}"),
+            tool: "bash".to_owned(),
+            exit_code: 0,
+            stdout_tail: "ok".to_owned(),
+            stderr_tail: String::new(),
+            duration_ms: 50,
+            target: None,
+            call_args: String::new(),
+            args_bytes: 0,
+        },
+    };
+
+    // Sync
+    let mut sync_state = HiddenState::init(&cancel_pack);
+    assert!(
+        sync_state
+            .step(&cancel_pack, &err_evt(1, "boom"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(sync_state.step(&cancel_pack, &ok_evt(2)).unwrap().is_none());
+    let poll = sync_state.poll_outbox(2);
+    assert!(
+        poll.hint.is_none(),
+        "cancel_if must withdraw pending sync hint"
+    );
+    assert!(poll.dropped_stale.is_empty());
+
+    // Async
+    let worker = AsyncReflexWorker::spawn(cancel_pack, None).unwrap();
+    assert!(worker.push_event(err_evt(1, "boom")));
+    assert!(worker.push_event(ok_evt(2)));
+    worker.wait_processed(2, Duration::from_secs(2));
+    let async_poll = worker.try_poll_hint(2);
+    assert!(
+        async_poll.hint.is_none(),
+        "cancel_if must withdraw pending async hint"
+    );
+    assert!(async_poll.dropped_stale.is_empty());
+}
+
+#[test]
+fn dsl_v1_error_signature_skips_summary_tails_and_renders_prompt_templates() {
+    use super::reflex::pack::{Condition, ReflexPack, ReflexRule};
+    use super::reflex::protocol::{Event, EventKind};
+    use super::reflex::state::{HiddenState, extract_error_signature};
+
+    // Cargo summary tail must be skipped in favor of the first diagnostic line
+    let cargo_stderr = "\
+   Compiling cybion v0.9.50 (/tmp/cybion)
+error[E0308]: mismatched types in src/cloud/reflex/state.rs:42
+  --> src/cloud/reflex/state.rs:42:18
+   |
+42 |     let x: u32 = \"hello\";
+   |                  ^^^^^^^ expected `u32`, found `&str`
+For more information about this error, try `rustc --explain E0308`.
+error: could not compile `cybion` (bin \"cybion\") due to 1 previous error";
+    let sig_cargo = extract_error_signature("bash", 101, cargo_stderr, "")
+        .expect("should extract cargo diagnostic signature");
+    assert!(
+        sig_cargo.normalized_line.contains("mismatched types")
+            && !sig_cargo.normalized_line.contains("could not compile"),
+        "expected E0308 diagnostic, got: {sig_cargo:?}"
+    );
+
+    // Vitest / pnpm summary tail skipped in favor of real assertion line
+    let js_stderr = "\
+AssertionError: expected 42 to deeply equal 43
+    at tests/reflex.test.ts:12:5
+Test Files  1 failed (1)
+Tests  1 failed (1)
+ELIFECYCLE Command failed with exit code 1.";
+    let sig_js = extract_error_signature("bash", 1, js_stderr, "")
+        .expect("should extract vitest diagnostic signature");
+    assert!(
+        sig_js.normalized_line.contains("assertionerror")
+            && !sig_js.normalized_line.contains("elifecycle"),
+        "expected AssertionError diagnostic, got: {sig_js:?}"
+    );
+
+    // Prompt template interpolation with {target}, {duration_s}, {count}, {error_sig} + safe truncation
+    let pack = ReflexPack {
+        schema_version: "reflex/v0".to_owned(),
+        pack_id: "template-test".to_owned(),
+        max_rules: 8,
+        max_prompt_chars: 180,
+        rules: vec![ReflexRule {
+            id: "tpl-rule".to_owned(),
+            description: "Interpolate placeholders".to_owned(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ExitNonZero,
+                    Condition::Count {
+                        condition: Box::new(Condition::ExitNonZero),
+                        min_count: 2,
+                        within_events: 8,
+                    },
+                ],
+            },
+            prompt: "Target={target} dur={duration_s}s count={count} err={error_sig}".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: None,
+        }],
+    }
+    .compile()
+    .unwrap();
+
+    let mut st = HiddenState::init(&pack);
+    let make_e = |seq: u64| Event {
+        seq,
+        ts_ms: seq * 1000,
+        kind: EventKind::ToolResult {
+            call_id: format!("c-{seq}"),
+            tool: "bash".to_owned(),
+            exit_code: 1,
+            stdout_tail: String::new(),
+            stderr_tail: "error[E0308]: mismatched types in src/app.rs".to_owned(),
+            duration_ms: 12_500,
+            target: Some("src/app.rs".to_owned()),
+            call_args: "cargo check".to_owned(),
+            args_bytes: 11,
+        },
+    };
+    assert!(st.step(&pack, &make_e(1)).unwrap().is_none());
+    let hint = st.step(&pack, &make_e(2)).unwrap().expect("should fire");
+    assert!(hint.prompt.contains("Target=src/app.rs"), "{}", hint.prompt);
+    assert!(hint.prompt.contains("dur=12.5s"), "{}", hint.prompt);
+    assert!(hint.prompt.contains("count=2"), "{}", hint.prompt);
+    assert!(hint.prompt.contains("err="), "{}", hint.prompt);
+    assert!(hint.prompt.chars().count() <= 180);
+}
+
+#[test]
+fn dsl_v1_tool_result_correlates_args_duration_and_bash_target_churn() {
+    use super::reflex::protocol::EventKind;
+    use super::reflex::state::HiddenState;
+
+    // 1. Target extraction from bash command args and stderr diagnostics
+    let target_from_cmd = reflex_runtime::extract_target(
+        r#"{"command":"python3 -c 'edit' && git diff src/cloud/reflex/state.rs"}"#,
+    );
+    assert_eq!(
+        target_from_cmd.as_deref(),
+        Some("src/cloud/reflex/state.rs"),
+        "should extract repo source path from bash command"
+    );
+    let target_from_stderr = reflex_runtime::extract_path_from_text(
+        "  --> web/src/components/reflex-arc-card.tsx:42:5\nerror: type mismatch",
+    );
+    assert_eq!(
+        target_from_stderr.as_deref(),
+        Some("web/src/components/reflex-arc-card.tsx")
+    );
+
+    // 2. End-to-end DB tape conversion populates call_args, args_bytes, duration_ms from worker_calls,
+    //    and triggers TargetChurn + same-file-edit-error-churn!
+    let mut conn = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut conn).unwrap();
+    conn.execute(
+        "INSERT INTO threads(id, title, model, status, created_at, updated_at)
+         VALUES ('th-churn', 'churn', 'm', 'running', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO workers(id, label, token_hash, created_at) VALUES ('w1', 'MacMini', 'tok-1', 1000)",
+        [],
+    ).unwrap();
+    for i in 1..=4_i64 {
+        let call_id = format!("call-{i}");
+        let args = r#"{"command":"cargo check src/cloud/reflex/state.rs"}"#;
+        let call_payload = json!({
+            "type": "function_call",
+            "call_id": call_id,
+            "name": "bash",
+            "arguments": args,
+        });
+        conn.execute(
+            "INSERT INTO history_records(thread_id, kind, payload, created_at)
+             VALUES ('th-churn', 'response_output', ?1, ?2)",
+            params![call_payload.to_string(), 1000 + i * 10],
+        )
+        .unwrap();
+
+        let out_payload = json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": json!({
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": format!("error[E0308]: mismatch round {i} at src/cloud/reflex/state.rs:10"),
+            }).to_string(),
+        });
+        conn.execute(
+            "INSERT INTO history_records(thread_id, kind, payload, created_at)
+             VALUES ('th-churn', 'tool_output', ?1, ?2)",
+            params![out_payload.to_string(), 1000 + i * 10 + 5],
+        )
+        .unwrap();
+        let out_rec_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO worker_calls(
+                id, thread_id, worker_id, name, arguments_json, status,
+                created_at, started_at, completed_at, responses_call_id, output_record_id
+             ) VALUES (?1, 'th-churn', 'w1', 'bash', ?2, 'completed', ?3, ?3, ?4, ?5, ?6)",
+            params![
+                format!("wc-{i}"),
+                args,
+                1000 + i * 10,
+                1000 + i * 10 + 195, // 195 seconds = 195_000 ms
+                call_id,
+                out_rec_id,
+            ],
+        )
+        .unwrap();
+    }
+
+    let tape = reflex_runtime::build_thread_tape(&conn, "th-churn").unwrap();
+    let tool_results: Vec<_> = tape
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolResult {
+                duration_ms,
+                target,
+                call_args,
+                args_bytes,
+                ..
+            } => Some((*duration_ms, target.clone(), call_args.clone(), *args_bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 4);
+    for (dur, target, args, bytes) in &tool_results {
+        assert_eq!(
+            *dur, 195_000,
+            "duration_ms must reflect worker_calls elapsed time"
+        );
+        assert_eq!(target.as_deref(), Some("src/cloud/reflex/state.rs"));
+        assert!(args.contains("cargo check"));
+        assert_eq!(*bytes, args.len());
+    }
+
+    // Feed tape into a pack with only same-file-edit-error-churn to prove TargetChurn revives for bash
+    let mut churn_only = reflex_store::builtin_pack();
+    churn_only
+        .rules
+        .retain(|r| r.id == "same-file-edit-error-churn");
+    let compiled = churn_only.compile().unwrap();
+    let mut st = HiddenState::init(&compiled);
+    let mut fired = None;
+    for ev in &tape {
+        if let Some(h) = st.step(&compiled, ev).unwrap() {
+            fired = Some(h);
+        }
+    }
+    let hint = fired.expect("same-file-edit-error-churn must fire via bash target extraction");
+    assert_eq!(hint.reflex_id, "same-file-edit-error-churn");
+    assert!(
+        hint.prompt.contains("src/cloud/reflex/state.rs"),
+        "{}",
+        hint.prompt
+    );
+}
+
+#[test]
+fn dsl_v1_backfill_missing_builtin_rules_preserves_legacy_posteriors_and_pruned() {
+    use super::reflex::pack::{Condition, ReflexRule};
+    use super::reflex_store::{
+        ManagedReflexRule, RuleOrigin, RuleStage, UserReflexStore, load_user_store_from_db,
+        save_user_store_to_db,
+    };
+
+    let mut conn = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut conn).unwrap();
+
+    // Seed an existing user DB with ONLY the original 6 built-in rules (simulating pre-v83 user),
+    // with customized posterior alpha_t = 15.0 on one rule, one rule pruned, plus one learned rule.
+    let mut legacy_pack = reflex_store::builtin_pack();
+    legacy_pack.rules.truncate(6);
+    let mut legacy_store = UserReflexStore::from_pack(legacy_pack, RuleOrigin::Builtin, 0.2);
+    legacy_store.rules[0].bayesian.alpha_t = 15.0;
+    legacy_store.rules[0].bayesian.beta_t = 3.0;
+    legacy_store.rules[1].stage = RuleStage::Pruned;
+    legacy_store.rules[1].pruned_reason = Some("manually pruned in test".to_owned());
+    legacy_store.rules.push(ManagedReflexRule {
+        rule: ReflexRule {
+            id: "custom-learned-rule".to_owned(),
+            description: "Learned rule".to_owned(),
+            condition: Condition::EventKind {
+                kind: "tool_result".to_owned(),
+            },
+            prompt: "Keep me.".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 1,
+            cancel_if: None,
+            decision_gate: None,
+        },
+        origin: RuleOrigin::Learned,
+        stage: RuleStage::Candidate,
+        shadow_rate: 0.5,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        source_cluster_id: None,
+        offline_replay: None,
+        pruned_reason: None,
+        bayesian: Default::default(),
+    });
+    save_user_store_to_db(&conn, &legacy_store).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (loaded, _src) = load_user_store_from_db(&conn, dir.path(), "legacy-u", 0.2).unwrap();
+
+    // 6 legacy + 6 newly backfilled built-ins + 1 learned = 13 rules
+    assert_eq!(loaded.rules.len(), 13);
+
+    // Existing posteriors, pruned state, and learned rule must be untouched
+    let r0 = loaded
+        .rules
+        .iter()
+        .find(|r| r.rule.id == legacy_store.rules[0].rule.id)
+        .unwrap();
+    assert!((r0.bayesian.alpha_t - 15.0).abs() < 1e-9);
+    assert!((r0.bayesian.beta_t - 3.0).abs() < 1e-9);
+
+    let r1 = loaded
+        .rules
+        .iter()
+        .find(|r| r.rule.id == legacy_store.rules[1].rule.id)
+        .unwrap();
+    assert_eq!(r1.stage, RuleStage::Pruned);
+    assert_eq!(r1.pruned_reason.as_deref(), Some("manually pruned in test"));
+
+    assert!(
+        loaded
+            .rules
+            .iter()
+            .any(|r| r.rule.id == "custom-learned-rule" && r.origin == RuleOrigin::Learned)
+    );
+
+    // Newly inserted built-in rules start with symmetric Beta(2, 2)
+    for new_id in [
+        "adversarial-review-3-round-stop",
+        "long-command-cache-ttl-guard",
+        "same-file-edit-error-churn",
+        "windowed-bash-failure-density",
+        "untested-push-ci-guard",
+        "cross-compaction-error-recall",
+    ] {
+        let nr = loaded
+            .rules
+            .iter()
+            .find(|r| r.rule.id == new_id)
+            .unwrap_or_else(|| panic!("missing backfilled built-in rule {new_id}"));
+        assert_eq!(nr.stage, RuleStage::Active);
+        assert!((nr.bayesian.alpha_t - 2.0).abs() < 1e-9);
+        assert!((nr.bayesian.beta_t - 2.0).abs() < 1e-9);
+    }
+}
+
+#[tokio::test]
+async fn dsl_v1_decision_gate_mock_http_timeout_and_missing_key_safe_degradation() {
+    use super::reflex::engine::{AsyncReflexWorker, DecisionGateEvaluator};
+    use super::reflex::pack::{Condition, DecisionGate, ReflexPack, ReflexRule};
+    use super::reflex::protocol::{Event, EventKind};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let gated_pack = ReflexPack {
+        schema_version: "reflex/v0".to_owned(),
+        pack_id: "gate-test".to_owned(),
+        max_rules: 8,
+        max_prompt_chars: 600,
+        rules: vec![ReflexRule {
+            id: "gated-rule".to_owned(),
+            description: "Requires Norm decision gate".to_owned(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ExitNonZero,
+                ],
+            },
+            prompt: "Gated hint approved.".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 2,
+            cancel_if: None,
+            decision_gate: Some(DecisionGate {
+                question: "Is the agent truly stuck?".to_owned(),
+                threshold: 0.65,
+            }),
+        }],
+    }
+    .compile()
+    .unwrap();
+
+    let fail_evt = Event {
+        seq: 1,
+        ts_ms: 1000,
+        kind: EventKind::ToolResult {
+            call_id: "c-1".to_owned(),
+            tool: "bash".to_owned(),
+            exit_code: 1,
+            stdout_tail: String::new(),
+            stderr_tail: "some error".to_owned(),
+            duration_ms: 50,
+            target: None,
+            call_args: String::new(),
+            args_bytes: 0,
+        },
+    };
+
+    struct FixedGate(Result<f64, String>);
+    impl DecisionGateEvaluator for FixedGate {
+        fn evaluate(&self, _gate: &DecisionGate, _ctx: &str) -> Result<f64, String> {
+            self.0.clone()
+        }
+    }
+
+    // 1. Mock approve (0.88 >= 0.65) -> hint enqueued
+    let w_ok = AsyncReflexWorker::spawn_with_gate(
+        gated_pack.clone(),
+        None,
+        Some(Arc::new(FixedGate(Ok(0.88)))),
+    )
+    .unwrap();
+    assert!(w_ok.push_event(fail_evt.clone()));
+    w_ok.wait_processed(1, Duration::from_secs(2));
+    let mut approved_hint = None;
+    for _ in 0..40 {
+        if let Some(h) = w_ok.try_poll_hint(1).hint {
+            approved_hint = Some(h);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        approved_hint
+            .expect("approved gate must enqueue hint")
+            .reflex_id,
+        "gated-rule"
+    );
+
+    // 2. Mock reject (0.20 < 0.65) -> hint suppressed
+    let w_rej = AsyncReflexWorker::spawn_with_gate(
+        gated_pack.clone(),
+        None,
+        Some(Arc::new(FixedGate(Ok(0.20)))),
+    )
+    .unwrap();
+    assert!(w_rej.push_event(fail_evt.clone()));
+    w_rej.wait_processed(1, Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(w_rej.try_poll_hint(1).hint.is_none());
+
+    // 3. Missing key / evaluator = None -> safe degradation (suppressed, never panics)
+    let w_none = AsyncReflexWorker::spawn_with_gate(gated_pack.clone(), None, None).unwrap();
+    assert!(w_none.push_event(fail_evt.clone()));
+    w_none.wait_processed(1, Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(w_none.try_poll_hint(1).hint.is_none());
+
+    // 4. Real local HTTP server testing NormDecisionGateEvaluator (approve, reject, 2s hard timeout)
+    let app = axum::Router::new()
+        .route(
+            "/approve/decisions",
+            axum::routing::post(|| async {
+                axum::Json(json!({"answers": {"gate": {"type": "noul", "noul": 0.91}}}))
+            }),
+        )
+        .route(
+            "/reject/decisions",
+            axum::routing::post(|| async {
+                axum::Json(json!({"answers": {"gate": {"type": "noul", "noul": 0.25}}}))
+            }),
+        )
+        .route(
+            "/slow/decisions",
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_millis(2600)).await;
+                axum::Json(json!({"answers": {"gate": {"type": "noul", "noul": 0.99}}}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let handle = tokio::runtime::Handle::current();
+    let mk_eval = |path: &str, key: &str| {
+        let up = upstreams::Upstream {
+            name: "norm".to_owned(),
+            base_url: format!("http://{addr}{path}"),
+            api_key: key.to_owned(),
+        };
+        reflex_runtime::NormDecisionGateEvaluator::from_upstream(&up, "u-test", handle.clone())
+    };
+
+    // Empty API key -> None (safe skip)
+    assert!(mk_eval("/approve", "").is_none());
+
+    let gate = DecisionGate {
+        question: "Is the agent stuck?".to_owned(),
+        threshold: 0.65,
+    };
+
+    // Evaluate off tokio runtime thread (just like AsyncReflexWorker background thread)
+    let eval_ok = mk_eval("/approve", "sk-norm-test").unwrap();
+    let g1 = gate.clone();
+    let p_ok = tokio::task::spawn_blocking(move || eval_ok.evaluate(&g1, "trace"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!((p_ok - 0.91).abs() < 1e-6);
+
+    let eval_rej = mk_eval("/reject", "sk-norm-test").unwrap();
+    let g2 = gate.clone();
+    let p_rej = tokio::task::spawn_blocking(move || eval_rej.evaluate(&g2, "trace"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!((p_rej - 0.25).abs() < 1e-6);
+
+    let eval_slow = mk_eval("/slow", "sk-norm-test").unwrap();
+    let g3 = gate.clone();
+    let t0 = std::time::Instant::now();
+    let slow_res = tokio::task::spawn_blocking(move || eval_slow.evaluate(&g3, "trace"))
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        slow_res.is_err(),
+        "slow server must trigger 2s hard timeout"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "timeout took too long: {elapsed:?}"
+    );
+
+    server.abort();
+}
+
+#[test]
+fn dsl_v1_turn_metrics_emits_preset_counts_and_triggers_adversarial_review_stop() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    ensure_user_schema(&mut conn).unwrap();
+
+    // Parent thread + 3 reviewer child threads
+    conn.execute(
+        "INSERT INTO threads(id, title, model, status, created_at, updated_at)
+         VALUES ('th-root', 'root', 'm', 'running', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    for i in 1..=3_i64 {
+        conn.execute(
+            "INSERT INTO threads(id, title, model, status, parent_thread_id, preset_name, created_at, updated_at)
+             VALUES (?1, 'rev', 'm', 'idle', 'th-root', 'reviewer', ?2, ?2)",
+            params![format!("th-rev-{i}"), 1000 + i],
+        )
+        .unwrap();
+    }
+    // Add an initial user record so the thread has history
+    conn.execute(
+        "INSERT INTO history_records(thread_id, kind, payload, created_at)
+         VALUES ('th-root', 'input', ?1, 1001)",
+        params![json!({"type": "user_input", "text": "review this"}).to_string()],
+    )
+    .unwrap();
+
+    let mut only_review = reflex_store::builtin_pack();
+    only_review
+        .rules
+        .retain(|r| r.id == "adversarial-review-3-round-stop");
+    let hub = reflex_runtime::ReflexHub::with_config(only_review, 0.0, true).unwrap();
+
+    let decision = hub
+        .prepare_for_request(&conn, "u-rev", "th-root")
+        .unwrap()
+        .expect("should return reflex decision");
+    let hint = decision
+        .delivered_hint
+        .expect("adversarial-review-3-round-stop must fire when 3 reviewer subthreads exist");
+    assert_eq!(hint.reflex_id, "adversarial-review-3-round-stop");
+    assert!(
+        hint.prompt.contains("3 reviewer subthreads"),
+        "{}",
+        hint.prompt
     );
 }

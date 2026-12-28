@@ -12,10 +12,10 @@
 use super::reflex::audit::{AuditConfig, AuditReport};
 #[cfg(test)]
 use super::reflex::audit::{RuleVerdict, audit_tapes};
-use super::reflex::engine::AsyncReflexWorker;
+use super::reflex::engine::{AsyncReflexWorker, DecisionGateEvaluator};
 #[cfg(test)]
 use super::reflex::pack::ReflexPack;
-use super::reflex::pack::{CompiledPack, Condition};
+use super::reflex::pack::{CompiledPack, Condition, DecisionGate};
 use super::reflex::protocol::{
     Event, EventKind, Hint, HintFeedbackStatus, should_shadow_withhold_session,
 };
@@ -35,9 +35,12 @@ use super::reflex_store::{
     RuleStage, UserReflexStore, load_user_store_from_db,
 };
 use super::*;
+use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// `history_records.kind` stays `activity`; the payload names this type so
 /// every delivered, stale-dropped, or shadow-withheld reflex decision lives in
@@ -198,6 +201,10 @@ pub(super) struct ReflexRuleSummary {
     pub(super) max_lag: u64,
     pub(super) refractory_events: u64,
     pub(super) max_fires_per_session: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cancel_if: Option<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) decision_gate: Option<DecisionGate>,
     pub(super) origin: RuleOrigin,
     pub(super) stage: RuleStage,
     pub(super) shadow_rate: f64,
@@ -363,12 +370,136 @@ struct CachedAuditResponse {
     response: ReflexAuditResponse,
 }
 
+const DECISION_GATE_MODEL: &str = "jev-1.16";
+const DECISION_GATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+struct CallContext {
+    tool: String,
+    target: Option<String>,
+    args: String,
+    args_bytes: usize,
+    called_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TurnMetricsSnapshot {
+    subthread_count: u32,
+    preset_counts: BTreeMap<String, u32>,
+    compaction_count: u32,
+    turn_cost_usd_nanos: u64,
+}
+
+impl TurnMetricsSnapshot {
+    fn is_non_empty(&self) -> bool {
+        self.subthread_count > 0
+            || !self.preset_counts.is_empty()
+            || self.compaction_count > 0
+            || self.turn_cost_usd_nanos > 0
+    }
+}
+
+pub(super) struct NormDecisionGateEvaluator {
+    base_url: String,
+    api_key: String,
+    user_id: String,
+    client: reqwest::Client,
+    runtime: tokio::runtime::Handle,
+}
+
+impl NormDecisionGateEvaluator {
+    pub(super) fn from_upstream(
+        upstream: &upstreams::Upstream,
+        user_id: &str,
+        runtime: tokio::runtime::Handle,
+    ) -> Option<Self> {
+        let key = upstream.api_key.trim();
+        let url = upstream.base_url.trim();
+        if key.is_empty() || url.is_empty() {
+            return None;
+        }
+        let client = reqwest::Client::builder()
+            .timeout(DECISION_GATE_TIMEOUT)
+            .build()
+            .ok()?;
+        Some(Self {
+            base_url: url.trim_end_matches('/').to_owned(),
+            api_key: key.to_owned(),
+            user_id: user_id.to_owned(),
+            client,
+            runtime,
+        })
+    }
+}
+
+pub(super) fn parse_decision_gate_noul(raw_json: &str) -> Result<f64, String> {
+    let root: Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("invalid decision gate JSON: {err}"))?;
+    let gate_item = root
+        .get("answers")
+        .and_then(|a| a.get("gate"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| "decision gate response missing answers.gate".to_owned())?;
+    if gate_item.get("type").and_then(Value::as_str) == Some("refusal") {
+        return Ok(0.0);
+    }
+    gate_item
+        .get("noul")
+        .or_else(|| gate_item.get("probability"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .ok_or_else(|| "answers.gate missing noul probability".to_owned())
+}
+
+impl DecisionGateEvaluator for NormDecisionGateEvaluator {
+    fn evaluate(&self, gate: &DecisionGate, context: &str) -> Result<f64, String> {
+        let url = format!("{}/decisions", self.base_url);
+        let body = json!({
+            "model": DECISION_GATE_MODEL,
+            "state": context,
+            "questions": {
+                "gate": {
+                    "type": "noul",
+                    "instructions": gate.question,
+                    "criteria": {
+                        "true": "The condition described in the question is clearly true based on the recent trace.",
+                        "false": "The condition is false, ambiguous, or represents normal productive progress."
+                    }
+                }
+            },
+            "user": self.user_id,
+        });
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+        self.runtime.block_on(async move {
+            let response = client
+                .post(&url)
+                .timeout(DECISION_GATE_TIMEOUT)
+                .bearer_auth(&api_key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|err| format!("decision gate request failed: {err}"))?;
+            if !response.status().is_success() {
+                return Err(format!("decision gate HTTP {}", response.status().as_u16()));
+            }
+            let text = response
+                .text()
+                .await
+                .map_err(|err| format!("decision gate body read failed: {err}"))?;
+            parse_decision_gate_noul(&text)
+        })
+    }
+}
+
 struct ThreadReflexSession {
     pack_hash: String,
     worker: AsyncReflexWorker,
     last_record_id: i64,
     next_seq: u64,
-    call_tools: HashMap<String, (String, Option<String>)>,
+    call_tools: HashMap<String, CallContext>,
+    last_turn_metrics: Option<TurnMetricsSnapshot>,
     last_touched: i64,
 }
 
@@ -720,6 +851,22 @@ impl ReflexHub {
         payload: &Value,
         created_at: i64,
     ) {
+        self.notify_record_with_duration(
+            user_id, thread_id, record_id, kind, payload, created_at, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn notify_record_with_duration(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+        record_id: i64,
+        kind: &str,
+        payload: &Value,
+        created_at: i64,
+        worker_duration_ms: Option<u64>,
+    ) {
         if !self.enabled {
             return;
         }
@@ -747,6 +894,7 @@ impl ReflexHub {
             kind,
             payload,
             created_at,
+            worker_duration_ms,
         ) {
             let _ = session.worker.push_event(event);
         }
@@ -820,19 +968,57 @@ impl ReflexHub {
         };
         let session = &mut *guard;
         let missed = load_records_after(connection, thread_id, session.last_record_id)?;
+        let mut pushed_any = false;
+        let worker_durations = if missed.iter().any(|(_, kind, _, _)| kind == "tool_output") {
+            load_worker_call_durations(connection, thread_id).unwrap_or_default()
+        } else {
+            WorkerCallDurations::default()
+        };
         for (record_id, kind, payload_raw, created_at) in missed {
-            if let Ok(payload) = serde_json::from_str::<Value>(&payload_raw)
-                && let Some(event) = convert_history_record(
+            if let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) {
+                let dur = if kind == "tool_output" {
+                    worker_durations
+                        .lookup(record_id, payload.get("call_id").and_then(Value::as_str))
+                } else {
+                    None
+                };
+                if let Some(event) = convert_history_record(
                     &mut session.next_seq,
                     &mut session.call_tools,
                     &kind,
                     &payload,
                     created_at,
-                )
-            {
-                let _ = session.worker.push_event(event);
+                    dur,
+                ) {
+                    let _ = session.worker.push_event(event);
+                    pushed_any = true;
+                }
             }
             session.last_record_id = record_id;
+        }
+        if let Ok(metrics) = load_turn_metrics_snapshot(connection, &root_thread_id, thread_id)
+            && metrics.is_non_empty()
+            && session.last_turn_metrics.as_ref() != Some(&metrics)
+        {
+            session.next_seq += 1;
+            let metrics_event = Event {
+                seq: session.next_seq,
+                ts_ms: (ts_sec.max(0) as u64).saturating_mul(1000),
+                kind: EventKind::TurnMetrics {
+                    subthread_count: metrics.subthread_count,
+                    preset_counts: metrics.preset_counts.clone(),
+                    compaction_count: metrics.compaction_count,
+                    turn_cost_usd_nanos: metrics.turn_cost_usd_nanos,
+                },
+            };
+            let _ = session.worker.push_event(metrics_event);
+            session.last_turn_metrics = Some(metrics);
+            pushed_any = true;
+        }
+        if pushed_any {
+            session
+                .worker
+                .wait_processed(session.next_seq, Duration::from_millis(5));
         }
         session.last_touched = ts_sec;
         let current_seq = session.next_seq;
@@ -1037,7 +1223,7 @@ impl ReflexHub {
             }
         }
 
-        let built = build_cold_session(connection, thread_id, compiled).ok()?;
+        let built = build_cold_session(connection, user_id, thread_id, compiled).ok()?;
         let slot = Arc::new(StdMutex::new(built));
         let mut guard = self.sessions.lock().ok()?;
         if let Some(existing) = guard.get(&key)
@@ -1284,6 +1470,8 @@ fn build_rule_summary(item: &ManagedReflexRule, pending_cooldown_n: usize) -> Re
         max_lag: item.rule.max_lag,
         refractory_events: item.rule.refractory_events,
         max_fires_per_session: item.rule.max_fires_per_session,
+        cancel_if: item.rule.cancel_if.clone(),
+        decision_gate: item.rule.decision_gate.clone(),
         origin: item.origin,
         stage: item.stage,
         shadow_rate: item.shadow_rate,
@@ -1657,17 +1845,28 @@ pub(super) fn build_thread_tape(
     thread_id: &str,
 ) -> Result<Vec<Event>, ApiError> {
     let rows = load_records_after(connection, thread_id, 0)?;
+    let worker_durations = load_worker_call_durations(connection, thread_id).unwrap_or_default();
     let root_id = resolve_root_thread_id(connection, thread_id)?;
     let mut next_seq = 1_u64;
-    let mut call_tools: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut call_tools: HashMap<String, CallContext> = HashMap::new();
     let mut events = Vec::with_capacity(rows.len());
-    for (_record_id, kind, payload_raw, created_at) in rows {
+    for (record_id, kind, payload_raw, created_at) in rows {
         let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
             continue;
         };
-        if let Some(event) =
-            convert_history_record(&mut next_seq, &mut call_tools, &kind, &payload, created_at)
-        {
+        let dur = if kind == "tool_output" {
+            worker_durations.lookup(record_id, payload.get("call_id").and_then(Value::as_str))
+        } else {
+            None
+        };
+        if let Some(event) = convert_history_record(
+            &mut next_seq,
+            &mut call_tools,
+            &kind,
+            &payload,
+            created_at,
+            dur,
+        ) {
             events.push(event);
         }
     }
@@ -1954,8 +2153,116 @@ pub(super) fn audit_tapes_root_clustered(
     Ok((audit, rule_clusters))
 }
 
+#[derive(Debug, Default)]
+struct WorkerCallDurations {
+    by_output_record_id: HashMap<i64, u64>,
+    by_call_id: HashMap<String, u64>,
+}
+
+impl WorkerCallDurations {
+    fn lookup(&self, output_record_id: i64, call_id: Option<&str>) -> Option<u64> {
+        if let Some(&ms) = self.by_output_record_id.get(&output_record_id) {
+            return Some(ms);
+        }
+        call_id.and_then(|cid| self.by_call_id.get(cid).copied())
+    }
+}
+
+fn load_worker_call_durations(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<WorkerCallDurations, ApiError> {
+    let mut stmt = connection.prepare(
+        "SELECT output_record_id, responses_call_id, created_at, started_at, completed_at
+         FROM worker_calls
+         WHERE thread_id = ?1 AND completed_at IS NOT NULL",
+    )?;
+    let mut durations = WorkerCallDurations::default();
+    let rows = stmt.query_map([thread_id], |row| {
+        Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (output_record_id, call_id, created_at, started_at, completed_at) = row?;
+        let Some(end) = completed_at else {
+            continue;
+        };
+        let start = started_at.unwrap_or(created_at);
+        let dur_ms = (end.saturating_sub(start).max(0) as u64).saturating_mul(1000);
+        if let Some(rec_id) = output_record_id {
+            durations.by_output_record_id.insert(rec_id, dur_ms);
+        }
+        if !call_id.is_empty() {
+            durations.by_call_id.insert(call_id, dur_ms);
+        }
+    }
+    Ok(durations)
+}
+
+fn load_turn_metrics_snapshot(
+    connection: &Connection,
+    root_thread_id: &str,
+    thread_id: &str,
+) -> Result<TurnMetricsSnapshot, ApiError> {
+    let mut subthread_count: u32 = 0;
+    let mut preset_counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut stmt = connection.prepare(
+        "WITH RECURSIVE descendants(id, preset_name) AS (
+           SELECT id, preset_name FROM threads WHERE parent_thread_id = ?1
+           UNION ALL
+           SELECT t.id, t.preset_name
+           FROM threads t
+           JOIN descendants d ON t.parent_thread_id = d.id
+         )
+         SELECT COALESCE(preset_name, '') FROM descendants",
+    )?;
+    let rows = stmt.query_map([root_thread_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let preset = row?;
+        subthread_count = subthread_count.saturating_add(1);
+        let trimmed = preset.trim();
+        if !trimmed.is_empty() {
+            let entry = preset_counts.entry(trimmed.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    let compaction_count: u32 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_records WHERE thread_id = ?1 AND kind = 'checkpoint'",
+            [thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u32;
+
+    let turn_cost_usd_nanos: u64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(cost_usd_nanos), 0)
+             FROM reasoning_audits
+             WHERE thread_id = ?1 AND cost_usd_nanos IS NOT NULL",
+            [thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64;
+
+    Ok(TurnMetricsSnapshot {
+        subthread_count,
+        preset_counts,
+        compaction_count,
+        turn_cost_usd_nanos,
+    })
+}
+
 fn build_cold_session(
     connection: &Connection,
+    user_id: &str,
     thread_id: &str,
     compiled: &CompiledPack,
 ) -> Result<ThreadReflexSession, ApiError> {
@@ -1964,6 +2271,7 @@ fn build_cold_session(
     // tail window so online `seq` and `hint_id` match offline `build_audit_tape`
     // 1:1 even on long threads (>128 protocol records).
     let rows = load_records_after(connection, thread_id, 0)?;
+    let worker_durations = load_worker_call_durations(connection, thread_id).unwrap_or_default();
 
     // Only keep hints triggered on or after the latest response_output (the
     // live turn's trailing tool outputs / inputs) so pre-Reflex historical
@@ -1986,7 +2294,7 @@ fn build_cold_session(
     let session_start = make_session_start_event(thread_id, Some(&root_id), None, first_ts_ms);
     let _ = hidden.step(compiled, &session_start);
     let mut next_seq = 1_u64;
-    let mut call_tools: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut call_tools: HashMap<String, CallContext> = HashMap::new();
     let mut last_record_id = 0_i64;
     let mut cleared_historical_outbox = false;
 
@@ -1996,28 +2304,52 @@ fn build_cold_session(
             hidden.in_flight_by_rule.clear();
             cleared_historical_outbox = true;
         }
-        if let Ok(payload) = serde_json::from_str::<Value>(&payload_raw)
-            && let Some(event) =
-                convert_history_record(&mut next_seq, &mut call_tools, &kind, &payload, created_at)
-        {
-            let ack_info = match &event.kind {
-                EventKind::HintFeedback {
-                    hint_id, reflex_id, ..
-                } => Some((hint_id.clone(), reflex_id.clone(), event.seq)),
-                _ => None,
+        if let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) {
+            let dur = if kind == "tool_output" {
+                worker_durations.lookup(record_id, payload.get("call_id").and_then(Value::as_str))
+            } else {
+                None
             };
-            let _ = hidden.step(compiled, &event);
-            if let Some((acked_hint_id, acked_reflex_id, ack_seq)) = ack_info {
-                hidden.outbox.retain(|h| {
-                    h.hint_id != acked_hint_id
-                        && !(h.reflex_id == acked_reflex_id && h.based_on_seq <= ack_seq)
-                });
+            if let Some(event) = convert_history_record(
+                &mut next_seq,
+                &mut call_tools,
+                &kind,
+                &payload,
+                created_at,
+                dur,
+            ) {
+                let ack_info = match &event.kind {
+                    EventKind::HintFeedback {
+                        hint_id, reflex_id, ..
+                    } => Some((hint_id.clone(), reflex_id.clone(), event.seq)),
+                    _ => None,
+                };
+                let _ = hidden.step(compiled, &event);
+                if let Some((acked_hint_id, acked_reflex_id, ack_seq)) = ack_info {
+                    hidden.outbox.retain(|h| {
+                        h.hint_id != acked_hint_id
+                            && !(h.reflex_id == acked_reflex_id && h.based_on_seq <= ack_seq)
+                    });
+                }
             }
         }
         last_record_id = record_id;
     }
 
-    let worker = AsyncReflexWorker::spawn(compiled.clone(), Some(hidden))
+    let gate_evaluator: Option<Arc<dyn DecisionGateEvaluator>> =
+        tokio::runtime::Handle::try_current()
+            .ok()
+            .and_then(|handle| {
+                upstreams::account(connection)
+                    .ok()
+                    .flatten()
+                    .and_then(|upstream| {
+                        NormDecisionGateEvaluator::from_upstream(&upstream, user_id, handle)
+                    })
+                    .map(|eval| Arc::new(eval) as Arc<dyn DecisionGateEvaluator>)
+            });
+
+    let worker = AsyncReflexWorker::spawn_with_gate(compiled.clone(), Some(hidden), gate_evaluator)
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
     Ok(ThreadReflexSession {
@@ -2026,6 +2358,7 @@ fn build_cold_session(
         last_record_id,
         next_seq,
         call_tools,
+        last_turn_metrics: None,
         last_touched: now(),
     })
 }
@@ -2038,7 +2371,7 @@ fn load_records_after(
     let mut stmt = connection.prepare(
         "SELECT id, kind, payload, created_at FROM history_records
          WHERE thread_id=? AND id>?
-           AND (kind IN ('input','response_output','tool_output')
+           AND (kind IN ('input','response_output','tool_output','checkpoint')
                 OR (kind='activity' AND json_extract(payload,'$.type')=?))
          ORDER BY id ASC",
     )?;
@@ -2061,9 +2394,10 @@ pub(super) fn build_audit_tape(
     thread_title: &str,
 ) -> Result<(AuditTape, Vec<RecentReflexEvent>), ApiError> {
     let rows = load_records_after(connection, thread_id, 0)?;
+    let worker_durations = load_worker_call_durations(connection, thread_id).unwrap_or_default();
     let root_id = resolve_root_thread_id(connection, thread_id)?;
     let mut next_seq = 1_u64;
-    let mut call_tools: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut call_tools: HashMap<String, CallContext> = HashMap::new();
     type AuditEventRow = (Event, Option<String>, Option<(i64, i64)>);
     let mut events_with_pack: Vec<AuditEventRow> = Vec::with_capacity(rows.len());
     let mut recent = Vec::new();
@@ -2137,9 +2471,19 @@ pub(super) fn build_audit_tape(
                 shadow_scope: (!shadow_scope.is_empty()).then(|| shadow_scope.to_owned()),
             });
         }
-        if let Some(event) =
-            convert_history_record(&mut next_seq, &mut call_tools, &kind, &payload, created_at)
-        {
+        let dur = if kind == "tool_output" {
+            worker_durations.lookup(record_id, payload.get("call_id").and_then(Value::as_str))
+        } else {
+            None
+        };
+        if let Some(event) = convert_history_record(
+            &mut next_seq,
+            &mut call_tools,
+            &kind,
+            &payload,
+            created_at,
+            dur,
+        ) {
             events_with_pack.push((event, feedback_pack_hash, feedback_pos));
         }
     }
@@ -2233,10 +2577,11 @@ pub(super) fn build_audit_tape(
 
 fn convert_history_record(
     next_seq: &mut u64,
-    call_tools: &mut HashMap<String, (String, Option<String>)>,
+    call_tools: &mut HashMap<String, CallContext>,
     kind: &str,
     payload: &Value,
     created_at: i64,
+    worker_duration_ms: Option<u64>,
 ) -> Option<Event> {
     let ts_ms = (created_at.max(0) as u64).saturating_mul(1000);
     let event_kind = match kind {
@@ -2249,6 +2594,7 @@ fn convert_history_record(
                 text: take_tail_chars(&text, MAX_TEXT_CHARS),
             }
         }
+        "checkpoint" => EventKind::Compaction {},
         "response_output" => match payload.get("type").and_then(Value::as_str) {
             Some("function_call") => {
                 let call_id = payload
@@ -2266,14 +2612,25 @@ fn convert_history_record(
                     Some(other) => other.to_string(),
                     None => String::new(),
                 };
+                let args_bytes = args_raw.len();
+                let args = take_head_chars(&args_raw, MAX_ARGS_CHARS);
                 let target = extract_target(&args_raw);
                 if !call_id.is_empty() {
-                    call_tools.insert(call_id.clone(), (tool.clone(), target.clone()));
+                    call_tools.insert(
+                        call_id.clone(),
+                        CallContext {
+                            tool: tool.clone(),
+                            target: target.clone(),
+                            args: args.clone(),
+                            args_bytes,
+                            called_at_ms: ts_ms,
+                        },
+                    );
                 }
                 EventKind::ToolCall {
                     call_id,
                     tool,
-                    args: take_head_chars(&args_raw, MAX_ARGS_CHARS),
+                    args,
                     target,
                 }
             }
@@ -2298,19 +2655,37 @@ fn convert_history_record(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let (tool, target) = call_tools
-                .get(&call_id)
-                .cloned()
-                .unwrap_or_else(|| ("tool".to_owned(), None));
-            let (exit_code, stdout_tail, stderr_tail) = parse_tool_output(payload.get("output"));
+            let ctx = call_tools.get(&call_id).cloned();
+            let tool = ctx
+                .as_ref()
+                .map(|c| c.tool.clone())
+                .unwrap_or_else(|| "tool".to_owned());
+            let call_args = ctx.as_ref().map(|c| c.args.clone()).unwrap_or_default();
+            let args_bytes = ctx.as_ref().map(|c| c.args_bytes).unwrap_or(0);
+            let (exit_code, stdout_tail, stderr_tail, output_duration_ms) =
+                parse_tool_output(payload.get("output"));
+            let target = ctx
+                .as_ref()
+                .and_then(|c| c.target.clone())
+                .or_else(|| extract_path_from_text(&stderr_tail))
+                .or_else(|| extract_path_from_text(&stdout_tail));
+            let duration_ms = worker_duration_ms
+                .or(output_duration_ms)
+                .unwrap_or_else(|| {
+                    ctx.as_ref()
+                        .map(|c| ts_ms.saturating_sub(c.called_at_ms))
+                        .unwrap_or(0)
+                });
             EventKind::ToolResult {
                 call_id,
                 tool,
                 exit_code,
                 stdout_tail,
                 stderr_tail,
-                duration_ms: 0,
+                duration_ms,
                 target,
+                call_args,
+                args_bytes,
             }
         }
         "activity" => {
@@ -2342,13 +2717,14 @@ fn convert_history_record(
     })
 }
 
-fn parse_tool_output(output: Option<&Value>) -> (i32, String, String) {
+fn parse_tool_output(output: Option<&Value>) -> (i32, String, String, Option<u64>) {
     let parsed: Option<Value> = match output {
         Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
         Some(Value::Object(_)) => output.cloned(),
         _ => None,
     };
     if let Some(Value::Object(map)) = parsed {
+        let duration_ms = map.get("duration_ms").and_then(Value::as_u64);
         if let Some(exit) = map.get("exit_code").and_then(Value::as_i64) {
             let stdout = map
                 .get("stdout")
@@ -2364,31 +2740,39 @@ fn parse_tool_output(output: Option<&Value>) -> (i32, String, String) {
                 exit.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 stdout,
                 stderr,
+                duration_ms,
             );
         }
         if let Some(error) = map.get("error").and_then(Value::as_str)
             && !error.trim().is_empty()
         {
-            return (1, String::new(), take_tail_chars(error, MAX_TEXT_CHARS));
+            return (
+                1,
+                String::new(),
+                take_tail_chars(error, MAX_TEXT_CHARS),
+                duration_ms,
+            );
         }
         if map.get("ok").and_then(Value::as_bool) == Some(false) {
             return (
                 1,
                 String::new(),
                 take_tail_chars(&Value::Object(map).to_string(), MAX_TEXT_CHARS),
+                duration_ms,
             );
         }
         return (
             0,
             take_tail_chars(&Value::Object(map).to_string(), MAX_TEXT_CHARS),
             String::new(),
+            duration_ms,
         );
     }
     let raw = match output {
         Some(Value::String(text)) => text.as_str(),
         _ => "",
     };
-    (0, take_tail_chars(raw, MAX_TEXT_CHARS), String::new())
+    (0, take_tail_chars(raw, MAX_TEXT_CHARS), String::new(), None)
 }
 
 fn extract_text_content(content: &Value) -> String {
@@ -2403,16 +2787,81 @@ fn extract_text_content(content: &Value) -> String {
     }
 }
 
-fn extract_target(args_raw: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(args_raw).ok()?;
-    for key in ["path", "file_path", "target", "filename", "manual_id"] {
-        if let Some(found) = parsed.get(key).and_then(Value::as_str)
-            && !found.trim().is_empty()
-        {
-            return Some(found.to_owned());
+fn source_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:^|[\s'"`(=,:;\[{>])((?:\./)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:rs|tsx?|jsx?|mjs|cjs|py|go|toml|json|ya?ml|sql|sh|css|html|md)|(?:Cargo\.toml|package\.json|sutra\.json|tsconfig\.json))(?:[:\d]*)?(?:$|[\s'"`),;\]}])"#,
+        )
+        .expect("source_path_regex must compile")
+    })
+}
+
+fn is_ignored_path(path: &str) -> bool {
+    path.starts_with("/tmp/")
+        || path.starts_with("/dev/")
+        || path.starts_with("/usr/")
+        || path.starts_with("/opt/")
+        || path.starts_with("/var/")
+        || path.starts_with("/etc/")
+        || path.starts_with("http://")
+        || path.starts_with("https://")
+}
+
+fn is_repo_priority_path(path: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "src/",
+        "web/",
+        "crates/",
+        "packages/",
+        "tests/",
+        "scripts/",
+        ".github/",
+        "deploy/",
+    ];
+    PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+pub(super) fn extract_path_from_text(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let re = source_path_regex();
+    let mut first_candidate: Option<String> = None;
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(1) else {
+            continue;
+        };
+        let normalized = m.as_str().trim_start_matches("./");
+        if normalized.is_empty() || is_ignored_path(normalized) {
+            continue;
+        }
+        if is_repo_priority_path(normalized) {
+            return Some(normalized.to_owned());
+        }
+        if first_candidate.is_none() {
+            first_candidate = Some(normalized.to_owned());
         }
     }
-    None
+    first_candidate
+}
+
+pub(super) fn extract_target(args_raw: &str) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(args_raw) {
+        for key in ["path", "file_path", "target", "filename", "manual_id"] {
+            if let Some(found) = parsed.get(key).and_then(Value::as_str)
+                && !found.trim().is_empty()
+            {
+                return Some(found.to_owned());
+            }
+        }
+        if let Some(cmd) = parsed.get("command").and_then(Value::as_str)
+            && let Some(found) = extract_path_from_text(cmd)
+        {
+            return Some(found);
+        }
+    }
+    extract_path_from_text(args_raw)
 }
 
 fn take_head_chars(text: &str, max_chars: usize) -> String {

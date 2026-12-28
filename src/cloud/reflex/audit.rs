@@ -1,4 +1,4 @@
-use super::pack::{CompiledCondition, CompiledPack, CompiledRule, LexicalScope};
+use super::pack::{CompiledCondition, CompiledPack, CompiledRule, LexicalScope, MetricField};
 use super::protocol::{Event, EventKind, HintFeedbackStatus};
 use super::state::{HiddenState, StateError, eval_condition};
 use serde::{Deserialize, Serialize};
@@ -683,6 +683,64 @@ fn eval_fresh_rec(cond: &CompiledCondition, state: &HiddenState, event: &Event) 
                     stateful_fresh: false,
                     stale_failure_carryover: false,
                 },
+            }
+        }
+        CompiledCondition::Count { condition, .. } => {
+            let m = eval_condition(cond, state, event);
+            let is_fresh = m && eval_condition(condition, state, event);
+            FreshEval {
+                matched: m,
+                fresh: is_fresh,
+                has_stateful: true,
+                stateful_fresh: is_fresh,
+                stale_failure_carryover: m && !is_fresh,
+            }
+        }
+        CompiledCondition::Sequence { .. } => {
+            let m = eval_condition(cond, state, event);
+            FreshEval {
+                matched: m,
+                fresh: m,
+                has_stateful: true,
+                stateful_fresh: m,
+                stale_failure_carryover: false,
+            }
+        }
+        CompiledCondition::MetricGte { field, .. } => {
+            let m = eval_condition(cond, state, event);
+            let is_fresh = m
+                && match field {
+                    MetricField::DurationMs => matches!(&event.kind, EventKind::ToolResult { .. }),
+                    MetricField::ArgsBytes => matches!(
+                        &event.kind,
+                        EventKind::ToolCall { .. } | EventKind::ToolResult { .. }
+                    ),
+                    MetricField::SubthreadCount
+                    | MetricField::PresetCount { .. }
+                    | MetricField::TurnCostUsd => {
+                        matches!(&event.kind, EventKind::TurnMetrics { .. })
+                    }
+                    MetricField::CompactionCount => matches!(
+                        &event.kind,
+                        EventKind::Compaction {} | EventKind::TurnMetrics { .. }
+                    ),
+                };
+            FreshEval {
+                matched: m,
+                fresh: is_fresh,
+                has_stateful: false,
+                stateful_fresh: false,
+                stale_failure_carryover: false,
+            }
+        }
+        CompiledCondition::PreCompactionErrorRepeat => {
+            let m = eval_condition(cond, state, event);
+            FreshEval {
+                matched: m,
+                fresh: m,
+                has_stateful: true,
+                stateful_fresh: m,
+                stale_failure_carryover: false,
             }
         }
         CompiledCondition::All(items) => {

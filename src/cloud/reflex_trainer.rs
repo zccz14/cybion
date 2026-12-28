@@ -57,7 +57,7 @@ const MAX_SYNTHESIZED_PROMPT_CHARS: usize = 260;
 
 const SYNTHESIS_SYSTEM_PROMPT: &str = "\
 You are an offline reflex conditioner for an AI coding agent harness.
-Given one repeating uncovered failure cluster mined from real session tapes, emit ONE minimal, high-precision declarative `reflex/v0` rule as strict JSON (no prose, no markdown fences).
+Given one repeating uncovered failure cluster mined from real session tapes, emit ONE minimal, high-precision declarative `reflex/v0` (DSL v1) rule as strict JSON (no prose, no markdown fences).
 
 JSON schema:
 {
@@ -72,15 +72,16 @@ JSON schema:
       { \"type\": \"stderr_regex\", \"pattern\": \"<specific anchor regex>\" }
     ]
   },
-  \"prompt\": \"<1-2 actionable sentences <= 240 chars telling the agent what to do instead>\",
+  \"cancel_if\": null,
+  \"prompt\": \"<1-2 actionable sentences <= 240 chars telling the agent what to do instead; optional placeholders: {target}, {duration_s}, {count}, {error_sig}, {metric_value}>\",
   \"max_lag\": 4,
   \"refractory_events\": 8,
   \"max_fires_per_session\": 1
 }
 
-Allowed condition variants inside `all`: `event_kind`, `tool_name`, `exit_code`, `exit_non_zero`, `args_regex`, `stdout_regex`, `stderr_regex`.
+Allowed condition variants: `event_kind`, `tool_name`, `exit_code`, `exit_non_zero`, `args_regex` (matches both `tool_call` and paired `tool_result`), `stdout_regex`, `stderr_regex`, `count` ({ condition, min_count, within_events <= 64 }), `sequence` ({ steps: [2..4], within_events <= 64, unless? }), `metric_gte` ({ field: \"duration_ms\"|\"args_bytes\"|\"subthread_count\"|\"compaction_count\"|\"turn_cost_usd\"|{\"preset_count\":{\"preset\":\"...\"}}, value }), `all`, `any`, `not`. Optional `cancel_if` auto-revokes queued hints on recovery.
 Hard rules:
-- Use a specific regex anchored to the real error phrase; NEVER use broad matchers like `.*` or `.+`.
+- Every rule MUST include a specific regex anchored to the real error phrase or command pattern; NEVER use broad matchers like `.*` or `.+`.
 - Keep `prompt` concrete, concise, and focused on breaking the repeat loop.
 - Return ONLY the single JSON object.";
 
@@ -1194,6 +1195,8 @@ fn condition_has_specific_anchor(condition: &Condition) -> bool {
         | Condition::StdoutRegex { pattern }
         | Condition::ArgsRegex { pattern }
         | Condition::TextRegex { pattern } => is_specific_regex(pattern),
+        Condition::Count { condition, .. } => condition_has_specific_anchor(condition),
+        Condition::Sequence { steps, .. } => steps.iter().any(condition_has_specific_anchor),
         Condition::All { conditions } => conditions.iter().any(condition_has_specific_anchor),
         Condition::Any { conditions } => {
             !conditions.is_empty() && conditions.iter().all(condition_has_specific_anchor)

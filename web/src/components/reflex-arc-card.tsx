@@ -11,6 +11,19 @@ export type WeightedTerm = {
   weight: number
 }
 
+export type ReflexMetricField =
+  | "duration_ms"
+  | "args_bytes"
+  | "subthread_count"
+  | "compaction_count"
+  | "turn_cost_usd"
+  | { preset_count: { preset: string } }
+
+export type ReflexDecisionGate = {
+  question: string
+  threshold?: number
+}
+
 export type ReflexCondition =
   | { type: "event_kind"; kind: string }
   | { type: "tool_name"; tool: string }
@@ -27,6 +40,15 @@ export type ReflexCondition =
   | { type: "target_churn"; min_touches: number; window_events: number }
   | { type: "min_steps"; min_events: number }
   | { type: "lexical_score"; terms: WeightedTerm[]; threshold: number; scope: LexicalScope }
+  | { type: "count"; condition: ReflexCondition; min_count: number; within_events: number }
+  | {
+      type: "sequence"
+      steps: ReflexCondition[]
+      within_events: number
+      unless?: ReflexCondition | null
+    }
+  | { type: "metric_gte"; field: ReflexMetricField; value: number }
+  | { type: "pre_compaction_error_repeat" }
   | { type: "all"; conditions: ReflexCondition[] }
   | { type: "any"; conditions: ReflexCondition[] }
   | { type: "not"; condition: ReflexCondition }
@@ -69,6 +91,8 @@ export type ReflexRuleSummary = {
   max_lag: number
   refractory_events: number
   max_fires_per_session: number
+  cancel_if?: ReflexCondition | null
+  decision_gate?: ReflexDecisionGate | null
   origin?: RuleOrigin
   stage?: RuleStage
   shadow_rate?: number
@@ -119,6 +143,26 @@ const arcCopy = {
     condTargetChurn: "Same target touched ≥ {n} in {w} steps",
     condMinSteps: "Steps ≥ {n}",
     condLexicalScore: "Lexical score ≥ {threshold} ({scope})",
+    condCountLabel: "COUNT",
+    condCountHint: "≥ {n} matches within {w} events",
+    condSequenceLabel: "SEQUENCE",
+    condSequenceHint: "{n} steps in order within {w} events",
+    condSequenceStep: "Step {i}",
+    condUnlessLabel: "UNLESS",
+    condUnlessHint: "Reset if intervened by",
+    condMetric: "Metric",
+    condMetricDuration: "Duration ≥ {v}",
+    condMetricArgsBytes: "Args size ≥ {v}",
+    condMetricSubthreads: "Subthreads ≥ {v}",
+    condMetricCompactions: "Compactions ≥ {v}",
+    condMetricTurnCost: "Turn spend ≥ ${v}",
+    condMetricPresetCount: "Preset \"{preset}\" subthreads ≥ {v}",
+    condPreCompactionErrorRepeat: "Repeats an error signature already seen before compaction",
+    sectionCancelIf: "Auto-Cancel Condition · cancel_if",
+    cancelIfHint: "Silently withdraws pending undelivered hints if a later event matches",
+    sectionDecisionGate: "Async Decision Gate · Norm jev-1.16",
+    decisionGateThreshold: "threshold ≥ {pct}",
+    decisionGateHint: "Non-blocking background confirmation (2s timeout) after deterministic trigger",
     condEmptyGroup: "Empty condition group",
     condUnavailable: "Condition AST unavailable",
     rawConditionJson: "View raw condition JSON",
@@ -177,6 +221,26 @@ const arcCopy = {
     condTargetChurn: "{w} 步内重复操作同一目标 ≥ {n} 次",
     condMinSteps: "步数 ≥ {n}",
     condLexicalScore: "词法评分 ≥ {threshold}（{scope}）",
+    condCountLabel: "COUNT",
+    condCountHint: "{w} 步滑窗内至少命中 {n} 次",
+    condSequenceLabel: "SEQUENCE",
+    condSequenceHint: "{w} 步滑窗内按序满足 {n} 步",
+    condSequenceStep: "步骤 {i}",
+    condUnlessLabel: "UNLESS",
+    condUnlessHint: "若其间出现以下事件则打断",
+    condMetric: "指标阈值",
+    condMetricDuration: "命令耗时 ≥ {v}",
+    condMetricArgsBytes: "参数大小 ≥ {v}",
+    condMetricSubthreads: "子线程数 ≥ {v}",
+    condMetricCompactions: "压缩次数 ≥ {v}",
+    condMetricTurnCost: "单轮花费 ≥ ${v}",
+    condMetricPresetCount: "预设「{preset}」子线程数 ≥ {v}",
+    condPreCompactionErrorRepeat: "复现了上下文压缩前已出现过的报错签名",
+    sectionCancelIf: "自动撤销条件 · cancel_if",
+    cancelIfHint: "若后续事件匹配，自动静默撤销尚未送达的待发提示",
+    sectionDecisionGate: "异步决策门禁 · Norm jev-1.16",
+    decisionGateThreshold: "置信阈值 ≥ {pct}",
+    decisionGateHint: "确定性条件命中后在后台异步确认（2s 硬超时，绝不阻塞主循环）",
     condEmptyGroup: "空条件组",
     condUnavailable: "暂无结构化触发条件",
     rawConditionJson: "查看原始条件 JSON",
@@ -209,6 +273,45 @@ function fmtPct(value: number | null | undefined) {
 function fmtDec(value: number | null | undefined, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(value)) return "—"
   return value.toFixed(digits)
+}
+
+function formatDurationValue(ms: number) {
+  if (ms >= 1000) {
+    const secs = ms / 1000
+    const secStr = Number.isInteger(secs) ? String(secs) : secs.toFixed(1)
+    return `${ms.toLocaleString("en-US")} ms (${secStr}s)`
+  }
+  return `${ms} ms`
+}
+
+function formatBytesValue(bytes: number) {
+  if (bytes >= 1024) {
+    const kib = bytes / 1024
+    const kibStr = Number.isInteger(kib) ? String(kib) : kib.toFixed(1)
+    return `${bytes.toLocaleString("en-US")} B (${kibStr} KiB)`
+  }
+  return `${bytes} B`
+}
+
+function formatMetricGte(field: ReflexMetricField, value: number, language: Language) {
+  const t = arcCopy[language]
+  if (typeof field === "string") {
+    switch (field) {
+      case "duration_ms":
+        return t.condMetricDuration.replace("{v}", formatDurationValue(value))
+      case "args_bytes":
+        return t.condMetricArgsBytes.replace("{v}", formatBytesValue(value))
+      case "subthread_count":
+        return t.condMetricSubthreads.replace("{v}", String(value))
+      case "compaction_count":
+        return t.condMetricCompactions.replace("{v}", String(value))
+      case "turn_cost_usd":
+        return t.condMetricTurnCost.replace("{v}", fmtDec(value, 2))
+    }
+  }
+  return t.condMetricPresetCount
+    .replace("{preset}", field.preset_count.preset)
+    .replace("{v}", String(value))
 }
 
 function PrimitiveChip({
@@ -298,6 +401,64 @@ export function ReflexConditionTree({
     )
   }
 
+  if (condition.type === "count") {
+    const hint = t.condCountHint
+      .replace("{n}", String(condition.min_count))
+      .replace("{w}", String(condition.within_events))
+    return (
+      <div className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-muted/20 p-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+            {t.condCountLabel}
+          </Badge>
+          <span className="text-muted-foreground">{hint}</span>
+        </div>
+        <div className="min-w-0 border-l-2 border-border/70 pl-3">
+          <ReflexConditionTree condition={condition.condition} language={language} depth={depth + 1} />
+        </div>
+      </div>
+    )
+  }
+
+  if (condition.type === "sequence") {
+    const hint = t.condSequenceHint
+      .replace("{n}", String(condition.steps.length))
+      .replace("{w}", String(condition.within_events))
+    return (
+      <div className="flex min-w-0 flex-col gap-2 rounded-md border bg-muted/20 p-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+            {t.condSequenceLabel}
+          </Badge>
+          <span className="text-muted-foreground">{hint}</span>
+        </div>
+        <div className="flex min-w-0 flex-col gap-1.5 border-l-2 border-border/70 pl-3">
+          {condition.steps.map((step, idx) => (
+            <div key={`step-${step.type}-${idx}`} className="flex min-w-0 flex-col gap-1">
+              <span className="font-mono text-[10px] font-medium text-muted-foreground">
+                {t.condSequenceStep.replace("{i}", String(idx + 1))}
+              </span>
+              <ReflexConditionTree condition={step} language={language} depth={depth + 1} />
+            </div>
+          ))}
+        </div>
+        {condition.unless && (
+          <div className="flex min-w-0 flex-col gap-1.5 rounded-md border border-dashed bg-background/60 p-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
+                {t.condUnlessLabel}
+              </Badge>
+              <span className="text-muted-foreground">{t.condUnlessHint}</span>
+            </div>
+            <div className="min-w-0 border-l-2 border-border/70 pl-3">
+              <ReflexConditionTree condition={condition.unless} language={language} depth={depth + 1} />
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   switch (condition.type) {
     case "event_kind":
       return <PrimitiveChip label={t.condEvent} code={`event = ${condition.kind}`} />
@@ -370,7 +531,67 @@ export function ReflexConditionTree({
         </PrimitiveChip>
       )
     }
+    case "metric_gte":
+      return (
+        <PrimitiveChip
+          label={t.condMetric}
+          code={formatMetricGte(condition.field, condition.value, language)}
+          mono={false}
+        />
+      )
+    case "pre_compaction_error_repeat":
+      return (
+        <PrimitiveChip
+          label={t.condDetector}
+          code={t.condPreCompactionErrorRepeat}
+          mono={false}
+        />
+      )
   }
+}
+
+export function ReflexCancelIfBlock({
+  cancelIf,
+  language,
+}: {
+  cancelIf: ReflexCondition
+  language: Language
+}) {
+  const t = arcCopy[language]
+  return (
+    <div className="flex min-w-0 flex-col gap-2 rounded-md border border-dashed bg-muted/15 p-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">{t.sectionCancelIf}</span>
+        <span className="text-[11px] text-muted-foreground">{t.cancelIfHint}</span>
+      </div>
+      <ReflexConditionTree condition={cancelIf} language={language} />
+    </div>
+  )
+}
+
+export function ReflexDecisionGateBlock({
+  gate,
+  language,
+}: {
+  gate: ReflexDecisionGate
+  language: Language
+}) {
+  const t = arcCopy[language]
+  const threshold = typeof gate.threshold === "number" ? gate.threshold : 0.65
+  return (
+    <div className="flex min-w-0 flex-col gap-2 rounded-md border bg-muted/20 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">{t.sectionDecisionGate}</span>
+        <Badge variant="outline" className="font-mono text-[10px] font-normal tabular-nums">
+          {t.decisionGateThreshold.replace("{pct}", fmtPct(threshold))}
+        </Badge>
+      </div>
+      <p className="rounded-md border bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground">
+        {gate.question}
+      </p>
+      <p className="text-[11px] text-muted-foreground">{t.decisionGateHint}</p>
+    </div>
+  )
 }
 
 export function ReflexArcCard({
@@ -462,6 +683,10 @@ export function ReflexArcCard({
           <p className="text-xs text-muted-foreground">{t.condUnavailable}</p>
         )}
       </div>
+
+      {rule.cancel_if && <ReflexCancelIfBlock cancelIf={rule.cancel_if} language={language} />}
+
+      {rule.decision_gate && <ReflexDecisionGateBlock gate={rule.decision_gate} language={language} />}
 
       {/* 3. Effector · Response Prompt & Guards */}
       <div className="flex min-w-0 flex-col gap-2">

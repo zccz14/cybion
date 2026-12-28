@@ -603,3 +603,142 @@ test("reflex arc card renders full nested condition AST and primitive detectors 
     await server.close()
   }
 })
+
+test("reflex arc card and rule detail render DSL v1 primitives (count, sequence/unless, metric_gte, pre_compaction_error_repeat) plus cancel_if and decision_gate in en & zh", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  try {
+    const { ReflexArcCard } = await server.ssrLoadModule("/src/components/reflex-arc-card.tsx")
+    const { ReflexRuleDetail } = await server.ssrLoadModule("/src/components/reflex-rule-detail.tsx")
+
+    const dslV1Rule = {
+      id: "dsl-v1-showcase-arc",
+      description: "Showcase all Reflex DSL v1 primitives, cancel_if and decision_gate",
+      condition: {
+        type: "all",
+        conditions: [
+          {
+            type: "count",
+            min_count: 3,
+            within_events: 8,
+            condition: { type: "exit_non_zero" },
+          },
+          {
+            type: "sequence",
+            within_events: 15,
+            steps: [
+              { type: "args_regex", pattern: "git commit" },
+              { type: "args_regex", pattern: "git push" },
+            ],
+            unless: { type: "args_regex", pattern: "cargo test" },
+          },
+          { type: "metric_gte", field: "duration_ms", value: 180000 },
+          { type: "metric_gte", field: "args_bytes", value: 4096 },
+          { type: "metric_gte", field: "subthread_count", value: 4 },
+          { type: "metric_gte", field: "compaction_count", value: 2 },
+          { type: "metric_gte", field: "turn_cost_usd", value: 1.5 },
+          { type: "metric_gte", field: { preset_count: { preset: "reviewer" } }, value: 3 },
+          { type: "pre_compaction_error_repeat" },
+        ],
+      },
+      cancel_if: {
+        type: "all",
+        conditions: [
+          { type: "event_kind", kind: "tool_result" },
+          { type: "exit_code", code: 0 },
+        ],
+      },
+      decision_gate: {
+        question: "Is the agent stuck thrashing in circles rather than making TDD progress?",
+        threshold: 0.65,
+      },
+      prompt: "Repeated errors on `{target}` ({count} times, {duration_s}s).",
+      max_lag: 4,
+      refractory_events: 12,
+      max_fires_per_session: 2,
+      origin: "builtin",
+      stage: "active",
+      shadow_rate: 0.2,
+      apply_prob: 0.5,
+      p_better: 0.5,
+    }
+
+    client.setQueryData(["reflex-rule-detail", "sess-dsl-v1", "dsl-v1-showcase-arc", "30d"], {
+      enabled: true,
+      window: "30d",
+      generated_at: 1789373448,
+      rule: dslV1Rule,
+      bayesian_rule: {
+        rule_id: "dsl-v1-showcase-arc",
+        stage: "active",
+        origin: "builtin",
+        apply_prob: 0.5,
+        p_better: 0.5,
+        p_derail_higher: 0.5,
+        n_t: 0,
+        n_c: 0,
+        alpha_t: 2,
+        beta_t: 2,
+        alpha_c: 2,
+        beta_c: 2,
+        resolved_rate_t: null,
+        stuck_rate_t: null,
+        derailed_rate_t: null,
+        resolved_rate_c: null,
+        stuck_rate_c: null,
+        derailed_rate_c: null,
+        pending_cooldown_n: 0,
+        unobservable_n: 0,
+        flow: sampleFlow,
+      },
+      recent_events: [],
+      evolution_events: [],
+    })
+
+    for (const language of ["en", "zh"] as const) {
+      const cardHtml = renderToStaticMarkup(createElement(ReflexArcCard, { rule: dslV1Rule, language }))
+      const detailHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ["/reflex/dsl-v1-showcase-arc"] },
+            createElement(ReflexRuleDetail, {
+              ruleId: "dsl-v1-showcase-arc",
+              language,
+              sessionId: "sess-dsl-v1",
+              request: () => {
+                throw new Error("cached")
+              },
+            }),
+          ),
+        ),
+      )
+
+      for (const html of [cardHtml, detailHtml]) {
+        assert.ok(html.includes("COUNT"))
+        assert.ok(html.includes("SEQUENCE"))
+        assert.ok(html.includes("UNLESS"))
+        assert.ok(html.includes("180,000 ms (180s)"))
+        assert.ok(html.includes("4,096 B (4 KiB)"))
+        assert.ok(html.includes("reviewer"))
+        assert.ok(html.includes("$1.50"))
+        assert.ok(
+          html.includes(
+            language === "en"
+              ? "Repeats an error signature already seen before compaction"
+              : "复现了上下文压缩前已出现过的报错签名",
+          ),
+        )
+        assert.ok(html.includes(language === "en" ? "Auto-Cancel Condition" : "自动撤销条件"))
+        assert.ok(html.includes(language === "en" ? "Async Decision Gate" : "异步决策门禁"))
+        assert.ok(html.includes("65.0%"))
+        assert.ok(html.includes("Is the agent stuck thrashing in circles rather than making TDD progress?"))
+      }
+    }
+  } finally {
+    client.clear()
+    await server.close()
+  }
+})

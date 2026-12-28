@@ -10,7 +10,12 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
-import { ReflexConditionTree, type RuleStage } from "@/components/reflex-arc-card"
+import {
+  ReflexCancelIfBlock,
+  ReflexConditionTree,
+  ReflexDecisionGateBlock,
+  type RuleStage,
+} from "@/components/reflex-arc-card"
 import { ReflexSankey, type BayesianSankeyFlow } from "@/components/reflex-sankey"
 import {
   classifyRuleEffectiveness,
@@ -585,6 +590,10 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
               <p className="text-xs text-muted-foreground">{t.condUnavailable}</p>
             )}
           </div>
+
+          {rule.cancel_if && <ReflexCancelIfBlock cancelIf={rule.cancel_if} language={language} />}
+
+          {rule.decision_gate && <ReflexDecisionGateBlock gate={rule.decision_gate} language={language} />}
 
           <div className="flex min-w-0 flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">

@@ -31,6 +31,8 @@ fn sample_rule(id: &str, pattern: &str) -> ReflexRule {
         max_lag: 4,
         refractory_events: 4,
         max_fires_per_session: 1,
+        cancel_if: None,
+        decision_gate: None,
     }
 }
 
@@ -91,6 +93,8 @@ fn state_stepping_respects_max_fires_and_session_reset() {
             stderr_tail: "fatal boom".to_owned(),
             duration_ms: 5,
             target: None,
+            call_args: String::new(),
+            args_bytes: 0,
         },
     };
 
@@ -155,6 +159,8 @@ fn async_worker_non_blocking_push_poll_and_stale_drop() {
             stderr_tail: "fatal boom".to_owned(),
             duration_ms: 1,
             target: None,
+            call_args: String::new(),
+            args_bytes: 0,
         },
     }));
     let mut polled = None;
@@ -188,6 +194,8 @@ fn mine_tapes_candidate_gate_and_audit_tapes_end_to_end() {
                     stderr_tail: "zsh: command not found: foobar".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
             Event {
@@ -201,6 +209,8 @@ fn mine_tapes_candidate_gate_and_audit_tapes_end_to_end() {
                     stderr_tail: "zsh: command not found: foobar".to_owned(),
                     duration_ms: 5,
                     target: None,
+                    call_args: String::new(),
+                    args_bytes: 0,
                 },
             },
         ]);

@@ -55,6 +55,21 @@ pub enum EventKind {
         duration_ms: u64,
         #[serde(default)]
         target: Option<String>,
+        #[serde(default)]
+        call_args: String,
+        #[serde(default)]
+        args_bytes: usize,
+    },
+    Compaction {},
+    TurnMetrics {
+        #[serde(default)]
+        subthread_count: u32,
+        #[serde(default)]
+        preset_counts: BTreeMap<String, u32>,
+        #[serde(default)]
+        compaction_count: u32,
+        #[serde(default)]
+        turn_cost_usd_nanos: u64,
     },
     HintFeedback {
         hint_id: String,
@@ -112,6 +127,8 @@ impl EventKind {
             EventKind::AssistantTurn { .. } => "assistant_turn",
             EventKind::ToolCall { .. } => "tool_call",
             EventKind::ToolResult { .. } => "tool_result",
+            EventKind::Compaction {} => "compaction",
+            EventKind::TurnMetrics { .. } => "turn_metrics",
             EventKind::HintFeedback { .. } => "hint_feedback",
         }
     }
@@ -128,7 +145,9 @@ impl EventKind {
                 stderr_tail,
                 ..
             } => format!("{tool} {stdout_tail} {stderr_tail}"),
-            EventKind::HintFeedback { .. } => String::new(),
+            EventKind::Compaction {}
+            | EventKind::TurnMetrics { .. }
+            | EventKind::HintFeedback { .. } => String::new(),
         }
     }
 }
