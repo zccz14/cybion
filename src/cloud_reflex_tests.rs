@@ -5383,3 +5383,174 @@ async fn atomic_eval_ledger_and_bayesian_update_in_single_tx_with_zero_json_writ
     }
     assert!(!state.data_dir.join("reflex-pack.json").exists());
 }
+
+#[test]
+fn reflex_audit_rule_summary_exposes_condition_timestamps_origin_and_bayesian_snapshot() {
+    use super::reflex::pack::{Condition, ReflexRule};
+
+    let (_root, state) = super::tests::test_state();
+    let user = user_for_subject(&state, "u-reflex-arc-summary").unwrap();
+    let db_path = state
+        .data_dir
+        .join("users")
+        .join(format!("{}.sqlite3", user.id));
+    let conn = open_user(&db_path, true).unwrap();
+
+    let t0 = now();
+    let mut store = state.reflex.user_store(&conn, &user.id).unwrap();
+
+    // Add a learned rule with nested condition, timestamps, source_cluster_id, offline_replay, and posterior state.
+    let learned_bayes = reflex_bayesian::BayesianRuleState {
+        alpha_t: 6.5,
+        beta_t: 2.5,
+        alpha_c: 3.0,
+        beta_c: 5.0,
+        derailed_alpha_t: 1.2,
+        derailed_beta_t: 11.8,
+        derailed_alpha_c: 1.8,
+        derailed_beta_c: 10.2,
+        n_t: 5,
+        n_c: 4,
+        resolved_sum_t: 4.2,
+        stuck_sum_t: 0.6,
+        derailed_sum_t: 0.2,
+        resolved_sum_c: 1.1,
+        stuck_sum_c: 2.5,
+        derailed_sum_c: 0.4,
+        unobservable_n: 1,
+        ..Default::default()
+    };
+
+    store.rules.push(reflex_store::ManagedReflexRule {
+        rule: ReflexRule {
+            id: "learned-arc-test".to_owned(),
+            description: "Learned reflex arc test".to_owned(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ToolName {
+                        tool: "bash".to_owned(),
+                    },
+                    Condition::ExitNonZero,
+                    Condition::Any {
+                        conditions: vec![
+                            Condition::StderrRegex {
+                                pattern: "command not found: pnpm".to_owned(),
+                            },
+                            Condition::RepeatedErrorSignature {
+                                min_count: 3,
+                                window_events: 24,
+                            },
+                        ],
+                    },
+                    Condition::Not {
+                        condition: Box::new(Condition::ExitCode { code: 0 }),
+                    },
+                ],
+            },
+            prompt: "Use /opt/homebrew/bin/pnpm or check PATH.".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 2,
+        },
+        origin: reflex_store::RuleOrigin::Learned,
+        stage: reflex_store::RuleStage::Candidate,
+        shadow_rate: 0.50,
+        created_at: t0 - 3600,
+        updated_at: t0 - 120,
+        source_cluster_id: Some("cluster-pnpm-127".to_owned()),
+        offline_replay: Some(reflex_store::CandidateReplaySummary {
+            target_tapes: 5,
+            target_hits: 4,
+            hit_rate: 0.80,
+            clean_tapes: 20,
+            clean_fp_tapes: 1,
+            false_positive_rate: 0.05,
+        }),
+        pruned_reason: None,
+        bayesian: learned_bayes,
+    });
+    reflex_store::save_user_store_to_db(&conn, &store).unwrap();
+    state.reflex.reload_user_store(&user.id, store).unwrap();
+
+    // Insert a recent reflex feedback record for learned-arc-test so pending_cooldown_n == 1.
+    conn.execute(
+        "INSERT INTO threads (id, title, model, status, created_at, updated_at)
+         VALUES ('th-arc-1', 'Arc test thread', 'model', 'idle', ?1, ?1)",
+        params![t0 - 60],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO history_records (thread_id, kind, payload, created_at)
+         VALUES ('th-arc-1', 'activity', ?1, ?2)",
+        params![
+            serde_json::json!({
+                "type": "reflex_feedback",
+                "reflex_id": "learned-arc-test",
+                "hint_id": "h-arc-1",
+                "status": "delivered",
+                "based_on_seq": 3,
+                "current_seq": 3,
+                "apply_prob": 0.72,
+            })
+            .to_string(),
+            t0 - 30
+        ],
+    )
+    .unwrap();
+
+    let audit = state.reflex.audit_user_db(&user.id, &conn, "30d").unwrap();
+    let val = serde_json::to_value(&audit).unwrap();
+    let rules = val["rules"].as_array().unwrap();
+    let learned = rules
+        .iter()
+        .find(|r| r["id"] == "learned-arc-test")
+        .expect("learned-arc-test must be in rules[]");
+
+    assert_eq!(learned["condition"]["type"], "all");
+    let conds = learned["condition"]["conditions"].as_array().unwrap();
+    assert_eq!(conds.len(), 5);
+    assert_eq!(conds[0]["type"], "event_kind");
+    assert_eq!(conds[0]["kind"], "tool_result");
+    assert_eq!(conds[1]["type"], "tool_name");
+    assert_eq!(conds[1]["tool"], "bash");
+    assert_eq!(conds[2]["type"], "exit_non_zero");
+    assert_eq!(conds[3]["type"], "any");
+    assert_eq!(conds[4]["type"], "not");
+    assert_eq!(learned["created_at"], t0 - 3600);
+    assert_eq!(learned["updated_at"], t0 - 120);
+    assert_eq!(learned["source_cluster_id"], "cluster-pnpm-127");
+    assert_eq!(learned["offline_replay"]["target_hits"], 4);
+    assert_eq!(learned["offline_replay"]["clean_fp_tapes"], 1);
+
+    let b = &learned["bayesian"];
+    assert_eq!(b["alpha_t"], 6.5);
+    assert_eq!(b["beta_t"], 2.5);
+    assert_eq!(b["alpha_c"], 3.0);
+    assert_eq!(b["beta_c"], 5.0);
+    assert_eq!(b["derailed_alpha_t"], 1.2);
+    assert_eq!(b["derailed_beta_t"], 11.8);
+    assert_eq!(b["derailed_alpha_c"], 1.8);
+    assert_eq!(b["derailed_beta_c"], 10.2);
+    assert_eq!(b["n_t"], 5);
+    assert_eq!(b["n_c"], 4);
+    assert_eq!(b["resolved_sum_t"], 4.2);
+    assert_eq!(b["stuck_sum_t"], 0.6);
+    assert_eq!(b["derailed_sum_t"], 0.2);
+    assert_eq!(b["resolved_sum_c"], 1.1);
+    assert_eq!(b["stuck_sum_c"], 2.5);
+    assert_eq!(b["derailed_sum_c"], 0.4);
+    assert_eq!(b["unobservable_n"], 1);
+    assert_eq!(b["pending_cooldown_n"], 1);
+
+    // Built-in rules also expose their full condition AST and omit source_cluster_id.
+    let builtin = rules
+        .iter()
+        .find(|r| r["origin"] == "builtin")
+        .expect("builtin rule must exist");
+    assert!(builtin["condition"]["type"].is_string());
+    assert!(builtin.get("source_cluster_id").is_none());
+    assert!(builtin["bayesian"]["alpha_t"].is_number());
+}

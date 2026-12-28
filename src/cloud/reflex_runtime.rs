@@ -13,9 +13,9 @@ use super::reflex::audit::{AuditConfig, AuditReport};
 #[cfg(test)]
 use super::reflex::audit::{RuleVerdict, audit_tapes};
 use super::reflex::engine::AsyncReflexWorker;
-use super::reflex::pack::CompiledPack;
 #[cfg(test)]
 use super::reflex::pack::ReflexPack;
+use super::reflex::pack::{CompiledPack, Condition};
 use super::reflex::protocol::{
     Event, EventKind, Hint, HintFeedbackStatus, should_shadow_withhold_session,
 };
@@ -168,9 +168,32 @@ impl AuditTape {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(super) struct BayesianRuleSnapshot {
+    pub(super) alpha_t: f64,
+    pub(super) beta_t: f64,
+    pub(super) alpha_c: f64,
+    pub(super) beta_c: f64,
+    pub(super) derailed_alpha_t: f64,
+    pub(super) derailed_beta_t: f64,
+    pub(super) derailed_alpha_c: f64,
+    pub(super) derailed_beta_c: f64,
+    pub(super) n_t: usize,
+    pub(super) n_c: usize,
+    pub(super) resolved_sum_t: f64,
+    pub(super) stuck_sum_t: f64,
+    pub(super) derailed_sum_t: f64,
+    pub(super) resolved_sum_c: f64,
+    pub(super) stuck_sum_c: f64,
+    pub(super) derailed_sum_c: f64,
+    pub(super) unobservable_n: usize,
+    pub(super) pending_cooldown_n: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(super) struct ReflexRuleSummary {
     pub(super) id: String,
     pub(super) description: String,
+    pub(super) condition: Condition,
     pub(super) prompt: String,
     pub(super) max_lag: u64,
     pub(super) refractory_events: u64,
@@ -180,10 +203,15 @@ pub(super) struct ReflexRuleSummary {
     pub(super) shadow_rate: f64,
     pub(super) apply_prob: f64,
     pub(super) p_better: f64,
+    pub(super) created_at: i64,
+    pub(super) updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source_cluster_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pruned_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) offline_replay: Option<CandidateReplaySummary>,
+    pub(super) bayesian: BayesianRuleSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1079,24 +1107,68 @@ impl ReflexHub {
             self.store_scan_cache_in_memory(user_id, scan_cache);
         }
 
+        let h2 = compute_h2_root_task_audit(connection, cutoff)?;
+        let bayesian_audit = build_bayesian_audit_summary(
+            connection,
+            &runtime.store,
+            &eval_ledger,
+            cutoff,
+            resolve_cooldown_secs(),
+        )?;
+        let pending_cooldown_by_rule: HashMap<&str, usize> = bayesian_audit
+            .rules
+            .iter()
+            .map(|row| (row.rule_id.as_str(), row.window_pending_cooldown))
+            .collect();
+
         let rules = runtime
             .store
             .rules
             .iter()
-            .map(|item| ReflexRuleSummary {
-                id: item.rule.id.clone(),
-                description: item.rule.description.clone(),
-                prompt: item.rule.prompt.clone(),
-                max_lag: item.rule.max_lag,
-                refractory_events: item.rule.refractory_events,
-                max_fires_per_session: item.rule.max_fires_per_session,
-                origin: item.origin,
-                stage: item.stage,
-                shadow_rate: item.shadow_rate,
-                apply_prob: item.effective_apply_prob(),
-                p_better: item.bayesian.p_better(),
-                pruned_reason: item.pruned_reason.clone(),
-                offline_replay: item.offline_replay.clone(),
+            .map(|item| {
+                let pending_cooldown_n = pending_cooldown_by_rule
+                    .get(item.rule.id.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                ReflexRuleSummary {
+                    id: item.rule.id.clone(),
+                    description: item.rule.description.clone(),
+                    condition: item.rule.condition.clone(),
+                    prompt: item.rule.prompt.clone(),
+                    max_lag: item.rule.max_lag,
+                    refractory_events: item.rule.refractory_events,
+                    max_fires_per_session: item.rule.max_fires_per_session,
+                    origin: item.origin,
+                    stage: item.stage,
+                    shadow_rate: item.shadow_rate,
+                    apply_prob: item.effective_apply_prob(),
+                    p_better: item.bayesian.p_better(),
+                    created_at: item.created_at,
+                    updated_at: item.updated_at,
+                    source_cluster_id: item.source_cluster_id.clone(),
+                    pruned_reason: item.pruned_reason.clone(),
+                    offline_replay: item.offline_replay.clone(),
+                    bayesian: BayesianRuleSnapshot {
+                        alpha_t: item.bayesian.alpha_t,
+                        beta_t: item.bayesian.beta_t,
+                        alpha_c: item.bayesian.alpha_c,
+                        beta_c: item.bayesian.beta_c,
+                        derailed_alpha_t: item.bayesian.derailed_alpha_t,
+                        derailed_beta_t: item.bayesian.derailed_beta_t,
+                        derailed_alpha_c: item.bayesian.derailed_alpha_c,
+                        derailed_beta_c: item.bayesian.derailed_beta_c,
+                        n_t: item.bayesian.n_t,
+                        n_c: item.bayesian.n_c,
+                        resolved_sum_t: item.bayesian.resolved_sum_t,
+                        stuck_sum_t: item.bayesian.stuck_sum_t,
+                        derailed_sum_t: item.bayesian.derailed_sum_t,
+                        resolved_sum_c: item.bayesian.resolved_sum_c,
+                        stuck_sum_c: item.bayesian.stuck_sum_c,
+                        derailed_sum_c: item.bayesian.derailed_sum_c,
+                        unobservable_n: item.bayesian.unobservable_n,
+                        pending_cooldown_n,
+                    },
+                }
             })
             .collect();
 
@@ -1118,15 +1190,6 @@ impl ReflexHub {
             recent_evolution,
             last_error: runtime.store.trainer.last_error.clone(),
         };
-
-        let h2 = compute_h2_root_task_audit(connection, cutoff)?;
-        let bayesian_audit = build_bayesian_audit_summary(
-            connection,
-            &runtime.store,
-            &eval_ledger,
-            cutoff,
-            resolve_cooldown_secs(),
-        )?;
 
         let response = ReflexAuditResponse {
             enabled: self.enabled,
