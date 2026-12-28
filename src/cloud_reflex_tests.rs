@@ -5554,3 +5554,168 @@ fn reflex_audit_rule_summary_exposes_condition_timestamps_origin_and_bayesian_sn
     assert!(builtin.get("source_cluster_id").is_none());
     assert!(builtin["bayesian"]["alpha_t"].is_number());
 }
+
+#[test]
+fn reflex_rule_detail_isolates_low_frequency_events_evolution_and_returns_404_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("u-detail.sqlite3");
+    let mut connection = Connection::open(&db_path).unwrap();
+    ensure_user_schema(&mut connection).unwrap();
+
+    let t0 = now();
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    // Seed built-in rules first.
+    let _ = hub.audit_user_db("u-detail", &connection, "30d").unwrap();
+
+    // Insert 2 threads: one with 2 older low-frequency events for `cargo-locked-out-of-sync`,
+    // and one with 35 newer high-frequency events for `github-403-use-gh` so global
+    // `audit_user_db` (truncated to 30) crowds out the low-frequency rule.
+    for (tid, title) in [
+        ("th-low", "Low freq thread"),
+        ("th-high", "High freq thread"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO threads (id, title, model, created_at, updated_at, status, blocked, unread)
+                 VALUES (?1, ?2, 'gpt-5.4', ?3, ?3, 'idle', 0, 0)",
+                params![tid, title, t0],
+            )
+            .unwrap();
+    }
+
+    for i in 0..2_i64 {
+        let payload = serde_json::json!({
+            "type": "reflex_feedback",
+            "hint_id": format!("h-low-{i}"),
+            "reflex_id": "cargo-locked-out-of-sync",
+            "status": "delivered",
+            "based_on_seq": 3 + i,
+            "max_lag": 4,
+            "current_seq": 3 + i,
+            "apply_prob": 0.65,
+            "prompt": "Refresh Cargo.lock first.",
+        });
+        connection
+            .execute(
+                "INSERT INTO history_records (thread_id, kind, payload, created_at)
+                 VALUES ('th-low', 'activity', ?1, ?2)",
+                params![payload.to_string(), t0 - 500 + i],
+            )
+            .unwrap();
+    }
+    for i in 0..35_i64 {
+        let payload = serde_json::json!({
+            "type": "reflex_feedback",
+            "hint_id": format!("h-high-{i}"),
+            "reflex_id": "github-403-use-gh",
+            "status": "delivered",
+            "based_on_seq": 10 + i,
+            "max_lag": 4,
+            "current_seq": 10 + i,
+            "apply_prob": 0.80,
+            "prompt": "Use gh api.",
+        });
+        connection
+            .execute(
+                "INSERT INTO history_records (thread_id, kind, payload, created_at)
+                 VALUES ('th-high', 'activity', ?1, ?2)",
+                params![payload.to_string(), t0 - 200 + i],
+            )
+            .unwrap();
+    }
+
+    // Seed 25 evolution rows: 2 for `cargo-locked-out-of-sync` at the oldest positions
+    // and 23 newer rows for `github-403-use-gh` so global `recent_evolution` (limit 20)
+    // drops the low-frequency rule's evolution history.
+    for i in 0..2_i64 {
+        connection
+            .execute(
+                "INSERT INTO reflex_evolution_log (timestamp, kind, rule_id, summary)
+                 VALUES (?1, 'promoted_active', 'cargo-locked-out-of-sync', ?2)",
+                params![t0 - 1000 + i, format!("low-freq evo #{i}")],
+            )
+            .unwrap();
+    }
+    for i in 0..23_i64 {
+        connection
+            .execute(
+                "INSERT INTO reflex_evolution_log (timestamp, kind, rule_id, summary)
+                 VALUES (?1, 'promoted_active', 'github-403-use-gh', ?2)",
+                params![t0 - 500 + i, format!("high-freq evo #{i}")],
+            )
+            .unwrap();
+    }
+    // Reload hub so cached store picks up inserted evolution rows.
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+
+    // Global audit keeps backward compatibility and truncates to 30 events / 20 evolution.
+    let global = hub.audit_user_db("u-detail", &connection, "30d").unwrap();
+    assert_eq!(global.recent_events.len(), 30);
+    assert!(
+        global
+            .recent_events
+            .iter()
+            .all(|e| e.reflex_id == "github-403-use-gh"),
+        "global recent_events should be crowded by the 35 newer high-frequency events"
+    );
+    assert_eq!(global.evolution.recent_evolution.len(), 20);
+
+    // Per-rule detail returns ONLY the low-frequency rule's 2 events and BOTH evolution events.
+    let detail = hub
+        .rule_detail_user_db("u-detail", &connection, "cargo-locked-out-of-sync", "30d")
+        .unwrap();
+    assert_eq!(detail.rule.id, "cargo-locked-out-of-sync");
+    assert_eq!(detail.recent_events.len(), 2);
+    assert!(
+        detail
+            .recent_events
+            .iter()
+            .all(|e| e.reflex_id == "cargo-locked-out-of-sync"
+                && e.thread_title == "Low freq thread")
+    );
+    assert_eq!(detail.recent_events[0].hint_id, "h-low-1");
+    assert_eq!(detail.recent_events[1].hint_id, "h-low-0");
+    assert_eq!(detail.recent_events[0].apply_prob, Some(0.65));
+    assert_eq!(detail.evolution_events.len(), 2);
+    assert_eq!(detail.evolution_events[0].summary, "low-freq evo #1");
+    assert_eq!(detail.evolution_events[1].summary, "low-freq evo #0");
+    assert!(detail.bayesian_rule.is_some());
+
+    // Missing rule returns 404 Not Found.
+    let missing_err = hub
+        .rule_detail_user_db("u-detail", &connection, "nonexistent-rule-id", "30d")
+        .unwrap_err();
+    assert_eq!(missing_err.status, StatusCode::NOT_FOUND);
+
+    // Query plan must hit `history_records_reflex_activity` partial index without full-scanning history_records.
+    let mut plan_stmt = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT h.id, h.thread_id, COALESCE(t.title, ''), h.payload, h.created_at
+             FROM history_records h INDEXED BY history_records_reflex_activity
+             LEFT JOIN threads t ON t.id = h.thread_id
+             WHERE h.created_at >= 100
+               AND h.kind = 'activity'
+               AND json_valid(h.payload)
+               AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+               AND json_extract(h.payload, '$.type') = 'reflex_feedback'
+               AND json_extract(h.payload, '$.reflex_id') = 'cargo-locked-out-of-sync'
+             ORDER BY h.created_at DESC, h.id DESC
+             LIMIT 30",
+        )
+        .unwrap();
+    let plan = plan_stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("history_records_reflex_activity"),
+        "per-rule recent events query must use history_records_reflex_activity:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SCAN h"),
+        "per-rule recent events query must not full-scan history_records:\n{plan}"
+    );
+}
