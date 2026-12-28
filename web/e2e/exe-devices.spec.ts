@@ -95,6 +95,10 @@ test("shows the account address, the trust command, connected eXe devices, and o
   await expect(card.getByRole("tab", { name: "桌面客户端（推荐）", selected: true })).toBeVisible()
   await expect(card.getByRole("link", { name: "下载桌面版" })).toHaveCount(4)
   await expect(card.getByRole("link", { name: "下载桌面版" }).first()).toHaveAttribute("href", new RegExp(`/exe-release/${EXE_RELEASE.version}/exe-app-aarch64-apple-darwin\\.zip$`))
+  await card.getByRole("tab", { name: "移动端（Android / iOS）" }).click()
+  await expect(card.getByRole("link", { name: "下载移动端" })).toHaveCount(2)
+  await expect(card.getByRole("link", { name: "下载移动端" }).first()).toHaveAttribute("href", new RegExp(`/exe-release/${EXE_RELEASE.version}/exe-app-android-aarch64\\.apk$`))
+  await expect(card.getByRole("link", { name: "下载移动端" }).nth(1)).toHaveAttribute("href", new RegExp(`/exe-release/${EXE_RELEASE.version}/exe-app-ios-aarch64\\.ipa$`))
 })
 
 test("connects a device by address, refuses a malformed one, and removes it", async ({ page }) => {

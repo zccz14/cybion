@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CheckIcon, CopyIcon, DownloadIcon, KeyRoundIcon, MonitorIcon, RadioIcon, ShieldCheckIcon, TerminalIcon } from "lucide-react"
+import { CheckIcon, CopyIcon, DownloadIcon, KeyRoundIcon, MonitorIcon, RadioIcon, ShieldCheckIcon, SmartphoneIcon, TerminalIcon } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -20,19 +20,21 @@ export type ExeIdentity = { address: string; created_at: number; devices: ExeDev
 
 const copy = {
   zh: {
-    title: "eXe 设备", description: "推荐使用 eXe 连接你的电脑或服务器：互相填写一次地址即完成端到端加密信任，命令与结果在 Cybion 云端签名、加解密，中继只搬运密封的信封。",
+    title: "eXe 设备", description: "推荐使用 eXe 连接你的电脑、手机或服务器：互相填写一次地址即完成端到端加密信任，命令与结果在 Cybion 云端签名、加解密，中继只搬运密封的信封。",
     installButton: "下载 / 安装 eXe", closeGuide: "收起安装引导",
     stepInstall: "1. 安装并启动 eXe", stepTrust: "2. 互相填写地址", stepCheck: "3. 检查并开始使用",
-    installHint: "个人电脑默认推荐原生桌面客户端（系统托盘 + 控制面板，内置系统权限检测、授权记录与自动更新）；无头服务器或容器使用 CLI。安装包由 Cybion 站点代理，无需直连 GitHub。",
-    desktopTab: "桌面客户端（推荐）", cliTab: "无头服务器 / CLI",
-    recommended: "推荐版本", notes: "发布说明", downloadDesktop: "下载桌面版", downloadCli: "下载 CLI", checksum: "SHA-256",
+    installHint: "个人电脑推荐原生桌面客户端（系统托盘 + 控制面板），手机端提供 Android APK 与 iOS 未签名 IPA，无头服务器或容器使用 CLI。安装包均由 Cybion 站点代理，无需直连 GitHub。",
+    desktopTab: "桌面客户端（推荐）", mobileTab: "移动端（Android / iOS）", cliTab: "无头服务器 / CLI",
+    recommended: "推荐版本", notes: "发布说明", downloadDesktop: "下载桌面版", downloadMobile: "下载移动端", downloadCli: "下载 CLI", checksum: "SHA-256",
     desktopTipsMac: "macOS：解压 ZIP 后打开 eXe.app（首次运行若提示拦截，可在「系统设置 → 隐私与安全性」允许），常驻顶部状态栏。",
     desktopTipsWin: "Windows：解压 ZIP 后运行 eXe.exe，应用将常驻系统托盘。",
     desktopTipsLinux: "Linux：解压 tar.gz 后运行 exe-app，应用将常驻系统托盘（需 GTK4 / libadwaita）。",
+    mobileTipsAndroid: "Android：直接下载安装 APK（arm64，Android 8.0+）；前台服务常驻保活，打开后在信任列表粘贴下方账号地址并复制本机地址。",
+    mobileTipsIos: "iOS：提供未签名 IPA（可用 AltStore / SideStore / Sideloadly 或个人证书重签安装）；内置应用内 POSIX shell 引擎，工作目录通过「文件」App 共享，私钥独立隔离。",
     cliPlatform: "服务器平台", cliCommand: "下载、校验并启动（通过 Cybion 代理下载，在目标设备终端运行）",
-    address: "本账号地址 (公钥)", addressHint: "私钥保存在 Cybion 云端，不会显示，也无法导出。在 eXe 桌面客户端「授权管理」中添加下方地址，或在终端执行信任命令：",
+    address: "本账号地址 (公钥)", addressHint: "私钥保存在 Cybion 云端，不会显示，也无法导出。在 eXe 桌面 / 手机客户端的「授权 / 信任列表」中添加下方地址，或在终端执行信任命令：",
     trust: "或在设备上执行", security: "完成双向信任并接入后，Cybion 可在目标设备的运行账户权限范围内执行命令并读取截图，并非每条命令都会再次弹窗确认。",
-    add: "接入设备", addressLabel: "设备地址", addressPlaceholder: "eXe 桌面客户端首页或 exe status 显示的地址", name: "设备名称 (可选)",
+    add: "接入设备", addressLabel: "设备地址", addressPlaceholder: "eXe 桌面 / 手机客户端首页或 exe status 显示的地址", name: "设备名称 (可选)",
     connect: "接入", empty: "还没有接入 eXe 设备。", online: "在线", offline: "离线", lastSeen: "最后在线", never: "从未上线",
     waitingOnline: "设备当前未显示在线。请确认已在 eXe 客户端添加上方账号地址，并保持 eXe 在目标设备运行。",
     checkButton: "运行连接检查", version: "版本",
@@ -42,19 +44,21 @@ const copy = {
     invalid: "设备地址应为 32 字节公钥的 base58 形式 (43–44 个字符)。", retry: "重试",
   },
   en: {
-    title: "eXe devices", description: "Recommended way to connect your computer or server: exchange addresses once for end-to-end encrypted trust. Commands and results are signed and sealed in the Cybion cloud; the relay only moves sealed envelopes.",
+    title: "eXe devices", description: "Recommended way to connect your computer, phone, or server: exchange addresses once for end-to-end encrypted trust. Commands and results are signed and sealed in the Cybion cloud; the relay only moves sealed envelopes.",
     installButton: "Download / install eXe", closeGuide: "Hide install guide",
     stepInstall: "1. Install and start eXe", stepTrust: "2. Exchange addresses", stepCheck: "3. Check and start using",
-    installHint: "Use the native desktop app on personal computers (system tray + control panel for permissions, authorization logs and auto-updates); use the headless CLI on servers or containers. Downloads are mirrored through Cybion so no direct GitHub access is required.",
-    desktopTab: "Desktop app (Recommended)", cliTab: "Headless server / CLI",
-    recommended: "Recommended", notes: "Release notes", downloadDesktop: "Download app", downloadCli: "Download CLI", checksum: "SHA-256",
+    installHint: "Use the native desktop app on personal computers, Android APK or unsigned iOS IPA on mobile devices, and the headless CLI on servers or containers. Downloads are mirrored through Cybion so no direct GitHub access is required.",
+    desktopTab: "Desktop app (Recommended)", mobileTab: "Mobile app (Android / iOS)", cliTab: "Headless server / CLI",
+    recommended: "Recommended", notes: "Release notes", downloadDesktop: "Download app", downloadMobile: "Download mobile", downloadCli: "Download CLI", checksum: "SHA-256",
     desktopTipsMac: "macOS: unzip and open eXe.app (allow it in System Settings → Privacy & Security on first launch); it stays in the menu bar.",
     desktopTipsWin: "Windows: unzip and run eXe.exe; it stays in the system tray.",
     desktopTipsLinux: "Linux: extract tar.gz and run exe-app; it stays in the system tray (requires GTK4 / libadwaita).",
+    mobileTipsAndroid: "Android: install the arm64 APK directly (Android 8.0+); runs via a foreground service. Paste this account's address into the trust list and copy the device address.",
+    mobileTipsIos: "iOS: unsigned IPA (re-sign with AltStore, SideStore, Sideloadly, or Xcode). Runs an in-process POSIX shell engine with Files app workspace sharing and isolated key storage.",
     cliPlatform: "Target platform", cliCommand: "Download, verify and start (mirrored via Cybion; run on the target device)",
-    address: "This account's address (public key)", addressHint: "The private key stays in the Cybion cloud. It is never shown and cannot be exported. Add this address in the eXe desktop app's Authorization panel, or run the command below on the device:",
+    address: "This account's address (public key)", addressHint: "The private key stays in the Cybion cloud. It is never shown and cannot be exported. Add this address in the eXe desktop or mobile app's trust list, or run the command below on the device:",
     trust: "Or run on the device", security: "Once both sides trust each other, Cybion can run commands with the device's OS account permissions and read images without a per-command approval prompt.",
-    add: "Connect a device", addressLabel: "Device address", addressPlaceholder: "address shown in eXe desktop app or `exe status`", name: "Device name (optional)",
+    add: "Connect a device", addressLabel: "Device address", addressPlaceholder: "address shown in eXe desktop/mobile app or `exe status`", name: "Device name (optional)",
     connect: "Connect", empty: "No eXe device connected yet.", online: "Online", offline: "Offline", lastSeen: "Last seen", never: "Never seen",
     waitingOnline: "Device is not online yet. Make sure you added this account's address in eXe and keep eXe running on the target device.",
     checkButton: "Run connection check", version: "Version",
@@ -96,7 +100,7 @@ function asCheckDevice(device: ExeDevice): Device {
 export function ExeDevices({ language, request, sessionId, showGuide = false, onShowGuideChange }: { language: Language; request: Request; sessionId: string | null | undefined; showGuide?: boolean; onShowGuideChange?: (open: boolean) => void }) {
   const t = copy[language]
   const client = useQueryClient()
-  const [mode, setMode] = useState<"desktop" | "cli">("desktop")
+  const [mode, setMode] = useState<"desktop" | "mobile" | "cli">("desktop")
   const [cliId, setCliId] = useState("x86_64-unknown-linux-gnu")
   const [address, setAddress] = useState("")
   const [label, setLabel] = useState("")
@@ -208,6 +212,7 @@ export function ExeDevices({ language, request, sessionId, showGuide = false, on
         <CardContent className="space-y-4">
           <div className="flex flex-wrap gap-2" role="tablist" aria-label={t.stepInstall}>
             <Button type="button" size="sm" variant={mode === "desktop" ? "default" : "outline"} role="tab" aria-selected={mode === "desktop"} onClick={() => setMode("desktop")}><MonitorIcon />{t.desktopTab}</Button>
+            {(exeRelease.data?.mobile?.length ?? 0) > 0 && <Button type="button" size="sm" variant={mode === "mobile" ? "default" : "outline"} role="tab" aria-selected={mode === "mobile"} onClick={() => setMode("mobile")}><SmartphoneIcon />{t.mobileTab}</Button>}
             <Button type="button" size="sm" variant={mode === "cli" ? "default" : "outline"} role="tab" aria-selected={mode === "cli"} onClick={() => setMode("cli")}><TerminalIcon />{t.cliTab}</Button>
           </div>
           {exeRelease.error && <Alert variant="destructive"><AlertDescription>{exeRelease.error instanceof Error ? exeRelease.error.message : String(exeRelease.error)}</AlertDescription></Alert>}
@@ -226,6 +231,21 @@ export function ExeDevices({ language, request, sessionId, showGuide = false, on
               <p>{t.desktopTipsMac}</p>
               <p>{t.desktopTipsWin}</p>
               <p>{t.desktopTipsLinux}</p>
+            </div>
+          </div>}
+          {exeRelease.data && mode === "mobile" && (exeRelease.data.mobile?.length ?? 0) > 0 && <div className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(exeRelease.data.mobile ?? []).map((item) => <div key={item.id} className="flex flex-col justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+                <div><p className="text-sm font-medium">{item.label}</p><p className="mt-0.5 text-xs text-muted-foreground">{item.stack}</p></div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button asChild size="sm" variant="outline"><a href={exeDownloadUrl(exeRelease.data, item.asset, origin)} download={item.asset}><DownloadIcon />{t.downloadMobile}</a></Button>
+                  <a className="text-xs text-muted-foreground underline underline-offset-4" href={exeDownloadUrl(exeRelease.data, `${item.asset}.sha256`, origin)} download={`${item.asset}.sha256`}>{t.checksum}</a>
+                </div>
+              </div>)}
+            </div>
+            <div className="space-y-1 rounded-lg border bg-muted/20 p-3 text-xs leading-5 text-muted-foreground">
+              <p>{t.mobileTipsAndroid}</p>
+              <p>{t.mobileTipsIos}</p>
             </div>
           </div>}
           {exeRelease.data && mode === "cli" && selectedCli && <div className="space-y-3">

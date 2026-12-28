@@ -1,8 +1,9 @@
 export type Platform = { id: string; label: string }
 export type Release = { version: string; release_url: string; platforms: Platform[]; android?: { version: string; release_url: string } }
 export type ExeDesktopPlatform = { id: string; label: string; stack: string; asset: string }
+export type ExeMobilePlatform = { id: string; label: string; stack: string; asset: string }
 export type ExeCliPlatform = { id: string; label: string; asset: string }
-export type ExeRelease = { version: string; release_url: string; desktop: ExeDesktopPlatform[]; cli: ExeCliPlatform[] }
+export type ExeRelease = { version: string; release_url: string; desktop: ExeDesktopPlatform[]; mobile?: ExeMobilePlatform[]; cli: ExeCliPlatform[] }
 export type Device = { id: string; label: string; created_at: number; last_seen_at?: number | null; status: "online" | "offline"; kind?: "worker" | "exe"; address?: string | null; version?: string | null; can_upgrade?: boolean; upgrade_target?: string | null; upgrade?: { version: string; status: "queued" | "installing" | "completed" | "failed"; error: string | null } | null }
 export type Pairing = { id: string; user_code: string; hostname: string; platform: string; version: string; expires_at: number; status: "pending" | "approving" | "approved" | "expired" | "cancelled"; worker_id: string }
 export type Capability = { status: "ready" | "failed" | "not_checked" | "missing_dependency" | "unsupported"; detail: string }
@@ -45,7 +46,7 @@ export function installCommand(release: Release, platform: string, origin: strin
 }
 
 export function exeDownloadUrl(release: ExeRelease, asset: string, origin: string) {
-  const known = release.desktop.some((item) => item.asset === asset || `${item.asset}.sha256` === asset) || release.cli.some((item) => item.asset === asset || `${item.asset}.sha256` === asset)
+  const known = [...release.desktop, ...(release.mobile ?? []), ...release.cli].some((item) => item.asset === asset || `${item.asset}.sha256` === asset)
   if (!known || !/^v\d+\.\d+\.\d+$/.test(release.version)) throw new Error("Invalid eXe release")
   return `${origin.replace(/\/+$/, "")}/exe-release/${release.version}/${asset}`
 }

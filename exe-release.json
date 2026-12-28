@@ -1,11 +1,15 @@
 {
-  "version": "v0.12.1",
-  "release_url": "https://github.com/zccz14/eXe/releases/tag/v0.12.1",
+  "version": "v0.13.0",
+  "release_url": "https://github.com/zccz14/eXe/releases/tag/v0.13.0",
   "desktop": [
     {"id":"aarch64-apple-darwin","label":"macOS · Apple Silicon","stack":"SwiftUI · .app","asset":"exe-app-aarch64-apple-darwin.zip"},
     {"id":"x86_64-apple-darwin","label":"macOS · Intel","stack":"SwiftUI · .app","asset":"exe-app-x86_64-apple-darwin.zip"},
     {"id":"x86_64-pc-windows-msvc","label":"Windows · x86_64","stack":"WPF · Fluent","asset":"exe-app-x86_64-pc-windows-msvc.zip"},
     {"id":"x86_64-unknown-linux-gnu","label":"Linux · x86_64","stack":"GTK4 · libadwaita","asset":"exe-app-x86_64-unknown-linux-gnu.tar.gz"}
+  ],
+  "mobile": [
+    {"id":"android-aarch64","label":"Android · arm64","stack":"Kotlin · APK","asset":"exe-app-android-aarch64.apk"},
+    {"id":"ios-aarch64","label":"iOS · arm64","stack":"SwiftUI · Unsigned IPA","asset":"exe-app-ios-aarch64.ipa"}
   ],
   "cli": [
     {"id":"aarch64-apple-darwin","label":"macOS · Apple Silicon","asset":"exe-aarch64-apple-darwin.tar.gz"},
