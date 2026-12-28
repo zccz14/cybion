@@ -59,7 +59,7 @@ Both fields have a purpose: `status` governs execution controls; `display_status
 explains the current execution or its outcome.
 
 One part of `display_status` is not an execution fact at all: `blocked`. A Thread
-waiting on its user is something the model states (`block_thread`) — or the kernel, when the Thread reaches its USD budget — and only the
+waiting on its user (or parent Thread) is something the model states (`block_thread`) — or the kernel, when the Thread reaches its USD budget or fails to resolve blocked direct children after repeated follow-ups — and only the
 user's next message retracts, so it lives in its own `threads.blocked` flag
 rather than as a value of `status`. Keeping it out of `status` is what lets the
 flag survive the writes every turn boundary makes (idle on finalization, failed
@@ -72,6 +72,19 @@ Continue is the second one because of the budget stop: raising the limit is only
 an adjustment, and the Thread has to keep running afterwards instead of
 finalizing straight back into `blocked`. Compact is deliberately not a resume: it
 spends no budget, so it cannot be what answers a budget stop.
+
+Parent Threads also do not finish while any direct child Thread remains `running`
+or `blocked` (the Voice Desk master Thread is exempt because it delegates
+asynchronously and speaks briefings on completion). When a parent ends a model
+reply with running children, the kernel keeps the parent `running`, waits
+silently with zero token cost until a child settles or blocks, and hands the
+settled results back via a runtime nudge (`children_continuation`). When a direct
+child is `blocked`, the parent is immediately handed the child's status and
+message so it can resolve the block with `control_thread` (`message`,
+`top_up`/`continue`, or `stop`), or escalate by calling `block_thread` itself;
+if a parent still ignores blocked children across the follow-up cap, the kernel
+blocks the parent automatically so no parent reports `completed` over an
+unresolved blocked child.
 
 The budget stop also leaves a record carrying `spent_usd_nanos` and
 `budget_usd_nanos`, not only the prose sentence. The package renders that record

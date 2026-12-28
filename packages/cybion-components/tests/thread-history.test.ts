@@ -169,13 +169,14 @@ test("injected context, sharing changes, control requests and Worker results sto
     bookkeeping(5, { type: "late_worker_result", call_id: "call-late", result: "ok" }),
     // A result the controller stored as activity because its call had already settled.
     bookkeeping(6, { type: "function_call_output", call_id: "call-old", output: "stale" }),
-    record(7, "response_output", { type: "message", content: [] }),
+    bookkeeping(7, { type: "children_continuation", reason: "settled", input_record_id: 1, settled: 1, blocked: 0, running: 0 }),
+    record(8, "response_output", { type: "message", content: [] }),
     // A failure the turn gave up on is its outcome, so it keeps a card of its own.
-    record(8, "activity", { role: "system", content: "Request failed: tls" }),
+    record(9, "activity", { role: "system", content: "Request failed: tls" }),
   ]
-  assert.deepEqual(shape(groupThreadHistory(records)), [1, [2, 3, 4, 5, 6], 7, 8])
-  for (const index of [1, 2, 3, 4, 5]) assert.equal(isControllerNotice(records[index]), true)
-  assert.equal(isControllerNotice(records[7]), false)
+  assert.deepEqual(shape(groupThreadHistory(records)), [1, [2, 3, 4, 5, 6, 7], 8, 9])
+  for (const index of [1, 2, 3, 4, 5, 6]) assert.equal(isControllerNotice(records[index]), true)
+  assert.equal(isControllerNotice(records[8]), false)
   // The image exemption wins over the fold: a superseded view_image result stays visible.
   const viewed = { type: "function_call_output", call_id: "call-view", output: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }] }
   assert.deepEqual(shape(groupThreadHistory([record(1, "input"), bookkeeping(2, viewed)])), [1, 2])
