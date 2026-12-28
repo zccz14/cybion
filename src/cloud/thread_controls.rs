@@ -53,7 +53,11 @@ pub(super) fn request_context_tail(
         .ok_or_else(|| ApiError::conflict("thread has no protocol history"))
 }
 
-fn control_record(connection: &Connection, thread_id: &str, action: &str) -> Result<i64, ApiError> {
+pub(super) fn control_record(
+    connection: &Connection,
+    thread_id: &str,
+    action: &str,
+) -> Result<i64, ApiError> {
     persist_history_record(
         connection,
         HistoryRecordInsert {

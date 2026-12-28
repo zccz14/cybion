@@ -36,6 +36,12 @@ const MAX_WAIT_THREADS: usize = 20;
 const WAIT_FALLBACK_TICK: Duration = Duration::from_secs(5);
 const DEFAULT_TREE_DEPTH: i64 = 1;
 const MAX_TREE_DEPTH: i64 = 3;
+/// Maximum consecutive hand-backs a parent receives in one turn while direct
+/// children stay blocked without being resolved. Reaching the limit auto-blocks
+/// the parent so a parent never completes over an unresolved blocked child.
+pub(super) const MAX_BLOCKED_FOLLOW_UPS: i64 = 12;
+const TYPE_CHILD_CONTINUE: &str = "children_continuation";
+const CHILD_FOLLOW_UP_ANSWER_CHARS: usize = 1200;
 
 /// A settled amount the way every tool here reports it: dollars to the
 /// nanodollar, as a number the model can compare without parsing a string.
@@ -618,7 +624,7 @@ fn last_turn_message(connection: &Connection, thread_id: &str) -> Result<String,
                 AND NOT EXISTS (SELECT 1 FROM history_records o
                                  WHERE o.thread_id=?1 AND o.id>h.id AND o.kind='activity'
                                    AND json_valid(o.payload)
-                                   AND json_extract(o.payload,'$.type')='notes_continuation')
+                                   AND json_extract(o.payload,'$.type') IN ('notes_continuation','children_continuation'))
               ORDER BY h.id DESC LIMIT 1",
             [thread_id],
             |row| row.get(0),
@@ -810,33 +816,36 @@ fn slice_usd_nanos(value: f64) -> Result<i64, ApiError> {
     Ok(nanos as i64)
 }
 
-/// Starts a child's first turn on its own task.
+/// Enqueues a child's turn so its durable `status='running'` row and input
+/// record are committed before the tool returns to the parent, while the turn
+/// itself runs on its own spawned task.
 ///
-/// Kept as a plain function on purpose: the request path calls the tool that
-/// calls this, so a `tokio::spawn` written inline would ask the compiler to
-/// prove `Send` for two futures that each depend on the other. Written here,
-/// the proof is made once and the tool only hands work over.
-fn start(state: AppState, user: User, thread_id: String, input: Value) {
-    tokio::spawn(async move {
-        if let Err(error) = enqueue_request(state, user, thread_id, input).await {
-            tracing::warn!(error = %error.message, "child Thread did not start");
-        }
-    });
+/// `Box::pin` breaks the recursive future cycle between `process_request` and
+/// the tools that launch another Thread without opening a race window where the
+/// parent finishes before the child is marked `running`.
+fn start(
+    state: AppState,
+    user: User,
+    thread_id: String,
+    input: Value,
+) -> tokio::task::JoinHandle<Result<RequestView, ApiError>> {
+    tokio::spawn(async move { enqueue_request(state, user, thread_id, input).await })
 }
 
-fn start_continue(state: AppState, user: User, thread_id: String) {
+fn start_continue(
+    state: AppState,
+    user: User,
+    thread_id: String,
+) -> tokio::task::JoinHandle<Result<RequestView, ApiError>> {
     tokio::spawn(async move {
-        if let Err(error) = thread_controls::enqueue(
+        thread_controls::enqueue(
             state,
             user,
             thread_id,
             thread_controls::RequestInput::Continue,
         )
         .await
-        {
-            tracing::warn!(error = %error.message, "managed Thread did not continue");
-        }
-    });
+    })
 }
 
 pub(super) async fn create_tool_output(
@@ -899,7 +908,11 @@ pub(super) async fn create_tool_output(
     )
     .await?;
     let child_id = child.id.clone();
-    start(state.clone(), user.clone(), child_id.clone(), task);
+    start(state.clone(), user.clone(), child_id.clone(), task)
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("child Thread start task failed: {error}"))
+        })??;
     let parent = thread_id.to_owned();
     let pool = user_db(state, user, false, move |connection| {
         pool(connection, &parent)
@@ -1097,14 +1110,17 @@ pub(super) async fn control_tool_output(
                 .ok_or_else(|| ApiError::bad_request("message needs text"))?;
             // An input record is what a person speaking writes, and it is what
             // clears a block: the parent is the other principal a blocked child
-            // may be waiting on. The turn is started on its own task for the same
-            // reason `create_thread` does it that way.
+            // may be waiting on.
             start(
                 state.clone(),
                 user.clone(),
                 target.clone(),
                 input_message(text, Vec::new(), Vec::new())?,
-            );
+            )
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!("child Thread message task failed: {error}"))
+            })??;
         }
         "continue" => {
             let id = target.clone();
@@ -1117,7 +1133,11 @@ pub(super) async fn control_tool_output(
                 Ok(())
             })
             .await?;
-            start_continue(state.clone(), user.clone(), target.clone());
+            start_continue(state.clone(), user.clone(), target.clone())
+                .await
+                .map_err(|error| {
+                    ApiError::internal(format!("managed Thread continue task failed: {error}"))
+                })??;
         }
         "top_up" => {
             let nanos = slice_usd_nanos(
@@ -1132,7 +1152,39 @@ pub(super) async fn control_tool_output(
             .await?;
         }
         "stop" => {
+            let id = target.clone();
+            let was_running = user_db(state, user, false, move |connection| {
+                Ok(state_of(connection, &id)?.0 == "running")
+            })
+            .await?;
             thread_controls::cancel_for(state, user, target.clone()).await?;
+            // Stopping a blocked child dismisses it cleanly: clear its block so
+            // the parent is no longer held by a child it explicitly dismissed,
+            // and record a cancel boundary when it was already idle so its
+            // display status reads `stopped` rather than `completed`.
+            let id = target.clone();
+            let cleared_block = user_db(state, user, true, move |connection| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let (_, is_blocked, _) = state_of(&tx, &id)?;
+                if !is_blocked {
+                    tx.commit()?;
+                    return Ok(false);
+                }
+                blocked::clear_on_parent_action(&tx, &id)?;
+                if !was_running {
+                    thread_controls::control_record(&tx, &id, "cancel")?;
+                    tx.execute(
+                        "UPDATE threads SET updated_at=? WHERE id=?",
+                        params![now(), &id],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+            if cleared_block {
+                state.notify_thread_settled(user, &target);
+            }
         }
         other => {
             return Err(ApiError::bad_request(format!(
@@ -1484,4 +1536,561 @@ pub(super) async fn read_thread_tool_output(
         }))
     })
     .await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ChildFollowUp {
+    /// No unfinished direct children require follow-up (or this Thread is
+    /// already blocked or exempt as the Voice Desk master Thread).
+    Done,
+    /// Keep the parent running with this runtime nudge injected into the next
+    /// request tail.
+    Continue(String),
+    /// Direct children remained blocked across the maximum follow-up reminders,
+    /// so the kernel blocked this parent Thread and recorded the escalation.
+    AutoBlocked(String),
+}
+
+struct DirectChildRow {
+    id: String,
+    title: String,
+    status: String,
+    blocked: bool,
+}
+
+struct DirectChildDetail {
+    id: String,
+    title: String,
+    status: String,
+    blocked: bool,
+    spent_usd: f64,
+    answer: String,
+    empty_reason: Option<String>,
+    running_summary: Option<String>,
+}
+
+fn is_voice_master_thread(connection: &Connection, thread_id: &str) -> Result<bool, ApiError> {
+    let master_id: Option<String> = connection
+        .query_row(
+            "SELECT master_thread_id FROM voice_settings WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(master_id.as_deref() == Some(thread_id))
+}
+
+/// True when `thread_id` (not being the Voice Desk master Thread) has at least
+/// one direct child that is still running or blocked.
+///
+/// Used both by `save_response_state` (to avoid prematurely marking the parent
+/// `idle` and notifying its own ancestors) and by the turn follow-up gate.
+pub(super) fn has_unfinished_direct_children(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<bool, ApiError> {
+    if is_voice_master_thread(connection, thread_id)? {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM threads
+             WHERE parent_thread_id=?1
+               AND (status='running' OR (blocked!=0 AND status!='failed'))
+         )",
+        [thread_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
+fn direct_children(
+    connection: &Connection,
+    parent_id: &str,
+) -> Result<Vec<DirectChildRow>, ApiError> {
+    let mut statement = connection.prepare(
+        "SELECT id, title, status, blocked
+           FROM threads
+          WHERE parent_thread_id=?1
+          ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = statement
+        .query_map([parent_id], |row| {
+            Ok(DirectChildRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                status: row.get(2)?,
+                blocked: row.get::<_, i64>(3)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn child_detail(
+    connection: &Connection,
+    row: &DirectChildRow,
+) -> Result<DirectChildDetail, ApiError> {
+    if row.status == "running" {
+        let running_summary = load_thread(connection, &row.id)?.running_summary;
+        let spend = pool(connection, &row.id)?;
+        return Ok(DirectChildDetail {
+            id: row.id.clone(),
+            title: row.title.clone(),
+            status: row.status.clone(),
+            blocked: row.blocked,
+            spent_usd: spend.subtree_spent_usd,
+            answer: String::new(),
+            empty_reason: None,
+            running_summary,
+        });
+    }
+    let (raw_answer, _) = answer(connection, &row.id)?;
+    let empty_reason = if raw_answer.trim().is_empty() {
+        let empty = empty_answer(connection, &row.id, &row.status, row.blocked)?;
+        let kind = empty["kind"].as_str().unwrap_or("unknown");
+        let detail = empty["detail"].as_str().unwrap_or("");
+        Some(if detail.is_empty() {
+            kind.to_owned()
+        } else {
+            format!("{kind}: {detail}")
+        })
+    } else {
+        None
+    };
+    let spend = pool(connection, &row.id)?;
+    Ok(DirectChildDetail {
+        id: row.id.clone(),
+        title: row.title.clone(),
+        status: row.status.clone(),
+        blocked: row.blocked,
+        spent_usd: spend.subtree_spent_usd,
+        answer: truncate_text(&raw_answer, CHILD_FOLLOW_UP_ANSWER_CHARS),
+        empty_reason,
+        running_summary: None,
+    })
+}
+
+fn blocked_follow_ups(
+    connection: &Connection,
+    thread_id: &str,
+    input_record_id: i64,
+) -> Result<i64, ApiError> {
+    Ok(connection.query_row(
+        "SELECT COUNT(*) FROM history_records
+          WHERE thread_id=?1 AND kind='activity' AND json_valid(payload)
+            AND json_extract(payload,'$.type')=?2
+            AND json_extract(payload,'$.reason')='blocked'
+            AND json_extract(payload,'$.input_record_id')=?3",
+        params![thread_id, TYPE_CHILD_CONTINUE, input_record_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn record_child_follow_up(
+    connection: &Connection,
+    thread_id: &str,
+    payload: Value,
+) -> Result<(), ApiError> {
+    persist_history_record(
+        connection,
+        HistoryRecordInsert {
+            thread_id,
+            kind: "activity",
+            payload: &payload,
+            created_at: now(),
+        },
+    )?;
+    Ok(())
+}
+
+fn format_child_detail_line(child: &DirectChildDetail) -> String {
+    let state = if child.status == "running" {
+        "running"
+    } else if child.blocked && child.status != "failed" {
+        "blocked"
+    } else {
+        child.status.as_str()
+    };
+    let mut line = format!(
+        "- {} (`{}`) [status={state}, spent=${:.4}]",
+        child.title, child.id, child.spent_usd
+    );
+    if child.status == "running" {
+        if let Some(summary) = child.running_summary.as_deref()
+            && !summary.trim().is_empty()
+        {
+            line.push_str(&format!("\n  Progress: {}", truncate_text(summary, 240)));
+        }
+        return line;
+    }
+    if !child.answer.is_empty() {
+        line.push_str(&format!("\n  Message: {}", child.answer));
+    } else if let Some(reason) = child.empty_reason.as_deref() {
+        line.push_str(&format!("\n  Reason: {reason}"));
+    }
+    line
+}
+
+fn blocked_children_nudge(
+    nudge: i64,
+    blocked_children: &[DirectChildDetail],
+    running_children: &[DirectChildDetail],
+) -> String {
+    let count = blocked_children.len();
+    let noun = if count == 1 {
+        "child Thread is"
+    } else {
+        "child Threads are"
+    };
+    let mut lines = String::new();
+    for child in blocked_children {
+        lines.push_str(&format_child_detail_line(child));
+        lines.push('\n');
+    }
+    let running_section = if running_children.is_empty() {
+        String::new()
+    } else {
+        let mut section = format!("\nStill running ({}):\n", running_children.len());
+        for child in running_children {
+            section.push_str(&format_child_detail_line(child));
+            section.push('\n');
+        }
+        section
+    };
+    let header = if nudge >= MAX_BLOCKED_FOLLOW_UPS {
+        format!(
+            "[Runtime child follow-up {nudge} of {MAX_BLOCKED_FOLLOW_UPS}, the last one — not the user; the user has not replied]"
+        )
+    } else {
+        format!(
+            "[Runtime child follow-up {nudge} of {MAX_BLOCKED_FOLLOW_UPS} — not the user; the user has not replied]"
+        )
+    };
+    let warning = if nudge >= MAX_BLOCKED_FOLLOW_UPS {
+        "\nThis is the final automatic reminder: if any child remains blocked after this turn and you do not call block_thread yourself, the runtime will automatically block this Thread so it escalates instead of finishing."
+    } else if nudge * 2 > MAX_BLOCKED_FOLLOW_UPS {
+        "\nMore than half of the follow-up reminders are used: resolve the blocked child now with control_thread, or call block_thread to escalate."
+    } else {
+        ""
+    };
+    format!(
+        "{header}\n\
+         {count} direct {noun} blocked and waiting on you, so this Thread cannot finish yet:\n\
+         {lines}{running_section}\
+         Handle each blocked child now:\n\
+         - If you can resolve it yourself, call control_thread (`message` to answer/guide it, `top_up` + `continue` if it hit its budget slice, or `stop` if it is no longer needed).\n\
+         - If you cannot resolve it yourself (it needs a decision, credential, or higher budget from your parent/user), call block_thread once and explain in your reply what is needed.{warning}"
+    )
+}
+
+fn settled_children_nudge(
+    newly_settled: &[DirectChildDetail],
+    other_blocked: &[DirectChildDetail],
+    running_children: &[DirectChildDetail],
+) -> String {
+    let mut body = String::from(
+        "[Runtime child follow-up — not the user; the user has not replied]\n\
+         The runtime waited for your running child Thread(s) so this Thread would not finish early.\n",
+    );
+    if !newly_settled.is_empty() {
+        body.push_str("\nNewly settled direct child Thread(s):\n");
+        for child in newly_settled {
+            body.push_str(&format_child_detail_line(child));
+            body.push('\n');
+        }
+    }
+    if !other_blocked.is_empty() {
+        body.push_str("\nOther blocked direct child Thread(s) still waiting on you:\n");
+        for child in other_blocked {
+            body.push_str(&format_child_detail_line(child));
+            body.push('\n');
+        }
+    }
+    if !running_children.is_empty() {
+        body.push_str(&format!(
+            "\nDirect child Thread(s) still running ({}):\n",
+            running_children.len()
+        ));
+        for child in running_children {
+            body.push_str(&format_child_detail_line(child));
+            body.push('\n');
+        }
+    }
+    let has_blocked = newly_settled
+        .iter()
+        .any(|child| child.blocked && child.status != "failed")
+        || !other_blocked.is_empty();
+    if has_blocked {
+        body.push_str(
+            "\nAt least one child Thread is blocked: handle it with control_thread (`message`, `top_up`/`continue`, or `stop`), or call block_thread and explain what your parent/user must provide if you cannot resolve it yourself.",
+        );
+    } else if !running_children.is_empty() {
+        body.push_str(
+            "\nProcess the settled result(s) and continue following up on the running child Thread(s) (use wait_for_thread or control_thread as needed). This Thread will keep following up until all child Threads finish.",
+        );
+    } else {
+        body.push_str(
+            "\nAll direct child Threads have finished. Synthesize their results and deliver your final response.",
+        );
+    }
+    body
+}
+
+fn auto_block_for_children(
+    connection: &mut Connection,
+    thread_id: &str,
+    blocked_children: &[DirectChildDetail],
+) -> Result<String, ApiError> {
+    let summary = blocked_children
+        .iter()
+        .map(|child| format!("「{}」({})", child.title, child.id))
+        .collect::<Vec<_>>()
+        .join("、");
+    let content = format!(
+        "Blocked automatically: direct child Thread(s) {summary} remain blocked and were not resolved by this Thread. Resolve the child Thread(s) or reply here with instructions to continue."
+    );
+    let ids: Vec<&str> = blocked_children.iter().map(|c| c.id.as_str()).collect();
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = transaction.execute(
+        "UPDATE threads SET blocked=1, unread=CASE WHEN parent_thread_id IS NULL AND archived_at IS NULL THEN 1 ELSE unread END WHERE id=? AND blocked=0",
+        [thread_id],
+    )?;
+    if changed != 0 {
+        persist_history_record(
+            &transaction,
+            HistoryRecordInsert {
+                thread_id,
+                kind: "activity",
+                payload: &json!({
+                    "role": "system",
+                    "content": content,
+                    "blocked_child_ids": ids,
+                }),
+                created_at: now(),
+            },
+        )?;
+    }
+    transaction.commit()?;
+    Ok(content)
+}
+
+/// Synchronous decision step for already-blocked direct children.
+/// Returns `Ok(None)` when there are no settled blocked direct children (so the
+/// caller may either wait on running children or finish).
+pub(super) fn decide_blocked_children_in(
+    connection: &mut Connection,
+    thread_id: &str,
+    input_record_id: i64,
+) -> Result<Option<ChildFollowUp>, ApiError> {
+    let (_, is_blocked, _) = state_of(connection, thread_id)?;
+    if is_blocked || is_voice_master_thread(connection, thread_id)? {
+        return Ok(Some(ChildFollowUp::Done));
+    }
+    let children = direct_children(connection, thread_id)?;
+    let blocked_rows: Vec<&DirectChildRow> = children
+        .iter()
+        .filter(|child| child.status != "running" && child.blocked && child.status != "failed")
+        .collect();
+    if blocked_rows.is_empty() {
+        return Ok(None);
+    }
+    let blocked_details = blocked_rows
+        .iter()
+        .map(|row| child_detail(connection, row))
+        .collect::<Result<Vec<_>, _>>()?;
+    let used = blocked_follow_ups(connection, thread_id, input_record_id)?;
+    if used >= MAX_BLOCKED_FOLLOW_UPS {
+        let content = auto_block_for_children(connection, thread_id, &blocked_details)?;
+        return Ok(Some(ChildFollowUp::AutoBlocked(content)));
+    }
+    let running_details = children
+        .iter()
+        .filter(|child| child.status == "running")
+        .map(|row| child_detail(connection, row))
+        .collect::<Result<Vec<_>, _>>()?;
+    let nudge = used + 1;
+    record_child_follow_up(
+        connection,
+        thread_id,
+        json!({
+            "type": TYPE_CHILD_CONTINUE,
+            "reason": "blocked",
+            "input_record_id": input_record_id,
+            "nudge": nudge,
+            "blocked": blocked_details.len(),
+            "running": running_details.len(),
+        }),
+    )?;
+    connection.execute(
+        "UPDATE threads SET status='running' WHERE id=?",
+        [thread_id],
+    )?;
+    Ok(Some(ChildFollowUp::Continue(blocked_children_nudge(
+        nudge,
+        &blocked_details,
+        &running_details,
+    ))))
+}
+
+/// Prevents a parent Thread from finishing while any direct child is still
+/// `running` or `blocked`.
+///
+/// - If any direct child is already settled and `blocked`, hands the turn back
+///   to the parent immediately with the child's status and message so the parent
+///   can resolve it via `control_thread` or escalate via `block_thread`.
+/// - Otherwise, if any direct child is still `running`, waits silently in the
+///   kernel (consuming zero tokens) until at least one watched child settles or
+///   blocks, then hands the turn back with the settled result(s) and remaining
+///   child status so the parent keeps following up automatically.
+pub(super) async fn follow_up_children(
+    state: &AppState,
+    user: &User,
+    thread_id: &str,
+    input_record_id: i64,
+    cancellation: &mut watch::Receiver<bool>,
+) -> Result<ChildFollowUp, ApiError> {
+    if *cancellation.borrow() {
+        return Err(ApiError::cancelled());
+    }
+    // Step 1: check exemption, parent block, and already-settled blocked children.
+    let tid = thread_id.to_owned();
+    if let Some(decision) = user_db(state, user, true, move |connection| {
+        decide_blocked_children_in(connection, &tid, input_record_id)
+    })
+    .await?
+    {
+        if matches!(decision, ChildFollowUp::AutoBlocked(_)) {
+            state.notify_thread_settled(user, thread_id);
+        }
+        return Ok(decision);
+    }
+
+    // Step 2: check running direct children. Subscribe before probing so no
+    // child settlement event can be missed between probe and wait.
+    let mut events = state.thread_events.subscribe();
+    let tid = thread_id.to_owned();
+    let watched: HashSet<String> = user_db(state, user, true, move |connection| {
+        let (_, is_blocked, _) = state_of(connection, &tid)?;
+        if is_blocked || is_voice_master_thread(connection, &tid)? {
+            return Ok(HashSet::new());
+        }
+        let running: HashSet<String> = direct_children(connection, &tid)?
+            .into_iter()
+            .filter(|child| child.status == "running")
+            .map(|child| child.id)
+            .collect();
+        if !running.is_empty() {
+            connection.execute("UPDATE threads SET status='running' WHERE id=?", [&tid])?;
+        }
+        Ok(running)
+    })
+    .await?;
+
+    if watched.is_empty() {
+        return Ok(ChildFollowUp::Done);
+    }
+
+    state
+        .set_phase(user, thread_id, input_record_id, Phase::Kernel)
+        .await;
+    let mut fallback = tokio::time::interval(WAIT_FALLBACK_TICK);
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    fallback.tick().await;
+    let mut watch_cancel = true;
+    let mut events_open = true;
+
+    loop {
+        if *cancellation.borrow() {
+            return Err(ApiError::cancelled());
+        }
+        let tid = thread_id.to_owned();
+        let watched_probe = watched.clone();
+        let ready = user_db(state, user, true, move |connection| {
+            let (parent_status, parent_blocked, _) = state_of(connection, &tid)?;
+            if parent_blocked || parent_status != "running" {
+                return Ok(Some(ChildFollowUp::Done));
+            }
+            let children = direct_children(connection, &tid)?;
+            let newly_settled_rows: Vec<&DirectChildRow> = children
+                .iter()
+                .filter(|child| watched_probe.contains(&child.id) && child.status != "running")
+                .collect();
+            let other_blocked_rows: Vec<&DirectChildRow> = children
+                .iter()
+                .filter(|child| {
+                    !watched_probe.contains(&child.id)
+                        && child.status != "running"
+                        && child.blocked
+                        && child.status != "failed"
+                })
+                .collect();
+            let running_rows: Vec<&DirectChildRow> = children
+                .iter()
+                .filter(|child| child.status == "running")
+                .collect();
+            if newly_settled_rows.is_empty()
+                && other_blocked_rows.is_empty()
+                && !running_rows.is_empty()
+            {
+                return Ok(None);
+            }
+            let newly_settled = newly_settled_rows
+                .iter()
+                .map(|row| child_detail(connection, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            let other_blocked = other_blocked_rows
+                .iter()
+                .map(|row| child_detail(connection, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            let running_details = running_rows
+                .iter()
+                .map(|row| child_detail(connection, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            let total_blocked = newly_settled
+                .iter()
+                .filter(|child| child.blocked && child.status != "failed")
+                .count()
+                + other_blocked.len();
+            record_child_follow_up(
+                connection,
+                &tid,
+                json!({
+                    "type": TYPE_CHILD_CONTINUE,
+                    "reason": "settled",
+                    "input_record_id": input_record_id,
+                    "settled": newly_settled.len(),
+                    "blocked": total_blocked,
+                    "running": running_details.len(),
+                }),
+            )?;
+            connection.execute("UPDATE threads SET status='running' WHERE id=?", [&tid])?;
+            Ok(Some(ChildFollowUp::Continue(settled_children_nudge(
+                &newly_settled,
+                &other_blocked,
+                &running_details,
+            ))))
+        })
+        .await?;
+
+        if let Some(outcome) = ready {
+            return Ok(outcome);
+        }
+
+        loop {
+            tokio::select! {
+                changed = cancellation.changed(), if watch_cancel => match changed {
+                    Ok(()) if *cancellation.borrow() => return Err(ApiError::cancelled()),
+                    Ok(()) => {}
+                    Err(_) => watch_cancel = false,
+                },
+                _ = fallback.tick() => break,
+                recv = events.recv(), if events_open => match recv {
+                    Ok((uid, _)) if uid == user.id => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
+                },
+            }
+        }
+    }
 }

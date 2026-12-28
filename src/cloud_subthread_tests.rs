@@ -1623,3 +1623,751 @@ async fn multiple_wait_for_thread_calls_run_concurrently_after_sse_completes() {
         "first reasoning_audit duration must not include wait_for_thread time, got {first_audit_duration}s"
     );
 }
+
+fn sse_message_response(id: &str, text: &str) -> String {
+    let msg = json!({
+        "type": "message",
+        "id": format!("msg-{id}"),
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text}]
+    });
+    let completed = json!({
+        "id": id,
+        "status": "completed",
+        "output": [msg],
+        "usage": {"input_tokens": 20, "output_tokens": 8}
+    });
+    let body = format!(
+        "event: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+        json!({"type": "response.output_item.done", "output_index": 0, "item": msg}),
+        json!({"type": "response.completed", "response": completed}),
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn sse_tool_call_response(id: &str, call_id: &str, name: &str, arguments: Value) -> String {
+    let call = json!({
+        "type": "function_call",
+        "id": format!("fc-{id}"),
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments.to_string(),
+        "status": "completed"
+    });
+    let completed = json!({
+        "id": id,
+        "status": "completed",
+        "output": [call],
+        "usage": {"input_tokens": 20, "output_tokens": 8}
+    });
+    let body = format!(
+        "event: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+        json!({"type": "response.completed", "response": completed}),
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+async fn read_http_request_body(socket: &mut tokio::net::TcpStream) -> Value {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        let n = tokio::io::AsyncReadExt::read(socket, &mut buf)
+            .await
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none()
+            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let head = String::from_utf8_lossy(&raw[..pos]);
+            for line in head.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            header_end = Some(pos + 4);
+        }
+        if let Some(end) = header_end
+            && raw.len() >= end + content_length
+        {
+            break;
+        }
+    }
+    let body = &raw[header_end.unwrap_or(0)..];
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn parent_stays_running_and_follows_up_running_children_until_all_finish() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "follow-up-running").await;
+    let child_a = create_child_row(&state, &user, &parent.id, "Worker A").await;
+    let child_b = create_child_row(&state, &user, &parent.id, "Worker B").await;
+
+    let source_record_idx = user_db(&state, &user, true, {
+        let parent_id = parent.id.clone();
+        let child_a_id = child_a.clone();
+        let child_b_id = child_b.clone();
+        move |connection| {
+            let id = persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &parent_id,
+                    kind: "input",
+                    payload: &json!({"role": "user", "content": "run both workers"}),
+                    created_at: now(),
+                },
+            )?;
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id IN (?1, ?2, ?3)",
+                params![parent_id, child_a_id, child_b_id],
+            )?;
+            Ok(id)
+        }
+    })
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (turn0_tx, turn0_rx) = tokio::sync::oneshot::channel::<()>();
+    let (turn1_tx, turn1_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let mut turn0_tx = Some(turn0_tx);
+        let mut turn1_tx = Some(turn1_tx);
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_http_request_body(&mut socket).await;
+            requests.push(body);
+            let response = match turn {
+                0 => sse_message_response("r0", "Dispatched both children."),
+                1 => sse_message_response("r1", "Noted Worker A finished."),
+                _ => sse_message_response("r2", "All children finished: A=alpha, B=beta."),
+            };
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                .await
+                .unwrap();
+            if turn == 0
+                && let Some(tx) = turn0_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            if turn == 1
+                && let Some(tx) = turn1_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+        requests
+    });
+
+    // Subscribe to parent settlement events to prove save_response_state never
+    // prematurely notifies ancestors while children are still running.
+    let mut parent_events = state.thread_events.subscribe();
+    let parent_id_for_check = parent.id.clone();
+    let user_id_for_check = user.id.clone();
+
+    let state_waker = state.clone();
+    let user_waker = user.clone();
+    let child_a_waker = child_a.clone();
+    let child_b_waker = child_b.clone();
+    let parent_id_waker = parent.id.clone();
+    let waker = tokio::spawn(async move {
+        turn0_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Parent must still be `running` in DB while waiting on children.
+        let parent_status: String = user_db(&state_waker, &user_waker, false, {
+            let parent_id_waker = parent_id_waker.clone();
+            move |connection| {
+                Ok(connection.query_row(
+                    "SELECT status FROM threads WHERE id=?",
+                    [&parent_id_waker],
+                    |row| row.get(0),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(parent_status, "running");
+
+        // Settle child A with a deliverable message; child B stays running.
+        user_db(&state_waker, &user_waker, true, {
+            let child_a_waker = child_a_waker.clone();
+            move |connection| {
+                wrote(
+                    connection,
+                    &child_a_waker,
+                    "response_output",
+                    json!({
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "alpha result"}]
+                    }),
+                );
+                connection.execute(
+                    "UPDATE threads SET status='idle' WHERE id=?",
+                    [&child_a_waker],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        state_waker.notify_thread_settled(&user_waker, &child_a_waker);
+
+        // Wait until parent finishes turn 1 (without waiting on B itself), then settle B.
+        turn1_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        user_db(&state_waker, &user_waker, true, {
+            let child_b_waker = child_b_waker.clone();
+            move |connection| {
+                wrote(
+                    connection,
+                    &child_b_waker,
+                    "response_output",
+                    json!({
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "beta result"}]
+                    }),
+                );
+                connection.execute(
+                    "UPDATE threads SET status='idle' WHERE id=?",
+                    [&child_b_waker],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        state_waker.notify_thread_settled(&user_waker, &child_b_waker);
+    });
+
+    let upstream = Upstream {
+        name: "mock".to_owned(),
+        base_url: format!("http://{address}"),
+        api_key: "sk-test".to_owned(),
+    };
+    let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let (_, final_answer) = request_agent(
+        &state,
+        &user,
+        &parent,
+        &upstream,
+        source_record_idx,
+        &mut cancel_rx,
+    )
+    .await
+    .unwrap();
+    waker.await.unwrap();
+    let requests = server.await.unwrap();
+
+    assert_eq!(requests.len(), 3);
+    assert_eq!(final_answer, "All children finished: A=alpha, B=beta.");
+
+    // Request 1 should carry Child A's settled deliverable and note Child B is still running.
+    let nudge1 = requests[1]["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(nudge1.contains("alpha result"), "{nudge1}");
+    assert!(nudge1.contains(&child_b), "{nudge1}");
+
+    // Request 2 should carry Child B's settled deliverable and tell parent all children finished.
+    let nudge2 = requests[2]["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(nudge2.contains("beta result"), "{nudge2}");
+    assert!(
+        nudge2.contains("All direct child Threads have finished"),
+        "{nudge2}"
+    );
+
+    // Check that parent settlement was only broadcast once (at the real final turn),
+    // never during turns 0 or 1.
+    let mut parent_notifies = 0;
+    while let Ok((uid, tid)) = parent_events.try_recv() {
+        if uid == user_id_for_check && tid == parent_id_for_check {
+            parent_notifies += 1;
+        }
+    }
+    assert_eq!(parent_notifies, 1);
+}
+
+#[tokio::test]
+async fn parent_receives_blocked_child_and_resolves_it_with_control_thread() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "follow-up-blocked-resolve").await;
+    let child = create_child_row(&state, &user, &parent.id, "Needs Decision").await;
+
+    let source_record_idx = user_db(&state, &user, true, {
+        let parent_id = parent.id.clone();
+        let child_id = child.clone();
+        move |connection| {
+            let id = persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &parent_id,
+                    kind: "input",
+                    payload: &json!({"role": "user", "content": "delegate work"}),
+                    created_at: now(),
+                },
+            )?;
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id=?",
+                [&parent_id],
+            )?;
+            wrote(
+                connection,
+                &child_id,
+                "response_output",
+                json!({
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Should I use option A or B?"}]
+                }),
+            );
+            connection.execute(
+                "UPDATE threads SET status='idle', blocked=1 WHERE id=?",
+                [&child_id],
+            )?;
+            Ok(id)
+        }
+    })
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let child_for_server = child.clone();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_http_request_body(&mut socket).await;
+            requests.push(body);
+            let response = match turn {
+                // First turn: parent tries to finish without handling blocked child.
+                0 => sse_message_response("b0", "Done for now."),
+                // Second turn: parent receives blocked nudge and stops the unwanted blocked child.
+                1 => sse_tool_call_response(
+                    "b1",
+                    "call_stop_child",
+                    "control_thread",
+                    json!({"thread_id": child_for_server, "action": "stop"}),
+                ),
+                // Third turn: child is dismissed, parent delivers final answer.
+                _ => sse_message_response("b2", "Dismissed the blocked child and wrapped up."),
+            };
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                .await
+                .unwrap();
+        }
+        requests
+    });
+
+    let upstream = Upstream {
+        name: "mock".to_owned(),
+        base_url: format!("http://{address}"),
+        api_key: "sk-test".to_owned(),
+    };
+    let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let (_, answer) = request_agent(
+        &state,
+        &user,
+        &parent,
+        &upstream,
+        source_record_idx,
+        &mut cancel_rx,
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+
+    assert_eq!(requests.len(), 3);
+    assert_eq!(answer, "Dismissed the blocked child and wrapped up.");
+    let nudge = requests[1]["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(nudge.contains("Should I use option A or B?"), "{nudge}");
+    assert!(nudge.contains(&child), "{nudge}");
+
+    // Parent remains unblocked, and child is dismissed (`stopped`, `blocked=0`).
+    let (parent_blocked, child_display) = user_db(&state, &user, false, {
+        let parent_id = parent.id.clone();
+        let child_id = child.clone();
+        move |connection| {
+            let p_blocked: i64 = connection.query_row(
+                "SELECT blocked FROM threads WHERE id=?",
+                [&parent_id],
+                |row| row.get(0),
+            )?;
+            let c_view = load_thread(connection, &child_id)?;
+            Ok((p_blocked, c_view.display_status))
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(parent_blocked, 0);
+    assert_eq!(child_display, "stopped");
+}
+
+#[tokio::test]
+async fn parent_escalates_by_blocking_itself_when_unable_to_resolve_blocked_child() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "follow-up-blocked-escalate").await;
+    let child = create_child_row(&state, &user, &parent.id, "Needs Credential").await;
+
+    let source_record_idx = user_db(&state, &user, true, {
+        let parent_id = parent.id.clone();
+        let child_id = child.clone();
+        move |connection| {
+            let id = persist_history_record(
+                connection,
+                HistoryRecordInsert {
+                    thread_id: &parent_id,
+                    kind: "input",
+                    payload: &json!({"role": "user", "content": "deploy app"}),
+                    created_at: now(),
+                },
+            )?;
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id=?",
+                [&parent_id],
+            )?;
+            wrote(
+                connection,
+                &child_id,
+                "response_output",
+                json!({
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Need production API secret from user."}]
+                }),
+            );
+            connection.execute(
+                "UPDATE threads SET status='idle', blocked=1 WHERE id=?",
+                [&child_id],
+            )?;
+            Ok(id)
+        }
+    })
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_http_request_body(&mut socket).await;
+            requests.push(body);
+            let response = match turn {
+                // First turn: parent forgets about blocked child.
+                0 => sse_message_response("e0", "Waiting."),
+                // Second turn: parent cannot supply secret itself, so it calls block_thread.
+                1 => sse_tool_call_response("e1", "call_block_self", "block_thread", json!({})),
+                // Third turn: parent explains to user what is needed and exits cleanly as blocked.
+                _ => sse_message_response(
+                    "e2",
+                    "Please provide the production API secret so I can unblock the child Thread.",
+                ),
+            };
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                .await
+                .unwrap();
+        }
+        requests
+    });
+
+    let upstream = Upstream {
+        name: "mock".to_owned(),
+        base_url: format!("http://{address}"),
+        api_key: "sk-test".to_owned(),
+    };
+    let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let (_, answer) = request_agent(
+        &state,
+        &user,
+        &parent,
+        &upstream,
+        source_record_idx,
+        &mut cancel_rx,
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+
+    assert_eq!(requests.len(), 3);
+    assert!(answer.contains("production API secret"));
+    let parent_blocked: i64 = user_db(&state, &user, false, {
+        let parent_id = parent.id.clone();
+        move |connection| {
+            Ok(connection.query_row(
+                "SELECT blocked FROM threads WHERE id=?",
+                [&parent_id],
+                |row| row.get(0),
+            )?)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(parent_blocked, 1);
+}
+
+#[test]
+fn parent_auto_blocks_after_exhausting_blocked_child_follow_up_limit() {
+    let mut connection = connection();
+    thread(&connection, "parent", None, None);
+    thread(&connection, "child", Some("parent"), None);
+    wrote(
+        &connection,
+        "child",
+        "response_output",
+        json!({
+            "type": "message",
+            "content": [{"type": "output_text", "text": "Need approval"}]
+        }),
+    );
+    connection
+        .execute(
+            "UPDATE threads SET status='idle', blocked=1 WHERE id='child'",
+            [],
+        )
+        .unwrap();
+
+    for step in 1..=subthreads::MAX_BLOCKED_FOLLOW_UPS {
+        let outcome = subthreads::decide_blocked_children_in(&mut connection, "parent", 42)
+            .unwrap()
+            .unwrap();
+        match outcome {
+            subthreads::ChildFollowUp::Continue(nudge) => {
+                assert!(
+                    nudge.contains(&format!(
+                        "[Runtime child follow-up {step} of {}",
+                        subthreads::MAX_BLOCKED_FOLLOW_UPS
+                    )),
+                    "{nudge}"
+                );
+                assert!(nudge.contains("Need approval"), "{nudge}");
+            }
+            other => panic!("expected Continue at step {step}, got {other:?}"),
+        }
+    }
+
+    // Past the cap: parent is automatically blocked so it never completes over a blocked child.
+    let escalated = subthreads::decide_blocked_children_in(&mut connection, "parent", 42)
+        .unwrap()
+        .unwrap();
+    match escalated {
+        subthreads::ChildFollowUp::AutoBlocked(content) => {
+            assert!(content.contains("Blocked automatically"), "{content}");
+            assert!(content.contains("child"), "{content}");
+        }
+        other => panic!("expected AutoBlocked past cap, got {other:?}"),
+    }
+    let parent_blocked: i64 = connection
+        .query_row("SELECT blocked FROM threads WHERE id='parent'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(parent_blocked, 1);
+
+    // Once blocked, subsequent checks return Done (never nudged again).
+    assert_eq!(
+        subthreads::decide_blocked_children_in(&mut connection, "parent", 42).unwrap(),
+        Some(subthreads::ChildFollowUp::Done)
+    );
+}
+
+#[test]
+fn voice_master_thread_is_exempt_from_parent_child_follow_up() {
+    let mut connection = connection();
+    thread(&connection, "voice-master", None, None);
+    thread(&connection, "bg-child", Some("voice-master"), None);
+    connection
+        .execute(
+            "UPDATE threads SET status='running' WHERE id='bg-child'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO voice_settings(id, master_thread_id, updated_at) VALUES(1, 'voice-master', ?)
+             ON CONFLICT(id) DO UPDATE SET master_thread_id=excluded.master_thread_id",
+            [now()],
+        )
+        .unwrap();
+
+    assert!(!subthreads::has_unfinished_direct_children(&connection, "voice-master").unwrap());
+    assert_eq!(
+        subthreads::decide_blocked_children_in(&mut connection, "voice-master", 1).unwrap(),
+        Some(subthreads::ChildFollowUp::Done)
+    );
+}
+
+#[tokio::test]
+async fn child_follow_up_cancels_immediately_when_parent_is_stopped() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "follow-up-cancel").await;
+    let child = create_child_row(&state, &user, &parent.id, "Long Worker").await;
+
+    user_db(&state, &user, true, {
+        let parent_id = parent.id.clone();
+        let child_id = child.clone();
+        move |connection| {
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id IN (?1, ?2)",
+                params![parent_id, child_id],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let started = std::time::Instant::now();
+    let error = subthreads::follow_up_children(&state, &user, &parent.id, 1, &mut cancel_rx)
+        .await
+        .unwrap_err();
+    assert!(error.is_cancelled());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancel took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn an_answer_never_reports_a_message_handed_back_by_children_continuation() {
+    let connection = connection();
+    thread(&connection, "t", None, None);
+    wrote(
+        &connection,
+        "t",
+        "input",
+        json!({"role": "user", "content": "go"}),
+    );
+    wrote(
+        &connection,
+        "t",
+        "response_output",
+        json!({
+            "type": "message",
+            "content": [{"type": "output_text", "text": "Dispatched children, please wait"}]
+        }),
+    );
+    wrote(
+        &connection,
+        "t",
+        "activity",
+        json!({
+            "type": "children_continuation",
+            "reason": "settled",
+            "input_record_id": 1,
+            "settled": 1,
+            "blocked": 0,
+            "running": 0
+        }),
+    );
+    let (text, _) = subthreads::answer(&connection, "t").unwrap();
+    assert_eq!(text, "");
+}
+
+#[tokio::test]
+async fn child_follow_up_ignores_notes_continuation_deployment_switch() {
+    let (_root, state) = test_state();
+    // Explicitly disable notes.continuation to confirm child follow-up is an
+    // unconditional Thread-tree invariant rather than a notes toggle.
+    set_admin_meta_int_sync(&state.admin_db_path, notes::CONTINUATION_KEY, 0).unwrap();
+
+    let (user, parent) = wait_test_setup(&state, "follow-up-switch-independent").await;
+    let child = create_child_row(&state, &user, &parent.id, "Blocked Child").await;
+    user_db(&state, &user, true, {
+        let parent_id = parent.id.clone();
+        let child_id = child.clone();
+        move |connection| {
+            connection.execute(
+                "UPDATE threads SET status='running' WHERE id=?",
+                [&parent_id],
+            )?;
+            connection.execute(
+                "UPDATE threads SET status='idle', blocked=1 WHERE id=?",
+                [&child_id],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let outcome = subthreads::follow_up_children(&state, &user, &parent.id, 1, &mut cancel_rx)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, subthreads::ChildFollowUp::Continue(_)));
+}
+
+#[tokio::test]
+async fn control_thread_stop_dismisses_already_blocked_idle_child() {
+    let (_root, state) = test_state();
+    let (user, parent) = wait_test_setup(&state, "stop-blocked-child").await;
+    let child = create_child_row(&state, &user, &parent.id, "Blocked Idle Child").await;
+
+    user_db(&state, &user, true, {
+        let child_id = child.clone();
+        move |connection| {
+            connection.execute(
+                "UPDATE threads SET status='idle', blocked=1 WHERE id=?",
+                [&child_id],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let stopped = subthreads::control_tool_output(
+        &state,
+        &user,
+        &parent.id,
+        &json!({"thread_id": child, "action": "stop"}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["blocked"], json!(false));
+
+    let (display_status, has_unfinished) = user_db(&state, &user, false, {
+        let parent_id = parent.id.clone();
+        let child_id = child.clone();
+        move |connection| {
+            let view = load_thread(connection, &child_id)?;
+            let unfinished = subthreads::has_unfinished_direct_children(connection, &parent_id)?;
+            Ok((view.display_status, unfinished))
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(display_status, "stopped");
+    assert!(!has_unfinished);
+}

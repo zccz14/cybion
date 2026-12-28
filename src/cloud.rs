@@ -9975,6 +9975,33 @@ async fn request_agent(
             if *cancellation.borrow() {
                 return Ok((thread.clone(), text));
             }
+            match subthreads::follow_up_children(
+                state,
+                user,
+                &thread.id,
+                source_record_idx,
+                cancellation,
+            )
+            .await
+            {
+                Ok(subthreads::ChildFollowUp::Continue(nudge)) => {
+                    continuation_nudge = Some(nudge);
+                    continue;
+                }
+                Ok(subthreads::ChildFollowUp::AutoBlocked(content)) => {
+                    let refreshed = read_thread_for(state, user, thread.id.clone())
+                        .await
+                        .unwrap_or_else(|_| thread.clone());
+                    return Ok((refreshed, content));
+                }
+                Ok(subthreads::ChildFollowUp::Done) => {}
+                Err(error) if error.is_cancelled() => {
+                    return Err((thread.clone(), Box::new(error)));
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.message, "could not follow up child Threads");
+                }
+            }
             match continuation::decide(state, user, &thread.id, source_record_idx).await {
                 Ok(Some(nudge)) => {
                     continuation_nudge = Some(nudge);
@@ -11417,7 +11444,16 @@ async fn save_response_state(
             if let Some(input)=spec.input_record_id && !request_superseded(&tx,&spec.thread_id,input)? {
                 tx.execute("UPDATE threads SET retry_count=0,next_retry_at=NULL WHERE id=?",[&spec.thread_id])?;
                 if finished {
-                    became_idle = tx.execute("UPDATE threads SET status='idle',updated_at=? WHERE id=? AND status='running'",params![now(),spec.thread_id])? != 0;
+                    let parent_blocked: i64 = tx.query_row(
+                        "SELECT blocked FROM threads WHERE id=?",
+                        [&spec.thread_id],
+                        |row| row.get(0),
+                    )?;
+                    let defer_idle = parent_blocked == 0
+                        && subthreads::has_unfinished_direct_children(&tx, &spec.thread_id)?;
+                    if !defer_idle {
+                        became_idle = tx.execute("UPDATE threads SET status='idle',updated_at=? WHERE id=? AND status='running'",params![now(),spec.thread_id])? != 0;
+                    }
                 }
             }
         }
