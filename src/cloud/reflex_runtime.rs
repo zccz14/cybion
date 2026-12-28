@@ -23,16 +23,16 @@ use super::reflex::state::HiddenState;
 use super::reflex_audit_rollup::aggregate_cached_audit_summaries;
 use super::reflex_bayesian::{PRIOR_APPLY_PROB, should_apply_bayesian};
 use super::reflex_eval::{
-    BayesianAuditSummary, UserReflexEvalLedger, build_bayesian_audit_summary,
-    load_user_eval_ledger_from_db, resolve_cooldown_secs,
+    BayesianAuditSummary, BayesianDecisionEngineStatus, BayesianRuleAuditRow, UserReflexEvalLedger,
+    build_bayesian_audit_summary, load_user_eval_ledger_from_db, resolve_cooldown_secs,
 };
 use super::reflex_scan_cache::{
     ThreadScanEntry, UserReflexScanCache, load_user_scan_cache_from_db, query_audit_freshness_key,
     save_scan_cache_delta_to_db, sync_audit_cache_for_window,
 };
 use super::reflex_store::{
-    CandidateReplaySummary, EvolutionEvent, PainPointSnapshot, RuleOrigin, RuleStage,
-    UserReflexStore, load_user_store_from_db,
+    CandidateReplaySummary, EvolutionEvent, ManagedReflexRule, PainPointSnapshot, RuleOrigin,
+    RuleStage, UserReflexStore, load_user_store_from_db,
 };
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -327,6 +327,22 @@ pub(super) struct ReflexAuditResponse {
     pub(super) recent_events: Vec<RecentReflexEvent>,
     pub(super) evolution: ReflexEvolutionSummary,
     pub(super) bayesian_audit: BayesianAuditSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct ReflexRuleDetailResponse {
+    pub(super) enabled: bool,
+    pub(super) shadow_rate: f64,
+    pub(super) window: String,
+    pub(super) generated_at: i64,
+    pub(super) pack_id: String,
+    pub(super) pack_hash: String,
+    pub(super) pack_source: String,
+    pub(super) engine: BayesianDecisionEngineStatus,
+    pub(super) rule: ReflexRuleSummary,
+    pub(super) bayesian_rule: Option<BayesianRuleAuditRow>,
+    pub(super) recent_events: Vec<RecentReflexEvent>,
+    pub(super) evolution_events: Vec<EvolutionEvent>,
 }
 
 struct UserPackRuntime {
@@ -1053,11 +1069,7 @@ impl ReflexHub {
     ) -> Result<ReflexAuditResponse, ApiError> {
         let runtime = self.runtime_for_user(connection, user_id)?;
         let now_ts = now();
-        let (window_label, cutoff) = match window {
-            "24h" => ("24h", now_ts.saturating_sub(86_400)),
-            "7d" => ("7d", now_ts.saturating_sub(7 * 86_400)),
-            _ => ("30d", now_ts.saturating_sub(30 * 86_400)),
-        };
+        let (window_label, cutoff) = resolve_audit_window(window, now_ts);
 
         let eval_ledger = self.take_or_load_eval_ledger(connection, user_id)?;
         let eval_ledger_len = eval_ledger.entries.len();
@@ -1130,45 +1142,7 @@ impl ReflexHub {
                     .get(item.rule.id.as_str())
                     .copied()
                     .unwrap_or(0);
-                ReflexRuleSummary {
-                    id: item.rule.id.clone(),
-                    description: item.rule.description.clone(),
-                    condition: item.rule.condition.clone(),
-                    prompt: item.rule.prompt.clone(),
-                    max_lag: item.rule.max_lag,
-                    refractory_events: item.rule.refractory_events,
-                    max_fires_per_session: item.rule.max_fires_per_session,
-                    origin: item.origin,
-                    stage: item.stage,
-                    shadow_rate: item.shadow_rate,
-                    apply_prob: item.effective_apply_prob(),
-                    p_better: item.bayesian.p_better(),
-                    created_at: item.created_at,
-                    updated_at: item.updated_at,
-                    source_cluster_id: item.source_cluster_id.clone(),
-                    pruned_reason: item.pruned_reason.clone(),
-                    offline_replay: item.offline_replay.clone(),
-                    bayesian: BayesianRuleSnapshot {
-                        alpha_t: item.bayesian.alpha_t,
-                        beta_t: item.bayesian.beta_t,
-                        alpha_c: item.bayesian.alpha_c,
-                        beta_c: item.bayesian.beta_c,
-                        derailed_alpha_t: item.bayesian.derailed_alpha_t,
-                        derailed_beta_t: item.bayesian.derailed_beta_t,
-                        derailed_alpha_c: item.bayesian.derailed_alpha_c,
-                        derailed_beta_c: item.bayesian.derailed_beta_c,
-                        n_t: item.bayesian.n_t,
-                        n_c: item.bayesian.n_c,
-                        resolved_sum_t: item.bayesian.resolved_sum_t,
-                        stuck_sum_t: item.bayesian.stuck_sum_t,
-                        derailed_sum_t: item.bayesian.derailed_sum_t,
-                        resolved_sum_c: item.bayesian.resolved_sum_c,
-                        stuck_sum_c: item.bayesian.stuck_sum_c,
-                        derailed_sum_c: item.bayesian.derailed_sum_c,
-                        unobservable_n: item.bayesian.unobservable_n,
-                        pending_cooldown_n,
-                    },
-                }
+                build_rule_summary(item, pending_cooldown_n)
             })
             .collect();
 
@@ -1224,6 +1198,203 @@ impl ReflexHub {
 
         Ok(response)
     }
+
+    /// Read-only isolated detail view for a single reflex arc (`rule_id`),
+    /// returning its full rule definition, per-rule Bayesian posterior & Sankey
+    /// flow, up to `AUDIT_RECENT_EVENTS_LIMIT` recent triggers exclusively for
+    /// this rule (queried via `history_records_reflex_activity`), and all
+    /// evolution events belonging to this rule without global truncation.
+    pub(super) fn rule_detail_user_db(
+        &self,
+        user_id: &str,
+        connection: &Connection,
+        rule_id: &str,
+        window: &str,
+    ) -> Result<ReflexRuleDetailResponse, ApiError> {
+        let runtime = self.runtime_for_user(connection, user_id)?;
+        let Some(item) = runtime.store.rules.iter().find(|r| r.rule.id == rule_id) else {
+            return Err(ApiError::not_found(format!(
+                "reflex rule `{rule_id}` not found"
+            )));
+        };
+
+        let now_ts = now();
+        let (window_label, cutoff) = resolve_audit_window(window, now_ts);
+        let eval_ledger = self.take_or_load_eval_ledger(connection, user_id)?;
+        let bayesian_audit = build_bayesian_audit_summary(
+            connection,
+            &runtime.store,
+            &eval_ledger,
+            cutoff,
+            resolve_cooldown_secs(),
+        )?;
+
+        let bayesian_rule = bayesian_audit
+            .rules
+            .into_iter()
+            .find(|row| row.rule_id == rule_id);
+        let pending_cooldown_n = bayesian_rule
+            .as_ref()
+            .map(|row| row.window_pending_cooldown)
+            .unwrap_or(0);
+        let rule = build_rule_summary(item, pending_cooldown_n);
+        let recent_events =
+            query_rule_recent_events(connection, cutoff, rule_id, AUDIT_RECENT_EVENTS_LIMIT)?;
+
+        let mut evolution_events: Vec<EvolutionEvent> = runtime
+            .store
+            .evolution_log
+            .iter()
+            .filter(|ev| ev.rule_id == rule_id)
+            .cloned()
+            .collect();
+        evolution_events.reverse();
+
+        Ok(ReflexRuleDetailResponse {
+            enabled: self.enabled,
+            shadow_rate: self.shadow_rate,
+            window: window_label.to_owned(),
+            generated_at: now_ts,
+            pack_id: runtime.compiled.pack_id.clone(),
+            pack_hash: runtime.compiled.pack_hash.clone(),
+            pack_source: runtime.pack_source.clone(),
+            engine: bayesian_audit.engine,
+            rule,
+            bayesian_rule,
+            recent_events,
+            evolution_events,
+        })
+    }
+}
+
+fn resolve_audit_window(window: &str, now_ts: i64) -> (&'static str, i64) {
+    match window {
+        "24h" => ("24h", now_ts.saturating_sub(86_400)),
+        "7d" => ("7d", now_ts.saturating_sub(7 * 86_400)),
+        _ => ("30d", now_ts.saturating_sub(30 * 86_400)),
+    }
+}
+
+fn build_rule_summary(item: &ManagedReflexRule, pending_cooldown_n: usize) -> ReflexRuleSummary {
+    ReflexRuleSummary {
+        id: item.rule.id.clone(),
+        description: item.rule.description.clone(),
+        condition: item.rule.condition.clone(),
+        prompt: item.rule.prompt.clone(),
+        max_lag: item.rule.max_lag,
+        refractory_events: item.rule.refractory_events,
+        max_fires_per_session: item.rule.max_fires_per_session,
+        origin: item.origin,
+        stage: item.stage,
+        shadow_rate: item.shadow_rate,
+        apply_prob: item.effective_apply_prob(),
+        p_better: item.bayesian.p_better(),
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+        source_cluster_id: item.source_cluster_id.clone(),
+        pruned_reason: item.pruned_reason.clone(),
+        offline_replay: item.offline_replay.clone(),
+        bayesian: BayesianRuleSnapshot {
+            alpha_t: item.bayesian.alpha_t,
+            beta_t: item.bayesian.beta_t,
+            alpha_c: item.bayesian.alpha_c,
+            beta_c: item.bayesian.beta_c,
+            derailed_alpha_t: item.bayesian.derailed_alpha_t,
+            derailed_beta_t: item.bayesian.derailed_beta_t,
+            derailed_alpha_c: item.bayesian.derailed_alpha_c,
+            derailed_beta_c: item.bayesian.derailed_beta_c,
+            n_t: item.bayesian.n_t,
+            n_c: item.bayesian.n_c,
+            resolved_sum_t: item.bayesian.resolved_sum_t,
+            stuck_sum_t: item.bayesian.stuck_sum_t,
+            derailed_sum_t: item.bayesian.derailed_sum_t,
+            resolved_sum_c: item.bayesian.resolved_sum_c,
+            stuck_sum_c: item.bayesian.stuck_sum_c,
+            derailed_sum_c: item.bayesian.derailed_sum_c,
+            unobservable_n: item.bayesian.unobservable_n,
+            pending_cooldown_n,
+        },
+    }
+}
+
+pub(super) fn query_rule_recent_events(
+    connection: &Connection,
+    cutoff: i64,
+    rule_id: &str,
+    limit: usize,
+) -> Result<Vec<RecentReflexEvent>, ApiError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(AUDIT_RECENT_EVENTS_LIMIT as i64);
+    let mut stmt = connection.prepare(
+        "SELECT h.id, h.thread_id, COALESCE(t.title, ''), h.payload, h.created_at
+         FROM history_records h INDEXED BY history_records_reflex_activity
+         LEFT JOIN threads t ON t.id = h.thread_id
+         WHERE h.created_at >= ?1
+           AND h.kind = 'activity'
+           AND json_valid(h.payload)
+           AND json_extract(h.payload, '$.type') IN ('reflex_assignment', 'reflex_feedback')
+           AND json_extract(h.payload, '$.type') = 'reflex_feedback'
+           AND json_extract(h.payload, '$.reflex_id') = ?2
+         ORDER BY h.created_at DESC, h.id DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![cutoff, rule_id, limit_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (record_id, thread_id, thread_title, payload_raw, created_at) in rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
+            continue;
+        };
+        let shadow_scope = payload
+            .get("shadow_scope")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push(RecentReflexEvent {
+            record_id,
+            thread_id,
+            thread_title,
+            created_at,
+            reflex_id: payload
+                .get("reflex_id")
+                .and_then(Value::as_str)
+                .unwrap_or(rule_id)
+                .to_owned(),
+            hint_id: payload
+                .get("hint_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            status: payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            based_on_seq: payload
+                .get("based_on_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            current_seq: payload
+                .get("current_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            apply_prob: payload
+                .get("apply_prob")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0)),
+            shadow_scope: (!shadow_scope.is_empty()).then(|| shadow_scope.to_owned()),
+        });
+    }
+    Ok(out)
 }
 
 pub(super) fn resolve_root_thread_id(

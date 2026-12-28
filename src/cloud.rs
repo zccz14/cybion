@@ -1539,6 +1539,7 @@ fn app(state: AppState) -> Router {
         )
         .route("/api/insights", get(insights))
         .route("/api/reflex/audit", get(reflex_audit))
+        .route("/api/reflex/rules/{rule_id}", get(reflex_rule_detail))
         .route("/api/objects/{id}", get(read_audio_object))
         .route("/api/history", get(history::list))
         .route("/api/history/{id}", get(history::read))
@@ -6422,6 +6423,22 @@ async fn reflex_audit(
     })
     .await?;
     Ok(Json(report))
+}
+
+async fn reflex_rule_detail(
+    State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<Caller>,
+    axum::extract::Path(rule_id): axum::extract::Path<String>,
+    Query(query): Query<ReflexAuditQuery>,
+) -> Result<Json<reflex_runtime::ReflexRuleDetailResponse>, ApiError> {
+    let window = query.window.unwrap_or_else(|| "30d".to_owned());
+    let reflex = Arc::clone(&state.reflex);
+    let user_id = identity.user.id.clone();
+    let detail = user_db(&state, &identity.user, true, move |connection| {
+        reflex.rule_detail_user_db(&user_id, connection, &rule_id, &window)
+    })
+    .await?;
+    Ok(Json(detail))
 }
 
 async fn insights(

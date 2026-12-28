@@ -115,6 +115,7 @@ import { RoutePerformance } from "@/components/route-performance"
 import { SqlPerformance } from "@/components/sql-performance"
 import { WorkerAudit } from "@/components/worker-audit"
 import { ReflexAudit } from "@/components/reflex-audit"
+import { ReflexRuleDetail } from "@/components/reflex-rule-detail"
 import { WorkerConnections } from "@/components/worker-connections"
 import { UltimateMachines } from "@/components/ultimate-machines"
 import { VoiceDeskHeaderControl, VoiceDeskProvider, useOptionalGlobalVoiceDesk } from "@/components/voice-desk"
@@ -1305,6 +1306,7 @@ function WorkspaceShell({
             <Route path="/reasoning-audit" element={<ReasoningAuditPage sdk={sdk} />} />
             <Route path="/worker-audit" element={<WorkerAuditPage sdk={sdk} />} />
             <Route path="/reflex" element={<ReflexAuditPage sdk={sdk} />} />
+            <Route path="/reflex/:ruleId" element={<ReflexRuleDetailPage sdk={sdk} />} />
             <Route path="/route-performance" element={<RoutePerformancePage sdk={sdk} isAdmin={isAdmin} />} />
             <Route path="/sql-performance" element={<SqlPerformancePage sdk={sdk} isAdmin={isAdmin} />} />
             <Route path="/archive" element={<HistoryPage sdk={sdk} />} />
@@ -2648,6 +2650,21 @@ function WorkerAuditPage({ sdk }: { sdk: AuthMiniApi }) {
 function ReflexAuditPage({ sdk }: { sdk: AuthMiniApi }) {
   const { t, language } = useUi()
   return <Page title={t("reflexAudit")} description={t("reflexAuditDescription")}><ReflexAudit language={language} sessionId={sdk.session.getState().sessionId} request={(path, init) => api(sdk, path, init)} /></Page>
+}
+
+function ReflexRuleDetailPage({ sdk }: { sdk: AuthMiniApi }) {
+  const { t, language } = useUi()
+  const { ruleId } = useParams<{ ruleId: string }>()
+  return (
+    <Page title={t("reflexAudit")} description={t("reflexAuditDescription")}>
+      <ReflexRuleDetail
+        ruleId={ruleId ?? ""}
+        language={language}
+        sessionId={sdk.session.getState().sessionId}
+        request={(path, init) => api(sdk, path, init)}
+      />
+    </Page>
+  )
 }
 
 function RoutePerformancePage({ sdk, isAdmin }: { sdk: AuthMiniApi; isAdmin: boolean }) {

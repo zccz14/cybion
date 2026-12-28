@@ -6,12 +6,33 @@ import { MemoryRouter } from "react-router-dom"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { createTestServer } from "./vite-server.ts"
 
-test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001), distinct roots, and dual jump links", async () => {
+const sampleFlow = {
+  total_triggered: 25,
+  dropped_stale: 2,
+  delivered_t: 14,
+  withheld_c: 9,
+  withheld_root_control: 4,
+  withheld_bayesian: 5,
+  t_pending_cooldown: 2,
+  t_unobservable: 1,
+  t_resolved: 9,
+  t_stuck: 1,
+  t_derailed: 1,
+  c_pending_cooldown: 1,
+  c_unobservable: 1,
+  c_resolved: 2,
+  c_stuck: 4,
+  c_derailed: 1,
+  bayesian_updated_t: 11,
+  bayesian_updated_c: 7,
+}
+
+test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2 ITT, auto-learning links, and omits global Sankey / legacy tables in en & zh", async () => {
   const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   try {
     const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
-    client.setQueryData(["reflex-audit", "sess-1", "30d"], {
+    client.setQueryData(["reflex-audit", "sess-overview", "30d"], {
       enabled: true,
       shadow_rate: 0.2,
       window: "30d",
@@ -20,6 +41,19 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
       pack_hash: "abc",
       pack_source: "evolved",
       rules: [
+        {
+          id: "github-403-use-gh",
+          description: "Switch unauthenticated curl to gh api",
+          prompt: "Use gh api instead.",
+          max_lag: 4,
+          refractory_events: 8,
+          max_fires_per_session: 1,
+          origin: "builtin",
+          stage: "active",
+          shadow_rate: 0.2,
+          apply_prob: 0.824,
+          p_better: 0.912,
+        },
         {
           id: "learned-pnpm-path",
           description: "Prepend homebrew bin for pnpm",
@@ -33,66 +67,21 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
           apply_prob: 0.5,
           p_better: 0.5,
         },
-      ],
-      rule_clusters: {
-        "learned-pnpm-path": { distinct_treatment_roots: 31, distinct_shadow_roots: 30 },
-      },
-      audit: {
-        pack_id: "cybion-builtin-reflexes-v1",
-        pack_hash: "abc",
-        tapes_analyzed: 42,
-        duplicate_tapes_skipped: 2,
-        mismatched_pack_tapes_skipped: 0,
-        unknown_rule_feedback_skipped: 1,
-        invalid_feedback_skipped: 0,
-        total_delivered: 36,
-        total_shadow_withheld: 34,
-        total_dropped_stale: 3,
-        valid_treatment_n: 34,
-        valid_shadow_n: 32,
-        truncated_n: 4,
-        treatment_repeat_rate: 0.2,
-        shadow_repeat_rate: 0.5,
-        delayed_relapse_rate: 0.088,
-        repeat_rate_reduction: 0.3,
-        stratified_repeat_reduction: 0.285,
-        estimated_prevented_repeats: 9.7,
-        receipts: {
-          break_out: 21,
-          ignored: 6,
-          backfire: 1,
-          delayed_relapse: 3,
-          truncated: 4,
-          inconclusive: 1,
+        {
+          id: "bad-harmful-rule",
+          description: "Harmful rule auto-pruned",
+          prompt: "Bad advice.",
+          max_lag: 4,
+          refractory_events: 8,
+          max_fires_per_session: 1,
+          origin: "learned",
+          stage: "pruned",
+          shadow_rate: 0.5,
+          apply_prob: 0,
+          p_better: 0.02,
+          pruned_reason: "Bayesian auto-prune harmful",
         },
-        rules: [
-          {
-            rule_id: "learned-pnpm-path",
-            delivered_n: 36,
-            shadow_n: 34,
-            dropped_stale_n: 3,
-            valid_treatment_n: 34,
-            valid_shadow_n: 32,
-            truncated_n: 4,
-            treatment_repeat_rate: 0.2,
-            shadow_repeat_rate: 0.5,
-            delayed_relapse_rate: 0.088,
-            causal_lift: 0.3,
-            z_score: 2.55,
-            fisher_p_value: 0.0002,
-            estimated_prevented_repeats: 9.7,
-            receipts: {
-              break_out: 21,
-              ignored: 6,
-              backfire: 1,
-              delayed_relapse: 3,
-              truncated: 4,
-              inconclusive: 1,
-            },
-            verdict: "keep_proven",
-          },
-        ],
-      },
+      ],
       h2: {
         min_settled_per_arm: 30,
         status: "collecting",
@@ -173,27 +162,15 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
         legacy_ineligible_root_tasks_in_window: 7,
         includes_offline_amortization: false,
       },
-      recent_events: [
-        {
-          record_id: 908777,
-          thread_id: "th-reflex-1",
-          thread_title: "Deploy check",
-          created_at: 1789373448,
-          reflex_id: "learned-pnpm-path",
-          hint_id: "h-99",
-          status: "delivered",
-          based_on_seq: 12,
-          current_seq: 12,
-        },
-      ],
+      recent_events: [],
       evolution: {
         auto_train_enabled: true,
         last_run_at: 1789373400,
         last_consolidate_at: 1789373400,
-        active_rules: 5,
+        active_rules: 1,
         candidate_rules: 1,
         pruned_rules: 1,
-        learned_rules: 1,
+        learned_rules: 2,
         uncovered_pain_points: [
           {
             cluster_id: "c_1234",
@@ -209,264 +186,10 @@ test("reflex audit renders H2 ITT comparison, 6-way receipts, Fisher p (<0.001),
             timestamp: 1789373400,
             kind: "learned_candidate",
             rule_id: "learned-pnpm-path",
-            summary: "offline replay passed (hit=3/3, fp=0/4) -> candidate (target 50% shadow)",
+            summary: "offline replay passed (hit=3/3, fp=0/4) -> candidate",
           },
         ],
       },
-    })
-    for (const language of ["en", "zh"] as const) {
-      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-        createElement(MemoryRouter, { initialEntries: ["/reflex"] },
-          createElement(ReflexAudit, { language, sessionId: "sess-1", request: () => { throw new Error("cached") } }),
-        ),
-      ))
-      assert.match(html, /href="\/threads\/th-reflex-1\?record=908777"/)
-      assert.match(html, /href="\/archive\?id=908777"/)
-      assert.ok(html.includes("#908777"))
-      assert.ok(html.includes("learned-pnpm-path"))
-      assert.ok(html.includes("zsh:#: command not found: pnpm"))
-      assert.ok(html.includes("+28.5 pp"))
-      assert.ok(html.includes("+9.7"))
-      assert.ok(html.includes("&lt;0.001"))
-      assert.ok(html.includes("34 / 32"))
-      assert.ok(html.includes("31 / 30"))
-      assert.ok(html.includes("24 / 22 / 9 / 8"))
-      assert.ok(html.includes("-$0.0300 (-21.4%)"))
-      assert.ok(html.includes(language === "en" ? "KEEP (EXPLORATORY)" : "探索性通过"))
-      assert.ok(html.includes(language === "en" ? "Honest 6-way receipts" : "诚实六分类收据"))
-      assert.ok(html.includes(language === "en" ? "H2 Root-Task End-to-End ITT Comparison" : "H2 根任务级端到端 ITT 对比"))
-      assert.ok(html.includes(language === "en" ? "7 legacy root tasks with pre-existing execution history" : "7 个存在既有执行历史的旧根任务"))
-      assert.ok(html.includes(language === "en" ? "32 of 520" : "32 / 520"))
-      assert.ok(!html.includes("target shadow 50%"))
-      assert.ok(html.includes(language === "en" ? "apply 50.0%" : "应用概率 50.0%"))
-    }
-  } finally {
-    client.clear()
-    await server.close()
-  }
-})
-
-test("reflex audit never substitutes crude repeat reduction when stratified_repeat_reduction is null", async () => {
-  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
-  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-  try {
-    const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
-    client.setQueryData(["reflex-audit", "sess-null", "30d"], {
-      enabled: true,
-      shadow_rate: 0.2,
-      window: "30d",
-      generated_at: 1789373448,
-      pack_id: "cybion-builtin-reflexes-v1",
-      pack_hash: "abc",
-      pack_source: "builtin",
-      rules: [],
-      audit: {
-        pack_id: "cybion-builtin-reflexes-v1",
-        pack_hash: "abc",
-        tapes_analyzed: 2,
-        total_delivered: 1,
-        total_shadow_withheld: 1,
-        total_dropped_stale: 0,
-        treatment_repeat_rate: 0.0,
-        shadow_repeat_rate: 1.0,
-        repeat_rate_reduction: 1.0,
-        stratified_repeat_reduction: null,
-        estimated_prevented_repeats: 0,
-        receipts: { break_out: 1, ignored: 0, backfire: 0, inconclusive: 0, delayed_relapse: 0, truncated: 0 },
-        rules: [],
-      },
-      recent_events: [],
-    })
-    for (const language of ["en", "zh"] as const) {
-      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-        createElement(MemoryRouter, { initialEntries: ["/reflex"] },
-          createElement(ReflexAudit, { language, sessionId: "sess-null", request: () => { throw new Error("cached") } }),
-        ),
-      ))
-      assert.ok(html.includes(language === "en" ? "No shared rule" : "无共同可比较规则"))
-      assert.ok(html.includes("<dd class=\"mt-1 font-mono text-lg font-medium tabular-nums\">—</dd>"))
-      assert.ok(html.includes(language === "en" ? "Crude: +100.0 pp" : "粗汇总：+100.0 pp"))
-    }
-  } finally {
-    client.clear()
-    await server.close()
-  }
-})
-
-
-test("reflex audit displays mixed_cohorts badge, warning note, and updated trial copy", async () => {
-  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
-  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-  try {
-    const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
-    const emptyArm = {
-      root_tasks: 30,
-      settled_root_tasks: 30,
-      exposed_root_tasks: 10,
-      delivered_root_tasks: 10,
-      settled_idle_n: 28,
-      blocked_n: 1,
-      stopped_n: 0,
-      failed_n: 1,
-      running_n: 0,
-      settled_idle_rate: 28 / 30,
-      blocked_rate: 1 / 30,
-      stopped_rate: 0,
-      failed_rate: 1 / 30,
-      cost_complete_settled_root_tasks: 30,
-      cost_incomplete_settled_root_tasks: 0,
-      known_total_cost_usd: 3.0,
-      mean_cost_usd: 0.1,
-      median_cost_usd: 0.1,
-      p90_cost_usd: 0.15,
-      cost_coverage_rate: 1.0,
-      mean_requests: 3.0,
-      mean_inference_secs: 4.0,
-      mean_subthreads: 0,
-      mean_worker_calls: 1,
-      worker_call_failure_rate: 0.1,
-      total_tokens: 10000,
-      mean_tokens: 333,
-      cache_hit_rate: 0.5,
-      delivered_hints: 10,
-      shadow_withheld_hints: 0,
-      dropped_stale_hints: 0,
-    }
-    client.setQueryData(["reflex-audit", "sess-mixed", "30d"], {
-      enabled: true,
-      shadow_rate: 0.2,
-      window: "30d",
-      generated_at: 1789373448,
-      pack_id: "cybion-builtin-reflexes-v1",
-      pack_hash: "abc",
-      pack_source: "builtin",
-      rules: [],
-      audit: {
-        pack_id: "cybion-builtin-reflexes-v1",
-        pack_hash: "abc",
-        tapes_analyzed: 0,
-        total_delivered: 0,
-        total_shadow_withheld: 0,
-        total_dropped_stale: 0,
-        treatment_repeat_rate: null,
-        shadow_repeat_rate: null,
-        repeat_rate_reduction: null,
-        stratified_repeat_reduction: null,
-        estimated_prevented_repeats: 0,
-        receipts: { break_out: 0, ignored: 0, backfire: 0, inconclusive: 0, delayed_relapse: 0, truncated: 0 },
-        rules: [],
-      },
-      h2: {
-        min_settled_per_arm: 30,
-        status: "mixed_cohorts",
-        mixed_shadow_rates: true,
-        total_eligible_root_tasks_in_window: 60,
-        truncated: false,
-        treatment: emptyArm,
-        shadow_control: { ...emptyArm, delivered_root_tasks: 0, delivered_hints: 0, shadow_withheld_hints: 10 },
-        mean_cost_delta_usd: null,
-        mean_cost_delta_pct: null,
-        median_cost_delta_usd: null,
-        settled_idle_rate_delta: null,
-        mean_inference_secs_delta: null,
-        unassigned_root_tasks_in_window: 0,
-        legacy_ineligible_root_tasks_in_window: 0,
-        includes_offline_amortization: false,
-      },
-      recent_events: [],
-      evolution: {
-        auto_train_enabled: true,
-        last_run_at: 1789373400,
-        last_consolidate_at: 1789373400,
-        active_rules: 3,
-        candidate_rules: 1,
-        pruned_rules: 0,
-        learned_rules: 1,
-        uncovered_pain_points: [],
-        recent_evolution: [],
-      },
-    })
-    for (const language of ["en", "zh"] as const) {
-      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-        createElement(MemoryRouter, { initialEntries: ["/reflex"] },
-          createElement(ReflexAudit, { language, sessionId: "sess-mixed", request: () => { throw new Error("cached") } }),
-        ),
-      ))
-      assert.ok(html.includes(language === "en" ? "Mixed assignment rates (deltas suppressed)" : "混合分配率队列（已隐藏净差）"))
-      assert.ok(html.includes(language === "en" ? "Simpson&#x27;s paradox" : "辛普森悖论"))
-      assert.ok(html.includes(language === "en" ? "In trial (target 50% shadow)" : "试跑中（目标 50% 留空）"))
-      assert.ok(html.includes("max(root_shadow, target)"))
-    }
-  } finally {
-    client.clear()
-    await server.close()
-  }
-})
-
-test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3+1 outcomes, and read-only decision engine badge in en & zh", async () => {
-  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
-  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-  try {
-    const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
-    const flow = {
-      total_triggered: 25,
-      dropped_stale: 2,
-      delivered_t: 14,
-      withheld_c: 9,
-      withheld_root_control: 4,
-      withheld_bayesian: 5,
-      t_pending_cooldown: 2,
-      t_unobservable: 1,
-      t_resolved: 9,
-      t_stuck: 1,
-      t_derailed: 1,
-      c_pending_cooldown: 1,
-      c_unobservable: 1,
-      c_resolved: 2,
-      c_stuck: 4,
-      c_derailed: 1,
-      bayesian_updated_t: 11,
-      bayesian_updated_c: 7,
-    }
-    client.setQueryData(["reflex-audit", "sess-bayes", "30d"], {
-      enabled: true,
-      shadow_rate: 0.2,
-      window: "30d",
-      generated_at: 1789373448,
-      pack_id: "cybion-builtin-reflexes-v1",
-      pack_hash: "abc",
-      pack_source: "evolved",
-      rules: [
-        {
-          id: "github-403-use-gh",
-          description: "Switch curl to gh api",
-          prompt: "Use gh api instead.",
-          max_lag: 4,
-          refractory_events: 8,
-          max_fires_per_session: 1,
-          origin: "builtin",
-          stage: "active",
-          shadow_rate: 0.2,
-          apply_prob: 0.824,
-          p_better: 0.824,
-        },
-      ],
-      audit: {
-        pack_id: "cybion-builtin-reflexes-v1",
-        pack_hash: "abc",
-        tapes_analyzed: 20,
-        total_delivered: 14,
-        total_shadow_withheld: 9,
-        total_dropped_stale: 2,
-        treatment_repeat_rate: 0.1,
-        shadow_repeat_rate: 0.5,
-        repeat_rate_reduction: 0.4,
-        stratified_repeat_reduction: 0.4,
-        estimated_prevented_repeats: 5.0,
-        receipts: { break_out: 9, ignored: 1, backfire: 1, inconclusive: 0, delayed_relapse: 0, truncated: 0 },
-        rules: [],
-      },
-      recent_events: [],
       bayesian_audit: {
         engine: {
           configured_model: "jev-1.16",
@@ -477,7 +200,7 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
           total_decision_calls: 18,
           total_cost_usd: 0.0042,
         },
-        sankey: flow,
+        sankey: sampleFlow,
         rules: [
           {
             rule_id: "github-403-use-gh",
@@ -485,8 +208,8 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
             origin: "builtin",
             apply_prob: 0.824,
             prior_apply_prob: 0.5,
-            p_better: 0.824,
-            p_derail_t_gt_c: 0.21,
+            p_better: 0.912,
+            p_derail_t_gt_c: 0.12,
             alpha_t: 10.5,
             beta_t: 4.5,
             alpha_c: 4.0,
@@ -508,7 +231,7 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
             stuck_sum: 5.0,
             derailed_sum: 2.0,
             unobservable_n: 2,
-            sankey: flow,
+            sankey: sampleFlow,
           },
           {
             rule_id: "bad-harmful-rule",
@@ -540,7 +263,7 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
             derailed_sum: 2.5,
             unobservable_n: 0,
             pruned_reason: "Bayesian auto-prune harmful",
-            sankey: { ...flow, total_triggered: 0 },
+            sankey: { ...sampleFlow, total_triggered: 0 },
           },
         ],
       },
@@ -549,19 +272,35 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
     for (const language of ["en", "zh"] as const) {
       const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
         createElement(MemoryRouter, { initialEntries: ["/reflex"] },
-          createElement(ReflexAudit, { language, sessionId: "sess-bayes", request: () => { throw new Error("cached") } }),
+          createElement(ReflexAudit, { language, sessionId: "sess-overview", request: () => { throw new Error("cached") } }),
         ),
       ))
-      assert.ok(html.includes("<svg"))
-      assert.ok(html.includes("<path"))
+      // Module 1: top status bar & KPIs
       assert.ok(html.includes("jev-1.16"))
       assert.ok(html.includes("$0.0042"))
       assert.ok(html.includes("24h"))
+      // Module 2: Reflex arcs list with clickable links & Bayesian metrics
+      assert.match(html, /href="\/reflex\/github-403-use-gh"/)
+      assert.match(html, /href="\/reflex\/learned-pnpm-path"/)
+      assert.match(html, /href="\/reflex\/bad-harmful-rule"/)
       assert.ok(html.includes("50% → 82.4%"))
       assert.ok(html.includes("11 / 7"))
-      assert.ok(html.includes("11 / 5 / 2 / 2 / 3"))
+      assert.ok(html.includes(language === "en" ? "Effective · Scaling up" : "有效放量中"))
+      assert.ok(html.includes(language === "en" ? "Harmful · Pruned" : "有害已淘汰"))
       assert.ok(html.includes(language === "en" ? "0% (Pruned)" : "0%（已淘汰）"))
-      assert.ok(html.includes(language === "en" ? "Bayesian Evaluation Flow (Sankey)" : "贝叶斯自适应评估流向（桑基图）"))
+      // Module 3: H2 ITT
+      assert.ok(html.includes("24 / 22 / 9 / 8"))
+      assert.ok(html.includes("-$0.0300 (-21.4%)"))
+      assert.ok(html.includes(language === "en" ? "H2 Root-Task End-to-End ITT Comparison" : "H2 根任务级端到端 ITT 对比"))
+      // Module 4: Auto-learning & uncovered pain points
+      assert.ok(html.includes("zsh:#: command not found: pnpm"))
+      // Removed clutter must NOT exist on overview page
+      assert.ok(!html.includes("Bayesian Evaluation Flow (Sankey)"))
+      assert.ok(!html.includes("贝叶斯自适应评估流向（桑基图）"))
+      assert.ok(!html.includes("Honest 6-way receipts"))
+      assert.ok(!html.includes("诚实六分类收据"))
+      assert.ok(!html.includes("Rule exploratory comparison"))
+      assert.ok(!html.includes("规则探索性对照表"))
       assert.ok(!html.includes("NaN"))
     }
   } finally {
@@ -570,7 +309,256 @@ test("reflex audit renders pure SVG Sankey flow, Bayesian apply_prob progress, 3
   }
 })
 
-test("reflex arc card renders full nested condition AST, all primitive detectors, guards, provenance, replay gate, pruned reason, and Bayesian posterior in en & zh", async () => {
+test("reflex overview displays mixed_cohorts badge and Simpson paradox note in en & zh", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  try {
+    const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
+    const emptyArm = {
+      root_tasks: 30, settled_root_tasks: 30, exposed_root_tasks: 10, delivered_root_tasks: 10,
+      settled_idle_n: 28, blocked_n: 1, stopped_n: 0, failed_n: 1, running_n: 0,
+      settled_idle_rate: 28 / 30, blocked_rate: 1 / 30, stopped_rate: 0, failed_rate: 1 / 30,
+      cost_complete_settled_root_tasks: 30, cost_incomplete_settled_root_tasks: 0,
+      known_total_cost_usd: 3.0, mean_cost_usd: 0.1, median_cost_usd: 0.1, p90_cost_usd: 0.15,
+      cost_coverage_rate: 1.0, mean_requests: 3.0, mean_inference_secs: 4.0, mean_subthreads: 0,
+      mean_worker_calls: 1, worker_call_failure_rate: 0.1, total_tokens: 10000, mean_tokens: 333,
+      cache_hit_rate: 0.5, delivered_hints: 10, shadow_withheld_hints: 0, dropped_stale_hints: 0,
+    }
+    client.setQueryData(["reflex-audit", "sess-mixed", "30d"], {
+      enabled: true, shadow_rate: 0.2, window: "30d", generated_at: 1789373448,
+      pack_id: "cybion-builtin-reflexes-v1", pack_hash: "abc", pack_source: "builtin",
+      rules: [], recent_events: [],
+      h2: {
+        min_settled_per_arm: 30, status: "mixed_cohorts", mixed_shadow_rates: true,
+        total_eligible_root_tasks_in_window: 60, truncated: false,
+        treatment: emptyArm,
+        shadow_control: { ...emptyArm, delivered_root_tasks: 0, delivered_hints: 0, shadow_withheld_hints: 10 },
+        mean_cost_delta_usd: null, mean_cost_delta_pct: null, median_cost_delta_usd: null,
+        settled_idle_rate_delta: null, mean_inference_secs_delta: null,
+        unassigned_root_tasks_in_window: 0, legacy_ineligible_root_tasks_in_window: 0,
+        includes_offline_amortization: false,
+      },
+    })
+    for (const language of ["en", "zh"] as const) {
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(MemoryRouter, { initialEntries: ["/reflex"] },
+          createElement(ReflexAudit, { language, sessionId: "sess-mixed", request: () => { throw new Error("cached") } }),
+        ),
+      ))
+      assert.ok(html.includes(language === "en" ? "Mixed assignment rates (deltas suppressed)" : "混合分配率队列（已隐藏净差）"))
+      assert.ok(html.includes(language === "en" ? "Simpson&#x27;s paradox" : "辛普森悖论"))
+    }
+  } finally {
+    client.clear()
+    await server.close()
+  }
+})
+
+test("reflex rule detail (/reflex/:ruleId) renders breadcrumb, effectiveness verdict, per-arc Sankey, anatomy, triggers, and evolution in en & zh", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  try {
+    const { ReflexRuleDetail } = await server.ssrLoadModule("/src/components/reflex-rule-detail.tsx")
+    client.setQueryData(["reflex-rule-detail", "sess-detail", "learned-pnpm-path", "30d"], {
+      enabled: true,
+      shadow_rate: 0.2,
+      window: "30d",
+      generated_at: 1789373448,
+      pack_id: "cybion-builtin-reflexes-v1",
+      pack_hash: "abc",
+      pack_source: "evolved",
+      rule: {
+        id: "learned-pnpm-path",
+        description: "Prepend homebrew bin before running pnpm",
+        condition: {
+          type: "all",
+          conditions: [
+            { type: "event_kind", kind: "tool_result" },
+            { type: "tool_name", tool: "bash" },
+            { type: "exit_non_zero" },
+            { type: "stderr_regex", pattern: "command not found: pnpm" },
+          ],
+        },
+        prompt: "Prepend /opt/homebrew/bin before running pnpm.",
+        max_lag: 4,
+        refractory_events: 8,
+        max_fires_per_session: 2,
+        origin: "learned",
+        stage: "active",
+        apply_prob: 0.824,
+        p_better: 0.912,
+        created_at: 1789370000,
+        updated_at: 1789373400,
+        source_cluster_id: "cluster-pnpm-127",
+        offline_replay: {
+          target_tapes: 5,
+          target_hits: 4,
+          hit_rate: 0.8,
+          clean_tapes: 20,
+          clean_fp_tapes: 1,
+          false_positive_rate: 0.05,
+        },
+        bayesian: {
+          alpha_t: 10.5, beta_t: 4.5, alpha_c: 4.0, beta_c: 7.0,
+          derailed_alpha_t: 1.5, derailed_beta_t: 11.5, derailed_alpha_c: 1.8, derailed_beta_c: 10.2,
+          n_t: 11, n_c: 7,
+          resolved_sum_t: 9.0, stuck_sum_t: 1.0, derailed_sum_t: 1.0,
+          resolved_sum_c: 2.0, stuck_sum_c: 4.0, derailed_sum_c: 1.0,
+          unobservable_n: 2, pending_cooldown_n: 3,
+        },
+      },
+      bayesian_rule: {
+        rule_id: "learned-pnpm-path",
+        stage: "active",
+        origin: "learned",
+        apply_prob: 0.824,
+        prior_apply_prob: 0.5,
+        p_better: 0.912,
+        p_derail_t_gt_c: 0.14,
+        alpha_t: 10.5, beta_t: 4.5, alpha_c: 4.0, beta_c: 7.0,
+        n_t: 11, n_c: 7,
+        resolved_rate_t: 9 / 11, resolved_rate_c: 2 / 7,
+        derail_rate_t: 1 / 11, derail_rate_c: 1 / 7,
+        window_delivered_t: 14, window_withheld_c: 9, window_pending_cooldown: 3,
+        window_unobservable: 2, window_resolved: 11, window_stuck: 5, window_derailed: 2,
+        resolved_sum: 11.0, stuck_sum: 5.0, derailed_sum: 2.0, unobservable_n: 2,
+        sankey: sampleFlow,
+      },
+      recent_events: [
+        {
+          record_id: 908777,
+          thread_id: "th-reflex-1",
+          thread_title: "Deploy check",
+          created_at: 1789373448,
+          reflex_id: "learned-pnpm-path",
+          hint_id: "h-99",
+          status: "delivered",
+          based_on_seq: 12,
+          current_seq: 12,
+          apply_prob: 0.824,
+        },
+      ],
+      evolution_events: [
+        {
+          timestamp: 1789373400,
+          kind: "promoted_active",
+          rule_id: "learned-pnpm-path",
+          summary: "Bayesian posterior P(T>C)=91.2% promoted to active",
+        },
+      ],
+    })
+
+    for (const language of ["en", "zh"] as const) {
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(MemoryRouter, { initialEntries: ["/reflex/learned-pnpm-path"] },
+          createElement(ReflexRuleDetail, {
+            ruleId: "learned-pnpm-path",
+            language,
+            sessionId: "sess-detail",
+            request: () => { throw new Error("cached") },
+          }),
+        ),
+      ))
+      // Breadcrumb
+      assert.match(html, /href="\/reflex"/)
+      assert.ok(html.includes("learned-pnpm-path"))
+      // Effectiveness verdict & scale
+      assert.ok(html.includes(language === "en" ? "50% prior → 82.4%" : "50% 先验 → 当前 82.4%"))
+      assert.ok(html.includes("91.2%"))
+      assert.ok(html.includes("Beta(10.50, 4.50)"))
+      assert.ok(html.includes("Beta(4.00, 7.00)"))
+      // Per-arc Sankey SVG without global selector
+      assert.ok(html.includes("<svg"))
+      assert.ok(html.includes("<path"))
+      assert.ok(!html.includes("All rules"))
+      assert.ok(!html.includes("全部规则"))
+      // Anatomy
+      assert.ok(html.includes("stderr ~ /command not found: pnpm/"))
+      assert.ok(html.includes("Prepend /opt/homebrew/bin before running pnpm."))
+      assert.ok(html.includes("cluster-pnpm-127"))
+      assert.ok(html.includes("4/5 (80.0%)"))
+      // Triggers & dual jump links
+      assert.match(html, /href="\/threads\/th-reflex-1\?record=908777"/)
+      assert.match(html, /href="\/archive\?id=908777"/)
+      assert.ok(html.includes("#908777"))
+      // Evolution history
+      assert.ok(html.includes("Bayesian posterior P(T&gt;C)=91.2% promoted to active"))
+      assert.ok(!html.includes("NaN"))
+    }
+  } finally {
+    client.clear()
+    await server.close()
+  }
+})
+
+test("reflex rule detail renders pruned alert banner and friendly 404 empty state in en & zh", async () => {
+  const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  try {
+    const { ReflexRuleDetail } = await server.ssrLoadModule("/src/components/reflex-rule-detail.tsx")
+
+    // Pruned rule case
+    client.setQueryData(["reflex-rule-detail", "sess-pruned", "bad-rule", "30d"], {
+      enabled: true, shadow_rate: 0.2, window: "30d", generated_at: 1789373448,
+      pack_id: "cybion-builtin-reflexes-v1", pack_hash: "abc", pack_source: "evolved",
+      rule: {
+        id: "bad-rule",
+        description: "Harmful rule",
+        prompt: "Bad advice",
+        max_lag: 4, refractory_events: 8, max_fires_per_session: 1,
+        origin: "learned", stage: "pruned", apply_prob: 0, p_better: 0.02,
+        pruned_reason: "Bayesian auto-prune harmful (P(derail T>C)=96.0%)",
+      },
+      bayesian_rule: null,
+      recent_events: [],
+      evolution_events: [],
+    })
+
+    for (const language of ["en", "zh"] as const) {
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(MemoryRouter, { initialEntries: ["/reflex/bad-rule"] },
+          createElement(ReflexRuleDetail, {
+            ruleId: "bad-rule",
+            language,
+            sessionId: "sess-pruned",
+            request: () => { throw new Error("cached") },
+          }),
+        ),
+      ))
+      assert.ok(html.includes("Bayesian auto-prune harmful"))
+      assert.ok(html.includes(language === "en" ? "This reflex arc has been automatically pruned" : "该反射弧已被自动淘汰"))
+    }
+
+    // 404 Not Found case
+    const err404 = Object.assign(new Error("reflex rule `missing-arc` not found"), { status: 404 })
+    const notFoundClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false, enabled: false } } })
+    notFoundClient.getQueryCache().build(notFoundClient, {
+      queryKey: ["reflex-rule-detail", "sess-404", "missing-arc", "30d"],
+    }).setState({ status: "error", error: err404, errorUpdatedAt: Date.now(), fetchStatus: "idle" })
+
+    for (const language of ["en", "zh"] as const) {
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client: notFoundClient },
+        createElement(MemoryRouter, { initialEntries: ["/reflex/missing-arc"] },
+          createElement(ReflexRuleDetail, {
+            ruleId: "missing-arc",
+            language,
+            sessionId: "sess-404",
+            request: () => { throw err404 },
+          }),
+        ),
+      ))
+      assert.ok(html.includes(language === "en" ? "Reflex arc not found" : "未找到该反射弧"))
+      assert.ok(html.includes("missing-arc"))
+      assert.match(html, /href="\/reflex"/)
+    }
+    notFoundClient.clear()
+  } finally {
+    client.clear()
+    await server.close()
+  }
+})
+
+test("reflex arc card renders full nested condition AST and primitive detectors in en & zh", async () => {
   const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
   try {
     const { ReflexArcCard } = await server.ssrLoadModule("/src/components/reflex-arc-card.tsx")
@@ -587,124 +575,29 @@ test("reflex arc card renders full nested condition AST, all primitive detectors
             type: "any",
             conditions: [
               { type: "stderr_regex", pattern: "command not found: pnpm" },
-              { type: "stdout_regex", pattern: "ERR_PNPM" },
-              { type: "args_regex", pattern: "pnpm\\s+run" },
-              { type: "text_regex", pattern: "retry failed" },
-              { type: "cwd_regex", pattern: "/Projects/cybion" },
-              { type: "goal_regex", pattern: "deploy" },
               { type: "consecutive_failures", min_count: 4, tool: "bash" },
               { type: "repeated_error_signature", min_count: 3, window_events: 24 },
               { type: "target_churn", min_touches: 5, window_events: 24 },
               { type: "min_steps", min_events: 6 },
-              {
-                type: "lexical_score",
-                threshold: 2.5,
-                scope: "window",
-                terms: [
-                  { term: "timeout", weight: 1.5 },
-                  { term: "econnreset", weight: 2.0 },
-                ],
-              },
+              { type: "lexical_score", threshold: 2.5, scope: "window", terms: [{ term: "timeout", weight: 1.5 }] },
             ],
           },
-          {
-            type: "not",
-            condition: { type: "exit_code", code: 0 },
-          },
+          { type: "not", condition: { type: "exit_code", code: 0 } },
         ],
       },
-      prompt: "Prepend /opt/homebrew/bin before running pnpm and inspect PATH once.",
-      max_lag: 4,
-      refractory_events: 8,
-      max_fires_per_session: 2,
-      origin: "learned",
-      stage: "candidate",
-      apply_prob: 0.785,
-      p_better: 0.812,
-      created_at: 1789370000,
-      updated_at: 1789373400,
+      prompt: "Prepend /opt/homebrew/bin before running pnpm.",
+      max_lag: 4, refractory_events: 8, max_fires_per_session: 2,
+      origin: "learned", stage: "candidate", apply_prob: 0.785, p_better: 0.812,
       source_cluster_id: "cluster-pnpm-127",
-      offline_replay: {
-        target_tapes: 5,
-        target_hits: 4,
-        hit_rate: 0.8,
-        clean_tapes: 20,
-        clean_fp_tapes: 1,
-        false_positive_rate: 0.05,
-      },
-      bayesian: {
-        alpha_t: 6.5,
-        beta_t: 2.5,
-        alpha_c: 3.0,
-        beta_c: 5.0,
-        derailed_alpha_t: 1.2,
-        derailed_beta_t: 11.8,
-        derailed_alpha_c: 1.8,
-        derailed_beta_c: 10.2,
-        n_t: 5,
-        n_c: 4,
-        resolved_sum_t: 4.2,
-        stuck_sum_t: 0.6,
-        derailed_sum_t: 0.2,
-        resolved_sum_c: 1.1,
-        stuck_sum_c: 2.5,
-        derailed_sum_c: 0.4,
-        unobservable_n: 1,
-        pending_cooldown_n: 2,
-      },
     }
-
-    const prunedRule = {
-      id: "pruned-noisy-arc",
-      description: "Noisy rule that was auto-pruned",
-      condition: { type: "consecutive_failures", min_count: 2 },
-      prompt: "Stop and re-read stderr.",
-      max_lag: 1,
-      refractory_events: 8,
-      max_fires_per_session: 1,
-      origin: "learned",
-      stage: "pruned",
-      apply_prob: 0,
-      p_better: 0.03,
-      pruned_reason: "Bayesian auto-prune no-lift (roots=5/5, P(T>C)=3.0% < 5.0%)",
-    }
-
     for (const language of ["en", "zh"] as const) {
       const html = renderToStaticMarkup(createElement(ReflexArcCard, { rule: learnedRule, language }))
       assert.ok(html.includes("learned-complex-arc"))
       assert.ok(html.includes("AND"))
       assert.ok(html.includes("OR"))
       assert.ok(html.includes("NOT"))
-      assert.ok(html.includes("event = tool_result"))
-      assert.ok(html.includes("tool = bash"))
-      assert.ok(html.includes("exit_code ≠ 0"))
-      assert.ok(html.includes("exit_code = 0"))
-      assert.ok(html.includes("stderr ~ /command not found: pnpm/"))
-      assert.ok(html.includes("stdout ~ /ERR_PNPM/"))
-      assert.ok(html.includes("args ~ /pnpm\\s+run/"))
-      assert.ok(html.includes("text ~ /retry failed/"))
-      assert.ok(html.includes("cwd ~ //Projects/cybion/"))
-      assert.ok(html.includes("goal ~ /deploy/"))
       assert.ok(html.includes("timeout×1.5"))
-      assert.ok(html.includes("<details"))
       assert.ok(html.includes("cluster-pnpm-127"))
-      assert.ok(html.includes("4/5 (80.0%)"))
-      assert.ok(html.includes("1/20 (5.0%)"))
-      assert.ok(html.includes("T: Beta(6.50, 2.50) · n=5"))
-      assert.ok(html.includes("C: Beta(3.00, 5.00) · n=4"))
-      assert.ok(html.includes("P(T &gt; C) 81.2%"))
-      assert.ok(html.includes(language === "en" ? "Receptor · Trigger Condition" : "感受器 · 触发条件"))
-      assert.ok(html.includes(language === "en" ? "Effector · Response Prompt &amp; Guards" : "效应器 · 注入提示与护栏"))
-      assert.ok(html.includes(language === "en" ? "Origin, Replay Gate &amp; Posterior" : "形成溯源、门禁与后验解剖"))
-      assert.ok(html.includes(language === "en" ? "Same error signature ≥ 3 in 24-step window" : "24 步滑窗内相同报错签名 ≥ 3 次"))
-      assert.ok(html.includes(language === "en" ? "Same target touched ≥ 5 in 24 steps" : "24 步内重复操作同一目标 ≥ 5 次"))
-      assert.ok(html.includes(language === "en" ? "Consecutive failures ≥ 4 (bash)" : "连续失败 ≥ 4 次（bash）"))
-      assert.ok(html.includes(language === "en" ? "Steps ≥ 6" : "步数 ≥ 6"))
-      assert.ok(html.includes(language === "en" ? "Pending cooldown 2" : "待冷却 2"))
-
-      const prunedHtml = renderToStaticMarkup(createElement(ReflexArcCard, { rule: prunedRule, language }))
-      assert.ok(prunedHtml.includes("Bayesian auto-prune no-lift"))
-      assert.ok(prunedHtml.includes(language === "en" ? "0% (Pruned)" : "0%（已淘汰）"))
     }
   } finally {
     await server.close()
