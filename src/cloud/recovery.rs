@@ -120,6 +120,9 @@ pub(super) fn current_context_with_reflex(
     // replaying with another (upstream, model) pair mid-run, so the barrier is
     // recorded where the switch first becomes visible to a request.
     ensure_model_switch_barrier(c, thread)?;
+    if let Some(hub) = reflex {
+        hub.ensure_user_initialized(c, user_id)?;
+    }
     let tx = c.transaction()?;
     if latest_request_record_id(&tx, thread)? != Some(input)
         || load_thread(&tx, thread)?.status != "running"

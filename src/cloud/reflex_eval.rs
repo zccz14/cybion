@@ -3,10 +3,11 @@
 //! Responsibilities:
 //! 1. Root-task cooldown gating (`status != 'running'` across the entire root
 //!    subtree AND latest history record age `>= cooldown_secs`, default 24h).
-//! 2. Per-user immutable evaluation ledger persisted atomically in
-//!    `<data_dir>/users/<user_id>.reflex-eval-ledger.json` (zero SQLite schema
-//!    migrations), deduplicated by `(root_thread_id, rule_id, hint_id)` and
-//!    frozen once per `(root_thread_id, rule_id)`.
+//! 2. Per-user immutable evaluation ledger persisted directly in
+//!    `<user_id>.sqlite3` (`reflex_eval_ledger`), keyed by
+//!    `(root_thread_id, rule_id, hint_id)` and frozen once per
+//!    `(root_thread_id, rule_id)` in the same SQLite transaction as the
+//!    `reflex_rules` Bayesian posterior update.
 //! 3. Zero-cost mechanical unobservability gate + blind anonymized `state`
 //!    extraction (strictly stripping `[reflex ...]`, `hint_feedback`,
 //!    `experiment_arm`, `shadow_scope`).
@@ -16,7 +17,11 @@
 
 use super::reflex_bayesian::{BayesianObservation, PRIOR_APPLY_PROB};
 use super::reflex_runtime::{FEEDBACK_TYPE, resolve_root_thread_id};
-use super::reflex_store::{RuleOrigin, RuleStage, UserReflexStore};
+use super::reflex_store::{
+    EvolutionEvent, ManagedReflexRule, RuleOrigin, RuleStage, UserReflexStore,
+    append_evolution_events_in_tx, ensure_user_reflex_initialized, run_in_tx,
+    upsert_managed_rule_in_tx,
+};
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -41,6 +46,26 @@ pub(super) enum EvalOutcomeLabel {
     Resolved,
     Stuck,
     Derailed,
+}
+
+impl EvalOutcomeLabel {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unobservable => "unobservable",
+            Self::Resolved => "resolved",
+            Self::Stuck => "stuck",
+            Self::Derailed => "derailed",
+        }
+    }
+
+    pub(super) fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "resolved" => Self::Resolved,
+            "stuck" => Self::Stuck,
+            "derailed" => Self::Derailed,
+            _ => Self::Unobservable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,58 +335,107 @@ pub(super) fn resolve_decision_models(store_override: Option<&str>) -> (String, 
     (primary, fallback)
 }
 
-pub(super) fn user_eval_ledger_path(data_dir: &Path, user_id: &str) -> PathBuf {
-    data_dir
-        .join("users")
-        .join(format!("{user_id}.reflex-eval-ledger.json"))
+pub(super) fn insert_eval_ledger_entry_in_tx(
+    tx: &Connection,
+    entry: &EvalLedgerEntry,
+) -> Result<bool, ApiError> {
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO reflex_eval_ledger (
+           root_thread_id, rule_id, hint_id, thread_id, status, shadow_scope,
+           apply_prob, exposure_created_at, evaluated_at, outcome,
+           observable_prob, p_resolved, p_stuck, p_derailed, harm_prob,
+           mechanical_gate, decision_model, cost_usd_nanos,
+           post_tokens, post_inference_secs, post_steps, applied_to_bayesian
+         ) VALUES (
+           ?1, ?2, ?3, ?4, ?5, ?6,
+           ?7, ?8, ?9, ?10,
+           ?11, ?12, ?13, ?14, ?15,
+           ?16, ?17, ?18,
+           ?19, ?20, ?21, ?22
+         )",
+        params![
+            entry.root_thread_id,
+            entry.rule_id,
+            entry.hint_id,
+            entry.thread_id,
+            entry.status,
+            entry.shadow_scope,
+            entry.apply_prob,
+            entry.exposure_created_at,
+            entry.evaluated_at,
+            entry.outcome.as_str(),
+            entry.observable_prob,
+            entry.p_resolved,
+            entry.p_stuck,
+            entry.p_derailed,
+            entry.harm_or_derail_prob,
+            if entry.mechanical_gate { 1i64 } else { 0i64 },
+            entry.model_used,
+            i64::try_from(entry.cost_usd_nanos).unwrap_or(i64::MAX),
+            i64::try_from(entry.post_tokens).unwrap_or(i64::MAX),
+            entry.post_inference_secs,
+            i64::try_from(entry.post_steps).unwrap_or(i64::MAX),
+            if entry.applied_to_bayesian {
+                1i64
+            } else {
+                0i64
+            },
+        ],
+    )?;
+    Ok(inserted > 0)
 }
 
-pub(super) fn load_user_eval_ledger(data_dir: &Path, user_id: &str) -> UserReflexEvalLedger {
-    if data_dir.as_os_str().is_empty() {
-        return UserReflexEvalLedger::default();
-    }
-    let path = user_eval_ledger_path(data_dir, user_id);
-    if !path.exists() {
-        return UserReflexEvalLedger::default();
-    }
-    match fs::read_to_string(&path)
-        .map_err(|err| err.to_string())
-        .and_then(|raw| {
-            serde_json::from_str::<UserReflexEvalLedger>(&raw).map_err(|err| err.to_string())
-        }) {
-        Ok(ledger) if ledger.version == EVAL_LEDGER_VERSION => ledger,
-        Ok(_) => UserReflexEvalLedger::default(),
-        Err(error) => {
-            tracing::warn!(
-                user_id,
-                path = %path.display(),
-                %error,
-                "invalid reflex eval ledger; starting empty"
-            );
-            UserReflexEvalLedger::default()
-        }
-    }
-}
-
-pub(super) fn save_user_eval_ledger_atomic(
+pub(super) fn load_user_eval_ledger_from_db(
+    connection: &Connection,
     data_dir: &Path,
     user_id: &str,
-    ledger: &UserReflexEvalLedger,
-) -> Result<(), ApiError> {
-    if data_dir.as_os_str().is_empty() {
-        return Ok(());
+    default_shadow_rate: f64,
+) -> Result<UserReflexEvalLedger, ApiError> {
+    ensure_user_reflex_initialized(connection, data_dir, user_id, default_shadow_rate)?;
+    let mut stmt = connection.prepare(
+        "SELECT root_thread_id, rule_id, hint_id, thread_id, status, shadow_scope,
+                apply_prob, exposure_created_at, evaluated_at, outcome,
+                observable_prob, p_resolved, p_stuck, p_derailed, harm_prob,
+                mechanical_gate, decision_model, cost_usd_nanos,
+                post_tokens, post_inference_secs, post_steps, applied_to_bayesian
+         FROM reflex_eval_ledger
+         ORDER BY evaluated_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(EvalLedgerEntry {
+            root_thread_id: row.get(0)?,
+            rule_id: row.get(1)?,
+            hint_id: row.get(2)?,
+            thread_id: row.get(3)?,
+            status: row.get(4)?,
+            shadow_scope: row.get(5)?,
+            apply_prob: row.get(6)?,
+            exposure_created_at: row.get(7)?,
+            evaluated_at: row.get(8)?,
+            outcome: EvalOutcomeLabel::from_db_str(&row.get::<_, String>(9)?),
+            observable_prob: row.get(10)?,
+            p_resolved: row.get(11)?,
+            p_stuck: row.get(12)?,
+            p_derailed: row.get(13)?,
+            harm_or_derail_prob: row.get(14)?,
+            mechanical_gate: row.get::<_, i64>(15)? != 0,
+            model_used: row.get(16)?,
+            cost_usd_nanos: u64::try_from(row.get::<_, i64>(17)?).unwrap_or(0),
+            post_tokens: u64::try_from(row.get::<_, i64>(18)?).unwrap_or(0),
+            post_inference_secs: row.get(19)?,
+            post_steps: usize::try_from(row.get::<_, i64>(20)?).unwrap_or(0),
+            applied_to_bayesian: row.get::<_, i64>(21)? != 0,
+        })
+    })?;
+    let mut ledger = UserReflexEvalLedger {
+        version: EVAL_LEDGER_VERSION,
+        ..Default::default()
+    };
+    for row in rows {
+        let entry = row?;
+        let _ = ledger.insert_frozen(entry);
     }
-    let users_dir = data_dir.join("users");
-    fs::create_dir_all(&users_dir).map_err(ApiError::internal)?;
-    let path = user_eval_ledger_path(data_dir, user_id);
-    let tmp = users_dir.join(format!(
-        "{user_id}.reflex-eval-ledger.{}.tmp",
-        Uuid::new_v4().simple()
-    ));
-    let body = serde_json::to_vec_pretty(ledger).map_err(ApiError::internal)?;
-    fs::write(&tmp, body).map_err(ApiError::internal)?;
-    fs::rename(&tmp, &path).map_err(ApiError::internal)?;
-    Ok(())
+    Ok(ledger)
 }
 
 /// Checks whether a root task tree has completed implicit archival:
@@ -1372,12 +1446,20 @@ pub(super) async fn evaluate_cooled_exposures_once(
             }
         };
 
-        let mut frozen = entry;
-        let applied = apply_entry_to_bayesian_store(store, &frozen, now_ts, &mut summary);
-        frozen.applied_to_bayesian = applied;
-        if ledger.insert_frozen(frozen) {
-            summary.ledger_dirty = true;
-            summary.evaluated_new += 1;
+        let rule_slot = store
+            .rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.rule.id == entry.rule_id)
+            .map(|(idx, r)| (idx, r.clone()));
+        let committed = state
+            .user_databases
+            .run(db_path, false, move |connection| {
+                commit_eval_rule_in_db(connection, rule_slot, entry, now_ts)
+            })
+            .await?;
+        if let Some(commit) = committed {
+            apply_committed_eval_to_memory(store, ledger, commit, &mut summary);
             evaluated_this_round += 1;
         }
         tokio::task::yield_now().await;
@@ -1386,68 +1468,185 @@ pub(super) async fn evaluate_cooled_exposures_once(
     Ok(summary)
 }
 
-fn apply_entry_to_bayesian_store(
-    store: &mut UserReflexStore,
+pub(super) struct CommittedEvalUpdate {
+    pub(super) entry: EvalLedgerEntry,
+    pub(super) updated_rule: Option<(usize, ManagedReflexRule)>,
+    pub(super) evolution_events: Vec<EvolutionEvent>,
+    pub(super) promoted: usize,
+    pub(super) pruned: usize,
+    pub(super) store_dirty: bool,
+}
+
+fn compute_bayesian_rule_transition(
+    managed: &mut ManagedReflexRule,
     entry: &EvalLedgerEntry,
     now_ts: i64,
+) -> (bool, Vec<EvolutionEvent>, usize, usize) {
+    let mut evolution_events = Vec::new();
+    let mut promoted = 0usize;
+    let mut pruned = 0usize;
+
+    if entry.outcome == EvalOutcomeLabel::Unobservable {
+        managed.bayesian.record_unobservable();
+        return (false, evolution_events, promoted, pruned);
+    }
+    let is_treatment = entry.status == "delivered";
+    managed.bayesian.record_observable(BayesianObservation {
+        is_treatment,
+        p_resolved: entry.p_resolved,
+        p_stuck: entry.p_stuck,
+        p_derailed: entry.p_derailed,
+        harm_or_derail_prob: entry.harm_or_derail_prob,
+        post_steps: entry.post_steps,
+        post_inference_secs: entry.post_inference_secs,
+    });
+    managed.updated_at = now_ts;
+
+    if managed.stage != RuleStage::Pruned {
+        if let Some(prune_reason) = managed.bayesian.check_auto_prune() {
+            let text = prune_reason.summary();
+            managed.stage = RuleStage::Pruned;
+            managed.shadow_rate = 1.0;
+            managed.pruned_reason = Some(text.clone());
+            evolution_events.push(EvolutionEvent {
+                timestamp: now_ts,
+                kind: prune_reason.evolution_kind().to_owned(),
+                rule_id: managed.rule.id.clone(),
+                summary: text,
+            });
+            pruned += 1;
+        } else if managed.stage == RuleStage::Candidate
+            && managed.bayesian.should_promote_candidate()
+        {
+            managed.stage = RuleStage::Active;
+            let text = format!(
+                "Bayesian promoted active (roots={}/{}, P(T>C)={:.1}%, apply_prob={:.1}%)",
+                managed.bayesian.n_t,
+                managed.bayesian.n_c,
+                managed.bayesian.p_better() * 100.0,
+                managed.bayesian.apply_prob() * 100.0
+            );
+            evolution_events.push(EvolutionEvent {
+                timestamp: now_ts,
+                kind: "promoted_active".to_owned(),
+                rule_id: managed.rule.id.clone(),
+                summary: text,
+            });
+            promoted += 1;
+        }
+    }
+
+    (true, evolution_events, promoted, pruned)
+}
+
+/// Atomically commits ONE frozen evaluation ledger row AND the matching rule's
+/// updated Bayesian posterior + evolution log inside a single SQLite
+/// transaction. If `(root_thread_id, rule_id)` already exists in
+/// `reflex_eval_ledger`, neither table is modified and `Ok(None)` is returned.
+pub(super) fn commit_eval_rule_in_db(
+    connection: &Connection,
+    rule_slot: Option<(usize, ManagedReflexRule)>,
+    mut entry: EvalLedgerEntry,
+    now_ts: i64,
+) -> Result<Option<CommittedEvalUpdate>, ApiError> {
+    run_in_tx(connection, |tx| {
+        let already_exists: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM reflex_eval_ledger
+               WHERE root_thread_id = ?1 AND rule_id = ?2
+             )",
+            params![entry.root_thread_id, entry.rule_id],
+            |row| row.get(0),
+        )?;
+        if already_exists {
+            return Ok(None);
+        }
+
+        let mut updated_rule = None;
+        let mut evolution_events = Vec::new();
+        let mut promoted = 0usize;
+        let mut pruned = 0usize;
+        let mut store_dirty = false;
+
+        if let Some((sort_idx, mut managed)) = rule_slot {
+            let (applied, evs, p, pr) =
+                compute_bayesian_rule_transition(&mut managed, &entry, now_ts);
+            entry.applied_to_bayesian = applied;
+            evolution_events = evs;
+            promoted = p;
+            pruned = pr;
+            store_dirty = true;
+            updated_rule = Some((sort_idx, managed));
+        }
+
+        if !insert_eval_ledger_entry_in_tx(tx, &entry)? {
+            return Ok(None);
+        }
+
+        if let Some((sort_idx, ref managed)) = updated_rule {
+            upsert_managed_rule_in_tx(tx, managed, i64::try_from(sort_idx).unwrap_or(0))?;
+            append_evolution_events_in_tx(tx, &evolution_events)?;
+        }
+
+        Ok(Some(CommittedEvalUpdate {
+            entry,
+            updated_rule,
+            evolution_events,
+            promoted,
+            pruned,
+            store_dirty,
+        }))
+    })
+}
+
+fn apply_committed_eval_to_memory(
+    store: &mut UserReflexStore,
+    ledger: &mut UserReflexEvalLedger,
+    commit: CommittedEvalUpdate,
     summary: &mut EvalBatchSummary,
-) -> bool {
-    let mut evolution_events: Vec<(&'static str, String, String)> = Vec::new();
-    let mut updated = false;
-
-    if let Some(managed) = store.rules.iter_mut().find(|r| r.rule.id == entry.rule_id) {
-        if entry.outcome == EvalOutcomeLabel::Unobservable {
-            managed.bayesian.record_unobservable();
-            summary.store_dirty = true;
-            return false;
-        }
-        let is_treatment = entry.status == "delivered";
-        managed.bayesian.record_observable(BayesianObservation {
-            is_treatment,
-            p_resolved: entry.p_resolved,
-            p_stuck: entry.p_stuck,
-            p_derailed: entry.p_derailed,
-            harm_or_derail_prob: entry.harm_or_derail_prob,
-            post_steps: entry.post_steps,
-            post_inference_secs: entry.post_inference_secs,
-        });
-        managed.updated_at = now_ts;
+) {
+    if let Some((_idx, updated)) = commit.updated_rule
+        && let Some(slot) = store
+            .rules
+            .iter_mut()
+            .find(|r| r.rule.id == updated.rule.id)
+    {
+        *slot = updated;
+    }
+    for ev in commit.evolution_events {
+        store.push_evolution(ev.timestamp, &ev.kind, ev.rule_id, ev.summary);
+    }
+    if commit.store_dirty {
         summary.store_dirty = true;
-        updated = true;
-
-        if managed.stage != RuleStage::Pruned {
-            if let Some(prune_reason) = managed.bayesian.check_auto_prune() {
-                let text = prune_reason.summary();
-                managed.stage = RuleStage::Pruned;
-                managed.shadow_rate = 1.0;
-                managed.pruned_reason = Some(text.clone());
-                evolution_events.push((
-                    prune_reason.evolution_kind(),
-                    managed.rule.id.clone(),
-                    text,
-                ));
-                summary.pruned += 1;
-            } else if managed.stage == RuleStage::Candidate
-                && managed.bayesian.should_promote_candidate()
-            {
-                managed.stage = RuleStage::Active;
-                let text = format!(
-                    "Bayesian promoted active (roots={}/{}, P(T>C)={:.1}%, apply_prob={:.1}%)",
-                    managed.bayesian.n_t,
-                    managed.bayesian.n_c,
-                    managed.bayesian.p_better() * 100.0,
-                    managed.bayesian.apply_prob() * 100.0
-                );
-                evolution_events.push(("promoted_active", managed.rule.id.clone(), text));
-                summary.promoted += 1;
-            }
-        }
     }
-
-    for (kind, rule_id, text) in evolution_events {
-        store.push_evolution(now_ts, kind, rule_id, text);
+    summary.promoted += commit.promoted;
+    summary.pruned += commit.pruned;
+    if ledger.insert_frozen(commit.entry) {
+        summary.ledger_dirty = true;
+        summary.evaluated_new += 1;
     }
-    updated
+}
+
+#[cfg(test)]
+pub(super) fn commit_eval_entry_and_bayesian_update_atomic(
+    connection: &Connection,
+    store: &mut UserReflexStore,
+    ledger: &mut UserReflexEvalLedger,
+    entry: EvalLedgerEntry,
+    now_ts: i64,
+    summary: &mut EvalBatchSummary,
+) -> Result<bool, ApiError> {
+    let rule_slot = store
+        .rules
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.rule.id == entry.rule_id)
+        .map(|(idx, r)| (idx, r.clone()));
+    let Some(commit) = commit_eval_rule_in_db(connection, rule_slot, entry, now_ts)? else {
+        return Ok(false);
+    };
+    apply_committed_eval_to_memory(store, ledger, commit, summary);
+    Ok(true)
 }
 
 pub(super) fn build_bayesian_audit_summary(

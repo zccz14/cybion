@@ -48,6 +48,7 @@ mod norm;
 mod notes;
 mod objects;
 mod recovery;
+mod reflex;
 mod reflex_audit_rollup;
 mod reflex_bayesian;
 mod reflex_eval;
@@ -200,7 +201,10 @@ const MIN_WAIT_SECONDS: u64 = 1;
 // so Reflex H2 audit and trainer probes never scan `history_records` on
 // multi-gigabyte user DBs (79 placed the index inside `USER_STATS_SCHEMA`, which
 // only ran below schema 53; 80 repairs databases stamped at 79).
-const USER_SCHEMA_VERSION: i64 = 81;
+// 82 stores per-user Reflex rules, trainer state, evolution log, pain-point
+// snapshots, incremental thread scan watermarks, and immutable eval ledger
+// directly in each user's SQLite database (retiring sidecar JSON files).
+const USER_SCHEMA_VERSION: i64 = 82;
 const RESETTABLE_USER_SCHEMA_VERSION: i64 = 7;
 const EXPERIMENTAL_THREAD_ID_HEADER_KEY: &str = "experimental_thread_id_header";
 const EXPERIMENTAL_SESSION_ID_HEADER_KEY: &str = "experimental_session_id_header";
@@ -249,7 +253,7 @@ struct AppState {
     /// Behind a lock because an administrator can rotate the pair in place.
     thread_tokens: Arc<Mutex<thread_tokens::Issuer>>,
     voice: Arc<voice::DeskHub>,
-    /// Non-blocking conditioned reflex runtime (`zccz14/reflex`) running per-Thread
+    /// Non-blocking conditioned reflex runtime (embedded `cloud::reflex`) running per-Thread
     /// `AsyncReflexWorker` instances off the async request path.
     reflex: Arc<reflex_runtime::ReflexHub>,
     /// Process-local notification whenever a Thread leaves `running` or sets
@@ -2377,6 +2381,95 @@ CREATE TABLE IF NOT EXISTS voice_settings (
   filler_decision_model TEXT NOT NULL DEFAULT 'gemini-decision-1',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS reflex_rules (
+  id TEXT PRIMARY KEY,
+  description TEXT NOT NULL,
+  condition_json TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  max_lag INTEGER NOT NULL,
+  refractory_events INTEGER NOT NULL,
+  max_fires_per_session INTEGER NOT NULL,
+  origin TEXT NOT NULL CHECK(origin IN ('builtin','learned')),
+  stage TEXT NOT NULL CHECK(stage IN ('active','candidate','pruned')),
+  shadow_rate REAL NOT NULL,
+  source_cluster_id TEXT,
+  offline_replay_json TEXT,
+  pruned_reason TEXT,
+  bayesian_json TEXT NOT NULL,
+  apply_prob REAL NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reflex_trainer_state (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  pack_id TEXT NOT NULL DEFAULT 'cybion-builtin-reflexes-v1',
+  decision_model TEXT,
+  last_run_at INTEGER,
+  last_consolidate_at INTEGER,
+  last_trainer_history_id INTEGER,
+  next_cooldown_due_at INTEGER,
+  pack_hash TEXT NOT NULL DEFAULT '',
+  synthesis_timestamps TEXT NOT NULL DEFAULT '[]',
+  last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS reflex_evolution_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  timestamp INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  rule_id TEXT NOT NULL,
+  summary TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reflex_cluster_cooldowns (
+  cluster_id TEXT PRIMARY KEY,
+  cooldown_until INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reflex_pain_points (
+  cluster_id TEXT PRIMARY KEY,
+  tool TEXT NOT NULL,
+  exit_code INTEGER NOT NULL,
+  normalized_error TEXT NOT NULL,
+  affected_tapes INTEGER NOT NULL,
+  uncovered_repeats INTEGER NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reflex_thread_scans (
+  thread_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  pack_hash TEXT NOT NULL DEFAULT '',
+  audit_scanned_record_id INTEGER,
+  mine_scanned_record_id INTEGER,
+  audit_summary_json TEXT,
+  mine_summary_json TEXT
+);
+CREATE TABLE IF NOT EXISTS reflex_eval_ledger (
+  root_thread_id TEXT NOT NULL,
+  rule_id TEXT NOT NULL,
+  hint_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  shadow_scope TEXT NOT NULL,
+  apply_prob REAL,
+  exposure_created_at INTEGER NOT NULL,
+  evaluated_at INTEGER NOT NULL,
+  outcome TEXT NOT NULL CHECK(outcome IN ('unobservable','resolved','stuck','derailed')),
+  observable_prob REAL NOT NULL,
+  p_resolved REAL NOT NULL,
+  p_stuck REAL NOT NULL,
+  p_derailed REAL NOT NULL,
+  harm_prob REAL NOT NULL,
+  mechanical_gate INTEGER NOT NULL DEFAULT 0 CHECK(mechanical_gate IN (0,1)),
+  decision_model TEXT,
+  cost_usd_nanos INTEGER NOT NULL DEFAULT 0,
+  post_tokens INTEGER NOT NULL DEFAULT 0,
+  post_inference_secs REAL NOT NULL DEFAULT 0.0,
+  post_steps INTEGER NOT NULL DEFAULT 0,
+  applied_to_bayesian INTEGER NOT NULL DEFAULT 0 CHECK(applied_to_bayesian IN (0,1)),
+  PRIMARY KEY (root_thread_id, rule_id, hint_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS reflex_eval_ledger_root_rule
+  ON reflex_eval_ledger(root_thread_id, rule_id);
 "#;
 
 const USER_HISTORY_INDEXES: &str = r#"

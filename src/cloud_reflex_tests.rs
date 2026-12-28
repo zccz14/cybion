@@ -518,15 +518,17 @@ fn silent_exit_one_probes_do_not_trigger_tightened_builtin_rules() {
 
 #[tokio::test]
 async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() {
-    use ::reflex::audit::AuditConfig;
-    use ::reflex::mine::MineConfig;
-    use ::reflex::pack::{Condition, ReflexRule};
-    use ::reflex::protocol::{Event, EventKind, HintFeedbackStatus};
+    use super::reflex::audit::AuditConfig;
+    use super::reflex::mine::MineConfig;
+    use super::reflex::pack::{Condition, ReflexRule};
+    use super::reflex::protocol::{Event, EventKind, HintFeedbackStatus};
 
     let dir = tempfile::tempdir().unwrap();
     let user_id = "u-evolve";
+    let db_path = dir.path().join("users").join(format!("{user_id}.sqlite3"));
+    let conn = open_user(&db_path, true).unwrap();
     let hub = reflex_runtime::ReflexHub::new(dir.path());
-    let mut store = hub.user_store(user_id);
+    let mut store = hub.user_store(&conn, user_id).unwrap();
     assert_eq!(store.rules.len(), 6);
 
     // Build tapes: 3 threads hitting an uncovered repeating error ("command not found: pnpm")
@@ -692,13 +694,13 @@ async fn autonomous_learning_loop_mines_gates_hot_reloads_promotes_and_prunes() 
     assert_eq!(candidate.stage, reflex_store::RuleStage::Candidate);
     assert!((candidate.shadow_rate - reflex_store::CANDIDATE_SHADOW_RATE).abs() < 1e-6);
 
-    // Persist and hot-reload into ReflexHub, then verify live firing without restart.
-    reflex_store::save_user_store_atomic(dir.path(), user_id, &store).unwrap();
+    // Persist into user SQLite and hot-reload into ReflexHub, then verify live firing without restart.
+    reflex_store::save_user_store_to_db(&conn, &store).unwrap();
     hub.reload_user_store(user_id, store.clone()).unwrap();
 
-    // Verify cold reload from disk preserves evolved pack.
+    // Verify cold reload from user SQLite preserves evolved pack (and created zero JSON files).
     let hub_reloaded = reflex_runtime::ReflexHub::new(dir.path());
-    let reloaded_store = hub_reloaded.user_store(user_id);
+    let reloaded_store = hub_reloaded.user_store(&conn, user_id).unwrap();
     assert!(
         reloaded_store
             .rules
@@ -1033,16 +1035,16 @@ fn shadow_control_withholds_all_rules_while_treatment_applies_conditional_candid
         0.20,
     );
     store.rules.push(reflex_store::ManagedReflexRule {
-        rule: reflex::pack::ReflexRule {
+        rule: super::reflex::pack::ReflexRule {
             id: "cand-pnpm-missing".to_owned(),
             description: "Candidate trial rule".to_owned(),
-            condition: reflex::pack::Condition::All {
+            condition: super::reflex::pack::Condition::All {
                 conditions: vec![
-                    reflex::pack::Condition::EventKind {
+                    super::reflex::pack::Condition::EventKind {
                         kind: "tool_result".to_owned(),
                     },
-                    reflex::pack::Condition::ExitNonZero,
-                    reflex::pack::Condition::StderrRegex {
+                    super::reflex::pack::Condition::ExitNonZero,
+                    super::reflex::pack::Condition::StderrRegex {
                         pattern: "command not found: pnpm".to_owned(),
                     },
                 ],
@@ -1486,7 +1488,7 @@ fn audit_tapes_injects_session_start_dedup_without_pack_hash_mismatch_and_expose
     assert_eq!(tape_a[0].seq, 1);
     assert_eq!(tape_a[1].seq, 2);
     match &tape_a[0].kind {
-        ::reflex::protocol::EventKind::SessionStart { meta, .. } => {
+        super::reflex::protocol::EventKind::SessionStart { meta, .. } => {
             assert_eq!(meta.get("session_id").map(String::as_str), Some("th-a"));
             assert!(!meta.contains_key("pack_hash"));
         }
@@ -1795,16 +1797,16 @@ fn p1_3_treatment_active_rules_always_deliver_and_candidate_uses_frozen_assignme
         0.95, // Even if rule store carries a stale high shadow_rate on an Active rule...
     );
     store.rules.push(reflex_store::ManagedReflexRule {
-        rule: reflex::pack::ReflexRule {
+        rule: super::reflex::pack::ReflexRule {
             id: "cand-frozen-test".to_owned(),
             description: "Candidate".to_owned(),
-            condition: reflex::pack::Condition::All {
+            condition: super::reflex::pack::Condition::All {
                 conditions: vec![
-                    reflex::pack::Condition::EventKind {
+                    super::reflex::pack::Condition::EventKind {
                         kind: "tool_result".to_owned(),
                     },
-                    reflex::pack::Condition::ExitNonZero,
-                    reflex::pack::Condition::StderrRegex {
+                    super::reflex::pack::Condition::ExitNonZero,
+                    super::reflex::pack::Condition::StderrRegex {
                         pattern: "frozen_cand_sentinel".to_owned(),
                     },
                 ],
@@ -2038,9 +2040,9 @@ fn p1_4_h2_null_cost_or_null_cache_never_coerced_to_zero() {
 
 #[tokio::test]
 async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread_fanout() {
-    use reflex::audit::AuditConfig;
-    use reflex::mine::MineConfig;
-    use reflex::protocol::{Event, EventKind, HintFeedbackStatus};
+    use super::reflex::audit::AuditConfig;
+    use super::reflex::mine::MineConfig;
+    use super::reflex::protocol::{Event, EventKind, HintFeedbackStatus};
     use std::collections::BTreeMap;
 
     let t0 = now();
@@ -2050,16 +2052,16 @@ async fn p1_5_trainer_gates_verdicts_on_distinct_root_clusters_against_subthread
         0.20,
     );
     store.rules.push(reflex_store::ManagedReflexRule {
-        rule: reflex::pack::ReflexRule {
+        rule: super::reflex::pack::ReflexRule {
             id: "cand-fanout".to_owned(),
             description: "Candidate".to_owned(),
-            condition: reflex::pack::Condition::All {
+            condition: super::reflex::pack::Condition::All {
                 conditions: vec![
-                    reflex::pack::Condition::EventKind {
+                    super::reflex::pack::Condition::EventKind {
                         kind: "tool_result".to_owned(),
                     },
-                    reflex::pack::Condition::ExitNonZero,
-                    reflex::pack::Condition::StderrRegex {
+                    super::reflex::pack::Condition::ExitNonZero,
+                    super::reflex::pack::Condition::StderrRegex {
                         pattern: "fanout_err".to_owned(),
                     },
                 ],
@@ -2313,7 +2315,12 @@ fn p1_7_p1_8_p1_9_seq_matches_offline_cold_recovery_no_redeliver_and_mismatched_
     let tape = reflex_runtime::build_thread_tape(&connection, "th").unwrap();
     let tool_result_seq = tape
         .iter()
-        .find(|ev| matches!(ev.kind, ::reflex::protocol::EventKind::ToolResult { .. }))
+        .find(|ev| {
+            matches!(
+                ev.kind,
+                super::reflex::protocol::EventKind::ToolResult { .. }
+            )
+        })
         .unwrap()
         .seq;
     assert_eq!(online_based_on_seq, tool_result_seq);
@@ -2726,7 +2733,7 @@ fn r2_p1_5_chronological_root_clustering_isolates_candidate_within_treatment_and
         .unwrap();
     assert_eq!(
         rule_audit.verdict,
-        ::reflex::audit::RuleVerdict::Collecting,
+        super::reflex::audit::RuleVerdict::Collecting,
         "UI audit verdict must be gated to Collecting when distinct roots < min_samples"
     );
 }
@@ -2874,10 +2881,13 @@ fn r2_p1_7_cold_recovery_over_128_protocol_records_matches_offline_seq_and_hint_
 
     let (offline_tape, _) =
         reflex_runtime::build_audit_tape(&connection, "th-long", "LongThread").unwrap();
-    let mut hidden = ::reflex::state::HiddenState::init(&compiled);
+    let mut hidden = super::reflex::state::HiddenState::init(&compiled);
     let mut offline_hints = Vec::new();
     for ev in &offline_tape.events {
-        if matches!(ev.kind, ::reflex::protocol::EventKind::HintFeedback { .. }) {
+        if matches!(
+            ev.kind,
+            super::reflex::protocol::EventKind::HintFeedback { .. }
+        ) {
             break;
         }
         if let Ok(Some(h)) = hidden.step(&compiled, ev) {
@@ -3020,8 +3030,8 @@ async fn r2_p1_9_trainer_collect_inputs_skips_stale_pack_hash_tapes_and_does_not
         &inputs.mining_tapes,
         0.2,
         t0,
-        &::reflex::audit::AuditConfig::default(),
-        &::reflex::mine::MineConfig::default(),
+        &super::reflex::audit::AuditConfig::default(),
+        &super::reflex::mine::MineConfig::default(),
         |_cluster, _existing| async { Err("synthesis disabled in test".to_owned()) },
     )
     .await
@@ -3464,13 +3474,18 @@ async fn settled_historical_threads_are_scanned_once_across_patrols_and_audit_re
         .join(format!("{}.sqlite3", user.id));
     let t0 = now();
 
-    let runtime_pack_hash = state
-        .reflex
-        .user_store(&user.id)
-        .compile_active()
-        .unwrap()
-        .1
-        .pack_hash;
+    let reflex_for_hash = Arc::clone(&state.reflex);
+    let uid_for_hash = user.id.clone();
+    let runtime_pack_hash = user_db(&state, &user, true, move |conn| {
+        Ok(reflex_for_hash
+            .user_store(conn, &uid_for_hash)?
+            .compile_active()
+            .unwrap()
+            .1
+            .pack_hash)
+    })
+    .await
+    .unwrap();
 
     let hash_for_seed = runtime_pack_hash.clone();
     user_db(&state, &user, true, move |conn| {
@@ -3996,8 +4011,8 @@ fn incremental_audit_and_mining_match_full_replay_identically() {
     );
 
     let cutoff = t0.saturating_sub(3600);
-    let audit_cfg = ::reflex::audit::AuditConfig::default();
-    let mine_cfg = ::reflex::mine::MineConfig::default();
+    let audit_cfg = super::reflex::audit::AuditConfig::default();
+    let mine_cfg = super::reflex::mine::MineConfig::default();
 
     // Full replay ground truth
     let (full_tapes, full_recent) =
@@ -4063,7 +4078,8 @@ fn incremental_audit_and_mining_match_full_replay_identically() {
             full_mining_tapes.push(tape);
         }
     }
-    let full_mine = ::reflex::mine::mine_tapes(&compiled, &full_mining_tapes, &mine_cfg).unwrap();
+    let full_mine =
+        super::reflex::mine::mine_tapes(&compiled, &full_mining_tapes, &mine_cfg).unwrap();
     let inc_mine_refs: Vec<(&str, &super::reflex_scan_cache::ThreadMineSummary)> =
         inc_mine_owned.iter().map(|(tid, s)| (*tid, s)).collect();
     let inc_mine = super::reflex_scan_cache::aggregate_cached_mine_summaries(
@@ -4138,7 +4154,13 @@ async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions()
     );
 
     // 3. Direct reload_user_store with identical rule policy (only last_run_at changed) must NOT evict.
-    let mut same_policy_store = state.reflex.user_store(&user.id);
+    let reflex_for_s3 = Arc::clone(&state.reflex);
+    let uid_for_s3 = user.id.clone();
+    let mut same_policy_store = user_db(&state, &user, true, move |conn| {
+        reflex_for_s3.user_store(conn, &uid_for_s3)
+    })
+    .await
+    .unwrap();
     same_policy_store.trainer.last_run_at = Some(t0 + 2000);
     state
         .reflex
@@ -4151,7 +4173,13 @@ async fn patrol_without_rule_policy_change_does_not_evict_live_reflex_sessions()
     );
 
     // 4. Actual runtime policy change (changing shadow_rate) MUST evict the session.
-    let mut evolved_store = state.reflex.user_store(&user.id);
+    let reflex_for_s4 = Arc::clone(&state.reflex);
+    let uid_for_s4 = user.id.clone();
+    let mut evolved_store = user_db(&state, &user, true, move |conn| {
+        reflex_for_s4.user_store(conn, &uid_for_s4)
+    })
+    .await
+    .unwrap();
     evolved_store.rules[0].shadow_rate = 0.50;
     state
         .reflex
@@ -4699,8 +4727,11 @@ async fn cooldown_gate_immutable_ledger_mock_decisions_fallback_and_mechanical_g
         t0 + 3,
     );
 
-    let mut store = state.reflex.user_store("u-bayes");
-    let mut ledger = state.reflex.take_or_load_eval_ledger("u-bayes");
+    let mut store = state.reflex.user_store(&conn, "u-bayes").unwrap();
+    let mut ledger = state
+        .reflex
+        .take_or_load_eval_ledger(&conn, "u-bayes")
+        .unwrap();
     let upstream = upstreams::account(&conn).unwrap();
 
     // Pass 1: Before 24h cooldown (t0 + 12h) -> neither root evaluated, 0 HTTP calls
@@ -4912,4 +4943,443 @@ async fn cooldown_gate_immutable_ledger_mock_decisions_fallback_and_mechanical_g
     assert_eq!(bayesian_audit.sankey.c_stuck, 1);
     assert_eq!(bayesian_audit.sankey.bayesian_updated_t, 1);
     assert_eq!(bayesian_audit.sankey.bayesian_updated_c, 1);
+}
+
+#[test]
+fn schema_v81_to_v82_upgrade_creates_all_reflex_tables_and_seeds_symmetric_priors() {
+    let sql81 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/user-schema/81.sql"
+    ))
+    .unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&sql81).unwrap();
+    let before_ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before_ver, 81);
+
+    ensure_user_schema(&mut conn).unwrap();
+    let after_ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after_ver, USER_SCHEMA_VERSION);
+    assert_eq!(after_ver, 82);
+
+    for table in [
+        "reflex_rules",
+        "reflex_trainer_state",
+        "reflex_evolution_log",
+        "reflex_cluster_cooldowns",
+        "reflex_pain_points",
+        "reflex_thread_scans",
+        "reflex_eval_ledger",
+    ] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing table {table} after v81 -> v82 upgrade");
+    }
+
+    let idx_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='reflex_eval_ledger_root_rule')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        idx_exists,
+        "missing reflex_eval_ledger_root_rule unique index"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    let store = hub.user_store(&conn, "fresh-u").unwrap();
+    assert_eq!(store.rules.len(), 6);
+    for r in &store.rules {
+        assert!((r.bayesian.alpha_t - 2.0).abs() < 1e-9);
+        assert!((r.bayesian.beta_t - 2.0).abs() < 1e-9);
+        assert!((r.effective_apply_prob() - 0.50).abs() < 1e-6);
+    }
+
+    // Verify rows persisted directly in SQLite and zero JSON files were created.
+    let db_rule_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM reflex_rules", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(db_rule_count, 6);
+    assert!(
+        !dir.path()
+            .join("users")
+            .join("fresh-u.reflex-pack.json")
+            .exists()
+    );
+}
+
+#[test]
+fn legacy_three_json_files_migrate_once_into_user_sqlite_and_delete_old_files() {
+    use super::reflex::pack::{Condition, ReflexRule};
+
+    let dir = tempfile::tempdir().unwrap();
+    let users_dir = dir.path().join("users");
+    std::fs::create_dir_all(&users_dir).unwrap();
+    let user_id = "u-legacy-mig";
+    let db_path = users_dir.join(format!("{user_id}.sqlite3"));
+    let conn = open_user(&db_path, true).unwrap();
+
+    // Seed all 3 legacy sidecar JSON files on disk.
+    let mut legacy_store = reflex_store::UserReflexStore::from_pack(
+        reflex_store::builtin_pack(),
+        reflex_store::RuleOrigin::Builtin,
+        0.20,
+    );
+    legacy_store.decision_model = Some("jev-1.16".to_owned());
+    legacy_store.trainer.last_run_at = Some(1_700_000_111);
+    legacy_store.trainer.last_consolidate_at = Some(1_700_000_000);
+    legacy_store.trainer.synthesis_timestamps = vec![1_700_000_010];
+    legacy_store
+        .trainer
+        .cluster_cooldowns
+        .insert("cluster-abc".to_owned(), 1_700_500_000);
+    legacy_store
+        .trainer
+        .uncovered_pain_points
+        .push(reflex_store::PainPointSnapshot {
+            cluster_id: "cluster-abc".to_owned(),
+            tool: "bash".to_owned(),
+            exit_code: 127,
+            normalized_error: "command not found: rg".to_owned(),
+            affected_tapes: 3,
+            uncovered_repeats: 5,
+        });
+    let mut learned_bayes = reflex_bayesian::BayesianRuleState::default();
+    learned_bayes.record_observable(reflex_bayesian::BayesianObservation {
+        is_treatment: true,
+        p_resolved: 0.9,
+        p_stuck: 0.05,
+        p_derailed: 0.05,
+        harm_or_derail_prob: 0.05,
+        post_steps: 2,
+        post_inference_secs: 4.0,
+    });
+    legacy_store.rules.push(reflex_store::ManagedReflexRule {
+        rule: ReflexRule {
+            id: "learned-rg-path".to_owned(),
+            description: "Use /opt/homebrew/bin/rg".to_owned(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_owned(),
+                    },
+                    Condition::ExitNonZero,
+                    Condition::StderrRegex {
+                        pattern: "command not found: rg".to_owned(),
+                    },
+                ],
+            },
+            prompt: "Add /opt/homebrew/bin to PATH before invoking rg.".to_owned(),
+            max_lag: 4,
+            refractory_events: 8,
+            max_fires_per_session: 1,
+        },
+        origin: reflex_store::RuleOrigin::Learned,
+        stage: reflex_store::RuleStage::Candidate,
+        shadow_rate: 0.50,
+        created_at: 1_700_000_050,
+        updated_at: 1_700_000_060,
+        source_cluster_id: Some("cluster-abc".to_owned()),
+        offline_replay: None,
+        pruned_reason: None,
+        bayesian: learned_bayes,
+    });
+    legacy_store.push_evolution(
+        1_700_000_050,
+        "learned_candidate",
+        "learned-rg-path",
+        "mined from cluster-abc",
+    );
+
+    let (_, compiled, _) = legacy_store.compile_active().unwrap();
+    let mut legacy_scan = reflex_scan_cache::UserReflexScanCache {
+        version: reflex_scan_cache::SCAN_CACHE_VERSION,
+        pack_hash: compiled.pack_hash.clone(),
+        last_trainer_history_id: Some(987),
+        next_cooldown_due_at: Some(1_700_099_999),
+        threads: Default::default(),
+    };
+    legacy_scan.threads.insert(
+        "th-old-1".to_owned(),
+        reflex_scan_cache::ThreadScanEntry {
+            thread_id: "th-old-1".to_owned(),
+            title: "Migrated Thread".to_owned(),
+            updated_at: 1_700_000_080,
+            audit_scanned_record_id: Some(55),
+            mine_scanned_record_id: Some(55),
+            audit: Some(Default::default()),
+            mine: Some(Default::default()),
+        },
+    );
+
+    let mut legacy_ledger = reflex_eval::UserReflexEvalLedger::default();
+    assert!(legacy_ledger.insert_frozen(reflex_eval::EvalLedgerEntry {
+        root_thread_id: "root-legacy-1".to_owned(),
+        thread_id: "root-legacy-1".to_owned(),
+        rule_id: "learned-rg-path".to_owned(),
+        hint_id: "hint-legacy-1".to_owned(),
+        status: "delivered".to_owned(),
+        shadow_scope: "treatment".to_owned(),
+        apply_prob: Some(0.50),
+        exposure_created_at: 1_700_000_010,
+        evaluated_at: 1_700_090_010,
+        outcome: reflex_eval::EvalOutcomeLabel::Resolved,
+        observable_prob: 0.92,
+        p_resolved: 0.90,
+        p_stuck: 0.05,
+        p_derailed: 0.05,
+        harm_or_derail_prob: 0.05,
+        mechanical_gate: false,
+        model_used: Some("jev-1.16".to_owned()),
+        cost_usd_nanos: 12_345,
+        post_tokens: 800,
+        post_inference_secs: 4.0,
+        post_steps: 2,
+        applied_to_bayesian: true,
+    }));
+
+    let pack_json_path = users_dir.join(format!("{user_id}.reflex-pack.json"));
+    let scan_json_path = users_dir.join(format!("{user_id}.reflex-scan-cache.json"));
+    let ledger_json_path = users_dir.join(format!("{user_id}.reflex-eval-ledger.json"));
+    std::fs::write(
+        &pack_json_path,
+        serde_json::to_vec_pretty(&legacy_store).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &scan_json_path,
+        serde_json::to_vec_pretty(&legacy_scan).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &ledger_json_path,
+        serde_json::to_vec_pretty(&legacy_ledger).unwrap(),
+    )
+    .unwrap();
+
+    // First load triggers single-transaction SQLite migration and deletes all 3 legacy JSON files.
+    let hub = reflex_runtime::ReflexHub::new(dir.path());
+    let loaded_store = hub.user_store(&conn, user_id).unwrap();
+    assert!(
+        !pack_json_path.exists(),
+        "legacy pack json must be deleted after commit"
+    );
+    assert!(
+        !scan_json_path.exists(),
+        "legacy scan cache json must be deleted after commit"
+    );
+    assert!(
+        !ledger_json_path.exists(),
+        "legacy eval ledger json must be deleted after commit"
+    );
+
+    assert_eq!(loaded_store.rules.len(), 7);
+    assert_eq!(loaded_store.decision_model.as_deref(), Some("jev-1.16"));
+    assert_eq!(loaded_store.trainer.last_run_at, Some(1_700_000_111));
+    assert_eq!(
+        loaded_store.trainer.cluster_cooldowns.get("cluster-abc"),
+        Some(&1_700_500_000)
+    );
+    assert_eq!(loaded_store.trainer.uncovered_pain_points.len(), 1);
+    assert_eq!(loaded_store.evolution_log.len(), 1);
+    let migrated_rule = loaded_store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "learned-rg-path")
+        .expect("learned rule migrated");
+    assert_eq!(migrated_rule.bayesian.n_t, 1);
+
+    // Cold reload via fresh ReflexHub reads everything identically from SQLite.
+    let hub2 = reflex_runtime::ReflexHub::new(dir.path());
+    let scan2 = hub2.take_or_load_scan_cache(&conn, user_id).unwrap();
+    assert_eq!(scan2.pack_hash, compiled.pack_hash);
+    assert_eq!(scan2.last_trainer_history_id, Some(987));
+    assert_eq!(scan2.next_cooldown_due_at, Some(1_700_099_999));
+    assert_eq!(
+        scan2
+            .threads
+            .get("th-old-1")
+            .unwrap()
+            .audit_scanned_record_id,
+        Some(55)
+    );
+
+    let ledger2 = hub2.take_or_load_eval_ledger(&conn, user_id).unwrap();
+    assert_eq!(ledger2.entries.len(), 1);
+    assert_eq!(ledger2.total_decision_calls, 1);
+    assert_eq!(ledger2.total_cost_usd_nanos, 12_345);
+    assert_eq!(ledger2.last_model_used.as_deref(), Some("jev-1.16"));
+
+    // Idempotence: if a stale JSON reappears later, non-empty SQLite tables ignore it.
+    let bogus = reflex_store::UserReflexStore::from_pack(
+        reflex_store::builtin_pack(),
+        reflex_store::RuleOrigin::Builtin,
+        0.20,
+    );
+    std::fs::write(&pack_json_path, serde_json::to_vec(&bogus).unwrap()).unwrap();
+    let hub3 = reflex_runtime::ReflexHub::new(dir.path());
+    let store3 = hub3.user_store(&conn, user_id).unwrap();
+    assert_eq!(
+        store3.rules.len(),
+        7,
+        "non-empty SQLite reflex_rules must never be overwritten by legacy JSON"
+    );
+}
+
+#[tokio::test]
+async fn atomic_eval_ledger_and_bayesian_update_in_single_tx_with_zero_json_writes() {
+    let (_root, state) = super::tests::test_state();
+    let user = user_for_subject(&state, "u-atomic-sqlite").unwrap();
+    let db_path = state
+        .data_dir
+        .join("users")
+        .join(format!("{}.sqlite3", user.id));
+    let conn = open_user(&db_path, true).unwrap();
+
+    let mut store = state.reflex.user_store(&conn, &user.id).unwrap();
+    let mut ledger = state
+        .reflex
+        .take_or_load_eval_ledger(&conn, &user.id)
+        .unwrap();
+    let t0 = now();
+
+    let mk_entry = |root_id: &str, hint_id: &str| reflex_eval::EvalLedgerEntry {
+        root_thread_id: root_id.to_owned(),
+        thread_id: root_id.to_owned(),
+        rule_id: "github-403-use-gh".to_owned(),
+        hint_id: hint_id.to_owned(),
+        status: "delivered".to_owned(),
+        shadow_scope: "treatment".to_owned(),
+        apply_prob: Some(0.50),
+        exposure_created_at: t0 - 100_000,
+        evaluated_at: t0,
+        outcome: reflex_eval::EvalOutcomeLabel::Resolved,
+        observable_prob: 0.95,
+        p_resolved: 0.92,
+        p_stuck: 0.05,
+        p_derailed: 0.03,
+        harm_or_derail_prob: 0.03,
+        mechanical_gate: false,
+        model_used: Some("jev-1.16".to_owned()),
+        cost_usd_nanos: 5_000,
+        post_tokens: 400,
+        post_inference_secs: 2.0,
+        post_steps: 2,
+        applied_to_bayesian: false,
+    };
+
+    // 1. Atomic commit writes BOTH reflex_eval_ledger and reflex_rules posterior in one tx.
+    let mut summary = reflex_eval::EvalBatchSummary::default();
+    let committed = reflex_eval::commit_eval_entry_and_bayesian_update_atomic(
+        &conn,
+        &mut store,
+        &mut ledger,
+        mk_entry("root-atom-1", "hint-1"),
+        t0,
+        &mut summary,
+    )
+    .unwrap();
+    assert!(committed);
+    assert_eq!(summary.evaluated_new, 1);
+
+    let ledger_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM reflex_eval_ledger", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ledger_rows, 1);
+    let db_apply_prob: f64 = conn
+        .query_row(
+            "SELECT apply_prob FROM reflex_rules WHERE id='github-403-use-gh'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        db_apply_prob > 0.50,
+        "posterior update must persist in reflex_rules"
+    );
+
+    // 2. Duplicate (root_thread_id, rule_id) with different hint_id is rejected with ZERO posterior mutation.
+    let dup = reflex_eval::commit_eval_entry_and_bayesian_update_atomic(
+        &conn,
+        &mut store,
+        &mut ledger,
+        mk_entry("root-atom-1", "hint-duplicate"),
+        t0 + 1,
+        &mut summary,
+    )
+    .unwrap();
+    assert!(!dup);
+    let rule_after_dup = store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(rule_after_dup.bayesian.n_t, 1);
+
+    // 3. Simulated failure during reflex_rules write rolls back BOTH reflex_eval_ledger AND reflex_rules atomically!
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_rule_update BEFORE UPDATE ON reflex_rules
+         BEGIN SELECT RAISE(ABORT, 'simulated mid-tx crash'); END;",
+    )
+    .unwrap();
+    let err = reflex_eval::commit_eval_entry_and_bayesian_update_atomic(
+        &conn,
+        &mut store,
+        &mut ledger,
+        mk_entry("root-atom-2", "hint-2"),
+        t0 + 2,
+        &mut summary,
+    );
+    assert!(
+        err.is_err(),
+        "trigger abort must fail the atomic transaction"
+    );
+    conn.execute_batch("DROP TRIGGER temp.fail_rule_update")
+        .unwrap();
+
+    // Neither reflex_eval_ledger nor reflex_rules nor in-memory state was partially mutated!
+    let ledger_rows_after_abort: i64 = conn
+        .query_row("SELECT COUNT(*) FROM reflex_eval_ledger", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        ledger_rows_after_abort, 1,
+        "aborted eval ledger insert must roll back"
+    );
+    let reloaded_store =
+        reflex_store::load_user_store_from_db(&conn, &state.data_dir, &user.id, 0.20)
+            .unwrap()
+            .0;
+    let db_rule = reloaded_store
+        .rules
+        .iter()
+        .find(|r| r.rule.id == "github-403-use-gh")
+        .unwrap();
+    assert_eq!(db_rule.bayesian.n_t, 1);
+    assert!(!ledger.contains_root_rule("root-atom-2", "github-403-use-gh"));
+
+    // 4. Full audit + trainer patrol must create ZERO sidecar .json files on disk!
+    let _ = state.reflex.audit_user_db(&user.id, &conn, "30d").unwrap();
+    let _ = reflex_trainer::train_user_once_at(&state, &user.id, &db_path, t0 + 10, true)
+        .await
+        .unwrap();
+    for entry in std::fs::read_dir(state.data_dir.join("users")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".reflex-") && !name.ends_with(".json"),
+            "unexpected sidecar JSON file created: {name}"
+        );
+    }
+    assert!(!state.data_dir.join("reflex-pack.json").exists());
 }
