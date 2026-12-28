@@ -11,6 +11,14 @@
 //!    replay gating (`verify_candidate_rule`), and hot-reloads passing candidates
 //!    into `ReflexHub` at 50% Shadow RCT.
 
+use super::reflex::audit::AuditConfig;
+#[cfg(test)]
+use super::reflex::audit::{AuditReport, RuleVerdict};
+#[cfg(test)]
+use super::reflex::mine::mine_tapes;
+use super::reflex::mine::{CandidateGate, MineConfig, PainPointCluster, verify_candidate_rule};
+use super::reflex::pack::{CompiledPack, Condition, ReflexPack, ReflexRule};
+use super::reflex::protocol::{Event, PROTOCOL_VERSION};
 use super::reflex_audit_rollup::{ThreadAuditSummary, evaluate_thread_audit_summary};
 use super::reflex_bayesian::BayesianRuleState;
 use super::reflex_eval::{
@@ -22,22 +30,15 @@ use super::reflex_runtime::{
 #[cfg(test)]
 use super::reflex_runtime::{AuditTape, RuleClusterCounts, audit_tapes_root_clustered};
 use super::reflex_scan_cache::{
-    ThreadMineSummary, ThreadScanEntry, WindowThreadWatermark, aggregate_cached_mine_summaries,
-    evaluate_thread_mine_summary, list_window_thread_watermarks, query_max_history_record_id,
+    CACHE_RETENTION_SECS, ThreadMineSummary, ThreadScanEntry, WindowThreadWatermark,
+    aggregate_cached_mine_summaries, evaluate_thread_mine_summary, list_window_thread_watermarks,
+    query_max_history_record_id, save_scan_cache_delta_to_db,
 };
 use super::reflex_store::{
     CANDIDATE_SHADOW_RATE, CandidateReplaySummary, MAX_PAIN_POINT_SNAPSHOTS, ManagedReflexRule,
-    PainPointSnapshot, RuleOrigin, RuleStage, UserReflexStore, save_user_store_atomic,
+    PainPointSnapshot, RuleOrigin, RuleStage, UserReflexStore, save_user_store_to_db,
 };
 use super::*;
-use ::reflex::audit::AuditConfig;
-#[cfg(test)]
-use ::reflex::audit::{AuditReport, RuleVerdict};
-#[cfg(test)]
-use ::reflex::mine::mine_tapes;
-use ::reflex::mine::{CandidateGate, MineConfig, PainPointCluster, verify_candidate_rule};
-use ::reflex::pack::{CompiledPack, Condition, ReflexPack, ReflexRule};
-use ::reflex::protocol::{Event, PROTOCOL_VERSION};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -164,7 +165,18 @@ pub(super) async fn train_user_once_at(
     now_ts: i64,
     bypass_interval: bool,
 ) -> Result<TrainingCycleSummary, ApiError> {
-    let mut store = state.reflex.user_store(user_id);
+    let reflex_for_init = Arc::clone(&state.reflex);
+    let uid_for_init = user_id.to_owned();
+    let (mut store, mut scan_cache, max_history_id) = state
+        .user_databases
+        .run(db_path, false, move |connection| {
+            let store = reflex_for_init.user_store(connection, &uid_for_init)?;
+            let cache = reflex_for_init.take_or_load_scan_cache(connection, &uid_for_init)?;
+            let max_id = query_max_history_record_id(connection)?;
+            Ok((store, cache, max_id))
+        })
+        .await?;
+
     if !bypass_interval
         && let Some(last_run) = store.trainer.last_run_at
         && now_ts.saturating_sub(last_run) < MIN_USER_CYCLE_INTERVAL_SECS
@@ -182,13 +194,6 @@ pub(super) async fn train_user_once_at(
     // O(1) user-level watermark check: if no new history records arrived since
     // the last completed patrol and the active rule pack hash is unchanged,
     // short-circuit immediately with zero tape reads and zero session evictions.
-    let max_history_id = state
-        .user_databases
-        .run(db_path, false, |connection| {
-            query_max_history_record_id(connection)
-        })
-        .await?;
-    let mut scan_cache = state.reflex.take_or_load_scan_cache(user_id);
     if scan_cache.can_short_circuit_trainer(&active_compiled.pack_hash, max_history_id, now_ts) {
         return Ok(TrainingCycleSummary {
             short_circuited: true,
@@ -203,7 +208,8 @@ pub(super) async fn train_user_once_at(
         })
         .await?;
 
-    scan_cache.reset_if_pack_mismatch(&active_compiled.pack_hash);
+    let mut scan_pack_reset = scan_cache.reset_if_pack_mismatch(&active_compiled.pack_hash);
+    let mut dirty_scan_threads: HashSet<String> = HashSet::new();
 
     let audit_cfg = AuditConfig::default();
     let mine_cfg = MineConfig::default();
@@ -221,6 +227,7 @@ pub(super) async fn train_user_once_at(
         };
 
         if !needs_audit && !needs_mine {
+            let mut meta_dirty = false;
             if let Some(entry) = scan_cache.threads.get_mut(&wm.thread_id) {
                 if entry.title != wm.title {
                     entry.title = wm.title.clone();
@@ -229,8 +236,15 @@ pub(super) async fn train_user_once_at(
                             ev.thread_title = wm.title.clone();
                         }
                     }
+                    meta_dirty = true;
                 }
-                entry.updated_at = wm.updated_at;
+                if entry.updated_at != wm.updated_at {
+                    entry.updated_at = wm.updated_at;
+                    meta_dirty = true;
+                }
+            }
+            if meta_dirty {
+                dirty_scan_threads.insert(wm.thread_id.clone());
             }
             continue;
         }
@@ -278,6 +292,7 @@ pub(super) async fn train_user_once_at(
             entry.mine = Some(mine_summary);
             summary.mine_threads_scanned += 1;
         }
+        dirty_scan_threads.insert(wm.thread_id.clone());
         tokio::task::yield_now().await;
     }
 
@@ -290,9 +305,18 @@ pub(super) async fn train_user_once_at(
 
     if !window_thread_ids.is_empty() {
         // 1. Run Reflex v1 24h-cooldown blinded decision evaluation & two-arm
-        //    Bayesian posterior updates + automatic pruning/promotion.
+        //    Bayesian posterior updates + automatic pruning/promotion. Each
+        //    evaluated exposure commits its ledger row and rule posterior update
+        //    atomically inside one SQLite transaction.
         let cutoff = now_ts.saturating_sub(TRAIN_WINDOW_SECS);
-        let mut eval_ledger = state.reflex.take_or_load_eval_ledger(user_id);
+        let reflex_for_ledger = Arc::clone(&state.reflex);
+        let uid_for_ledger = user_id.to_owned();
+        let mut eval_ledger = state
+            .user_databases
+            .run(db_path, false, move |connection| {
+                reflex_for_ledger.take_or_load_eval_ledger(connection, &uid_for_ledger)
+            })
+            .await?;
         let eval_summary = evaluate_cooled_exposures_once(
             state,
             user_id,
@@ -307,7 +331,7 @@ pub(super) async fn train_user_once_at(
         )
         .await?;
         if eval_summary.ledger_dirty {
-            state.reflex.store_eval_ledger(user_id, eval_ledger, true)?;
+            state.reflex.store_eval_ledger_cache(user_id, eval_ledger);
         }
         summary.evaluated = eval_summary.evaluated_new;
         summary.pending_cooldown = eval_summary.pending_cooldown;
@@ -324,6 +348,8 @@ pub(super) async fn train_user_once_at(
             .compile_active()
             .map_err(|err| ApiError::internal(err.to_string()))?;
         if post_verdict_compiled.pack_hash != active_compiled.pack_hash {
+            scan_pack_reset = true;
+            dirty_scan_threads.clear();
             scan_cache.reset_if_pack_mismatch(&post_verdict_compiled.pack_hash);
             for wm in &plan.watermarks {
                 let tid = wm.thread_id.clone();
@@ -356,6 +382,7 @@ pub(super) async fn train_user_once_at(
                         mine: mine_opt,
                     },
                 );
+                dirty_scan_threads.insert(wm.thread_id.clone());
                 summary.audit_threads_scanned += 1;
                 summary.mine_threads_scanned += 1;
                 tokio::task::yield_now().await;
@@ -456,27 +483,60 @@ pub(super) async fn train_user_once_at(
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let policy_changed = policy_after != policy_before;
 
-    if scan_cache.pack_hash == final_compiled.pack_hash {
+    let final_pack_hash = final_compiled.pack_hash.clone();
+    let prune_cutoff = now_ts.saturating_sub(CACHE_RETENTION_SECS);
+    if scan_cache.pack_hash == final_pack_hash {
         scan_cache.last_trainer_history_id = Some(max_history_id);
         scan_cache.next_cooldown_due_at = next_cooldown_due_at;
         scan_cache.prune_older_than(now_ts);
     } else {
-        scan_cache.reset_if_pack_mismatch(&final_compiled.pack_hash);
+        scan_pack_reset = true;
+        dirty_scan_threads.clear();
+        scan_cache.reset_if_pack_mismatch(&final_pack_hash);
         scan_cache.next_cooldown_due_at = next_cooldown_due_at;
     }
-    state.reflex.store_scan_cache(user_id, scan_cache, true)?;
+
+    let dirty_entries_owned: Vec<ThreadScanEntry> = dirty_scan_threads
+        .iter()
+        .filter_map(|tid| scan_cache.threads.get(tid).cloned())
+        .collect();
+    let final_history_watermark = scan_cache.last_trainer_history_id;
+    let final_cooldown_watermark = scan_cache.next_cooldown_due_at;
+    let store_for_db = if policy_changed || changed {
+        Some(store.clone())
+    } else {
+        None
+    };
+    let last_run_ts = store.trainer.last_run_at;
+    state
+        .user_databases
+        .run(db_path, false, move |connection| {
+            if let Some(ref s) = store_for_db {
+                save_user_store_to_db(connection, s)?;
+            } else {
+                connection.execute(
+                    "UPDATE reflex_trainer_state SET last_run_at = ?1 WHERE id = 1",
+                    params![last_run_ts],
+                )?;
+            }
+            let refs: Vec<&ThreadScanEntry> = dirty_entries_owned.iter().collect();
+            save_scan_cache_delta_to_db(
+                connection,
+                &final_pack_hash,
+                scan_pack_reset,
+                &refs,
+                Some((final_history_watermark, final_cooldown_watermark)),
+                Some(prune_cutoff),
+            )?;
+            Ok(())
+        })
+        .await?;
+    state.reflex.store_scan_cache_in_memory(user_id, scan_cache);
 
     if policy_changed {
-        save_user_store_atomic(state.data_dir.as_path(), user_id, &store)?;
         state
             .reflex
             .reload_user_store(user_id, store)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-    } else if changed {
-        save_user_store_atomic(state.data_dir.as_path(), user_id, &store)?;
-        state
-            .reflex
-            .update_user_store_metadata(user_id, store)
             .map_err(|err| ApiError::internal(err.to_string()))?;
     } else {
         state
@@ -838,7 +898,7 @@ fn apply_rct_verdicts(
     default_shadow_rate: f64,
     now_ts: i64,
 ) -> (usize, usize) {
-    let verdict_by_id: std::collections::HashMap<&str, &reflex::audit::RuleAudit> = audit
+    let verdict_by_id: std::collections::HashMap<&str, &super::reflex::audit::RuleAudit> = audit
         .rules
         .iter()
         .map(|rule| (rule.rule_id.as_str(), rule))

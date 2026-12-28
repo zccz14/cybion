@@ -1,39 +1,40 @@
 //! Conditioned reflex runtime for Cybion Threads.
 //!
-//! Runs `zccz14/reflex` (`AsyncReflexWorker`) in parallel off the async request
-//! path: committed history events are pushed non-blockingly (`try_send`), and
-//! each turn boundary polls the worker non-blockingly (`try_lock`) with a
-//! causal watermark (`based_on_seq`, `max_lag`). Each user owns an independently
-//! evolving rule pack persisted by `reflex_store` and hot-reloaded on update,
-//! with per-rule Shadow Holdout RCT rates (`50%` for trial candidates, `20%`
-//! for active rules) audited via `/api/reflex/audit`.
+//! Runs embedded `cloud::reflex` (`AsyncReflexWorker`) in parallel off the
+//! async request path: committed history events are pushed non-blockingly
+//! (`try_send`), and each turn boundary polls the worker non-blockingly
+//! (`try_lock`) with a causal watermark (`based_on_seq`, `max_lag`). Each user
+//! owns an independently evolving rule pack persisted directly inside
+//! `<user_id>.sqlite3` by `reflex_store` and hot-reloaded on update, with
+//! outer H2 ITT control and inner per-rule two-arm Bayesian adaptive
+//! scheduling audited via `/api/reflex/audit`.
 
+use super::reflex::audit::{AuditConfig, AuditReport};
+#[cfg(test)]
+use super::reflex::audit::{RuleVerdict, audit_tapes};
+use super::reflex::engine::AsyncReflexWorker;
+use super::reflex::pack::CompiledPack;
+#[cfg(test)]
+use super::reflex::pack::ReflexPack;
+use super::reflex::protocol::{
+    Event, EventKind, Hint, HintFeedbackStatus, should_shadow_withhold_session,
+};
+use super::reflex::state::HiddenState;
 use super::reflex_audit_rollup::aggregate_cached_audit_summaries;
 use super::reflex_bayesian::{PRIOR_APPLY_PROB, should_apply_bayesian};
 use super::reflex_eval::{
     BayesianAuditSummary, UserReflexEvalLedger, build_bayesian_audit_summary,
-    load_user_eval_ledger, resolve_cooldown_secs, save_user_eval_ledger_atomic,
+    load_user_eval_ledger_from_db, resolve_cooldown_secs,
 };
 use super::reflex_scan_cache::{
-    UserReflexScanCache, load_user_scan_cache, query_audit_freshness_key,
-    save_user_scan_cache_atomic, sync_audit_cache_for_window,
+    ThreadScanEntry, UserReflexScanCache, load_user_scan_cache_from_db, query_audit_freshness_key,
+    save_scan_cache_delta_to_db, sync_audit_cache_for_window,
 };
 use super::reflex_store::{
     CandidateReplaySummary, EvolutionEvent, PainPointSnapshot, RuleOrigin, RuleStage,
-    UserReflexStore, load_user_store,
+    UserReflexStore, load_user_store_from_db,
 };
 use super::*;
-use ::reflex::audit::{AuditConfig, AuditReport};
-#[cfg(test)]
-use ::reflex::audit::{RuleVerdict, audit_tapes};
-use ::reflex::engine::AsyncReflexWorker;
-use ::reflex::pack::CompiledPack;
-#[cfg(test)]
-use ::reflex::pack::ReflexPack;
-use ::reflex::protocol::{
-    Event, EventKind, Hint, HintFeedbackStatus, should_shadow_withhold_session,
-};
-use ::reflex::state::HiddenState;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -387,7 +388,7 @@ impl ReflexHub {
         pack: ReflexPack,
         shadow_rate: f64,
         enabled: bool,
-    ) -> Result<Self, ::reflex::pack::PackError> {
+    ) -> Result<Self, super::reflex::pack::PackError> {
         let shadow_rate = shadow_rate.clamp(0.0, 1.0);
         let store = UserReflexStore::from_pack(pack, RuleOrigin::Builtin, shadow_rate);
         let (_pack, compiled, _shadow_rates) = store.compile_active()?;
@@ -433,20 +434,36 @@ impl ReflexHub {
         self.auto_train_enabled
     }
 
-    pub(super) fn user_store(&self, user_id: &str) -> UserReflexStore {
-        self.runtime_for_user(user_id).store.clone()
+    pub(super) fn ensure_user_initialized(
+        &self,
+        connection: &Connection,
+        user_id: &str,
+    ) -> Result<(), ApiError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let _ = self.runtime_for_user(connection, user_id)?;
+        Ok(())
+    }
+
+    pub(super) fn user_store(
+        &self,
+        connection: &Connection,
+        user_id: &str,
+    ) -> Result<UserReflexStore, ApiError> {
+        Ok(self.runtime_for_user(connection, user_id)?.store.clone())
     }
 
     /// Hot-reloads a user's updated rule pack into memory. Active sessions for
     /// `user_id` are evicted ONLY when the effective runtime policy
-    /// (`pack_hash`, rule stages, or `shadow_rate`) actually changed; trainer
-    /// metadata updates (`last_run_at`, watermarks, pain-point snapshots) never
-    /// evict live `AsyncReflexWorker` sessions.
+    /// (`pack_hash`, rule stages, or `shadow_rate` / `apply_prob`) actually
+    /// changed; trainer metadata updates (`last_run_at`, watermarks, pain-point
+    /// snapshots) never evict live `AsyncReflexWorker` sessions.
     pub(super) fn reload_user_store(
         &self,
         user_id: &str,
         store: UserReflexStore,
-    ) -> Result<(), ::reflex::pack::PackError> {
+    ) -> Result<(), super::reflex::pack::PackError> {
         let (_pack, compiled, _shadow_rates) = store.compile_active()?;
         let apply_probs = store.apply_probs();
         let policy_fingerprint = store.runtime_policy_fingerprint()?;
@@ -492,8 +509,17 @@ impl ReflexHub {
         &self,
         user_id: &str,
         store: UserReflexStore,
-    ) -> Result<(), ::reflex::pack::PackError> {
-        let existing = self.runtime_for_user(user_id);
+    ) -> Result<(), super::reflex::pack::PackError> {
+        let existing = if let Some(fixed) = self.fixed_runtime.as_ref() {
+            Some(Arc::clone(fixed))
+        } else if let Ok(guard) = self.user_packs.lock() {
+            guard.get(user_id).cloned()
+        } else {
+            None
+        };
+        let Some(existing) = existing else {
+            return self.reload_user_store(user_id, store);
+        };
         let new_fingerprint = store.runtime_policy_fingerprint()?;
         if new_fingerprint != existing.policy_fingerprint {
             return self.reload_user_store(user_id, store);
@@ -515,63 +541,55 @@ impl ReflexHub {
         Ok(())
     }
 
-    pub(super) fn take_or_load_eval_ledger(&self, user_id: &str) -> UserReflexEvalLedger {
+    pub(super) fn take_or_load_eval_ledger(
+        &self,
+        connection: &Connection,
+        user_id: &str,
+    ) -> Result<UserReflexEvalLedger, ApiError> {
         if let Ok(guard) = self.eval_ledgers.lock()
             && let Some(existing) = guard.get(user_id)
         {
-            return existing.clone();
+            return Ok(existing.clone());
         }
-        let loaded = load_user_eval_ledger(&self.data_dir, user_id);
+        let loaded =
+            load_user_eval_ledger_from_db(connection, &self.data_dir, user_id, self.shadow_rate)?;
         if let Ok(mut guard) = self.eval_ledgers.lock() {
             guard.insert(user_id.to_owned(), loaded.clone());
         }
-        loaded
+        Ok(loaded)
     }
 
-    pub(super) fn store_eval_ledger(
-        &self,
-        user_id: &str,
-        ledger: UserReflexEvalLedger,
-        persist: bool,
-    ) -> Result<(), ApiError> {
-        if persist {
-            save_user_eval_ledger_atomic(&self.data_dir, user_id, &ledger)?;
-        }
+    pub(super) fn store_eval_ledger_cache(&self, user_id: &str, ledger: UserReflexEvalLedger) {
         if let Ok(mut guard) = self.eval_ledgers.lock() {
             guard.insert(user_id.to_owned(), ledger);
         }
         if let Ok(mut cache) = self.audit_response_cache.lock() {
             cache.retain(|(uid, _), _| uid != user_id);
         }
-        Ok(())
     }
 
-    pub(super) fn take_or_load_scan_cache(&self, user_id: &str) -> UserReflexScanCache {
+    pub(super) fn take_or_load_scan_cache(
+        &self,
+        connection: &Connection,
+        user_id: &str,
+    ) -> Result<UserReflexScanCache, ApiError> {
         if let Ok(guard) = self.scan_caches.lock()
             && let Some(existing) = guard.get(user_id)
         {
-            return existing.clone();
+            return Ok(existing.clone());
         }
-        let loaded = load_user_scan_cache(&self.data_dir, user_id);
+        let loaded =
+            load_user_scan_cache_from_db(connection, &self.data_dir, user_id, self.shadow_rate)?;
         if let Ok(mut guard) = self.scan_caches.lock() {
             guard.insert(user_id.to_owned(), loaded.clone());
         }
-        loaded
+        Ok(loaded)
     }
 
-    pub(super) fn store_scan_cache(
-        &self,
-        user_id: &str,
-        cache: UserReflexScanCache,
-        persist: bool,
-    ) -> Result<(), ApiError> {
-        if persist {
-            save_user_scan_cache_atomic(&self.data_dir, user_id, &cache)?;
-        }
+    pub(super) fn store_scan_cache_in_memory(&self, user_id: &str, cache: UserReflexScanCache) {
         if let Ok(mut guard) = self.scan_caches.lock() {
             guard.insert(user_id.to_owned(), cache);
         }
-        Ok(())
     }
 
     pub(super) fn record_scan_counts(&self, audit_scanned: usize, mine_scanned: usize) {
@@ -601,16 +619,21 @@ impl ReflexHub {
             .map(|slot| Arc::as_ptr(slot) as usize)
     }
 
-    fn runtime_for_user(&self, user_id: &str) -> Arc<UserPackRuntime> {
+    fn runtime_for_user(
+        &self,
+        connection: &Connection,
+        user_id: &str,
+    ) -> Result<Arc<UserPackRuntime>, ApiError> {
         if let Some(fixed) = self.fixed_runtime.as_ref() {
-            return Arc::clone(fixed);
+            return Ok(Arc::clone(fixed));
         }
         if let Ok(guard) = self.user_packs.lock()
             && let Some(existing) = guard.get(user_id)
         {
-            return Arc::clone(existing);
+            return Ok(Arc::clone(existing));
         }
-        let (store, pack_source) = load_user_store(&self.data_dir, user_id, self.shadow_rate);
+        let (store, pack_source) =
+            load_user_store_from_db(connection, &self.data_dir, user_id, self.shadow_rate)?;
         let (_pack, compiled, _shadow_rates) = store.compile_active().unwrap_or_else(|_| {
             let fallback =
                 UserReflexStore::from_pack(builtin_pack(), RuleOrigin::Builtin, self.shadow_rate);
@@ -638,7 +661,7 @@ impl ReflexHub {
         if let Ok(mut guard) = self.user_packs.lock() {
             guard.insert(user_id.to_owned(), Arc::clone(&runtime));
         }
-        runtime
+        Ok(runtime)
     }
 
     /// Non-blocking fire-and-forget push right after a history record commits,
@@ -699,7 +722,7 @@ impl ReflexHub {
         if !self.enabled {
             return Ok(None);
         }
-        let runtime = self.runtime_for_user(user_id);
+        let runtime = self.runtime_for_user(connection, user_id)?;
         let root_thread_id = resolve_root_thread_id(connection, thread_id)?;
         let ts_sec = now();
         let assignment_state = load_root_assignment_state(connection, &root_thread_id)?;
@@ -1000,7 +1023,7 @@ impl ReflexHub {
         connection: &Connection,
         window: &str,
     ) -> Result<ReflexAuditResponse, ApiError> {
-        let runtime = self.runtime_for_user(user_id);
+        let runtime = self.runtime_for_user(connection, user_id)?;
         let now_ts = now();
         let (window_label, cutoff) = match window {
             "24h" => ("24h", now_ts.saturating_sub(86_400)),
@@ -1008,7 +1031,7 @@ impl ReflexHub {
             _ => ("30d", now_ts.saturating_sub(30 * 86_400)),
         };
 
-        let eval_ledger = self.take_or_load_eval_ledger(user_id);
+        let eval_ledger = self.take_or_load_eval_ledger(connection, user_id)?;
         let eval_ledger_len = eval_ledger.entries.len();
         let freshness_key = query_audit_freshness_key(connection)?;
         let cache_key = (user_id.to_owned(), window_label.to_owned());
@@ -1023,7 +1046,7 @@ impl ReflexHub {
             return Ok(cached.response.clone());
         }
 
-        let mut scan_cache = self.take_or_load_scan_cache(user_id);
+        let mut scan_cache = self.take_or_load_scan_cache(connection, user_id)?;
         let audit_cfg = AuditConfig::default();
         let (window_thread_ids, sync_stats) = sync_audit_cache_for_window(
             &mut scan_cache,
@@ -1040,7 +1063,20 @@ impl ReflexHub {
         let recent_events = scan_cache.collect_recent_events(&window_thread_ids);
 
         if sync_stats.dirty {
-            let _ = self.store_scan_cache(user_id, scan_cache, true);
+            let dirty_entries: Vec<&ThreadScanEntry> = sync_stats
+                .dirty_thread_ids
+                .iter()
+                .filter_map(|tid| scan_cache.threads.get(tid))
+                .collect();
+            let _ = save_scan_cache_delta_to_db(
+                connection,
+                &scan_cache.pack_hash,
+                sync_stats.pack_reset,
+                &dirty_entries,
+                None,
+                None,
+            );
+            self.store_scan_cache_in_memory(user_id, scan_cache);
         }
 
         let rules = runtime

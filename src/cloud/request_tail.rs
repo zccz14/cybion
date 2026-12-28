@@ -723,7 +723,7 @@ pub(super) fn append_with_reflex(
     connection: &Connection,
     thread_id: &str,
     nudge: Option<&str>,
-    reflex_hint: Option<&::reflex::protocol::Hint>,
+    reflex_hint: Option<&super::reflex::protocol::Hint>,
 ) -> Result<Option<i64>, ApiError> {
     let open_notes = notes::open_notes(connection, thread_id)?;
     let open_note_ids: Vec<String> = open_notes.iter().map(|(id, _)| id.clone()).collect();

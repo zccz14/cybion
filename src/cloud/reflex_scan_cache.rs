@@ -1,28 +1,29 @@
 //! Per-user persistent incremental scan cache and watermarks for Reflex.
 //!
-//! Persists user-level `MAX(history_records.id)` watermarks and per-thread
-//! materialized audit/mining summaries in
-//! `<data_dir>/users/<user_id>.reflex-scan-cache.json` using atomic rename
-//! writes (zero SQLite schema migrations).
+//! Persists user-level `MAX(history_records.id)` watermarks in
+//! `reflex_trainer_state` and per-thread materialized audit/mining summaries
+//! in `reflex_thread_scans` inside `<user_id>.sqlite3` — enabling O(1)
+//! single-thread point upserts instead of full-file JSON rewrites.
 //!
 //! Settled historical threads are scanned at most once per `(pack_hash,
 //! max_record_id)` and reused across both background trainer patrols and
 //! `/api/reflex/audit` requests.
 
+use super::reflex::audit::AuditConfig;
+use super::reflex::mine::{MineConfig, MineReport, PainPointCluster, mine_tapes};
+use super::reflex::pack::CompiledPack;
+use super::reflex::protocol::Event;
 use super::reflex_audit_rollup::{ThreadAuditSummary, evaluate_thread_audit_summary};
 use super::reflex_runtime::{
     AUDIT_MAX_THREADS, AUDIT_RECENT_EVENTS_LIMIT, RecentReflexEvent, build_audit_tape,
     thread_has_reflex_feedback,
 };
+use super::reflex_store::{ensure_user_reflex_initialized, run_in_tx};
 use super::*;
-use ::reflex::audit::AuditConfig;
-use ::reflex::mine::{MineConfig, MineReport, PainPointCluster, mine_tapes};
-use ::reflex::pack::CompiledPack;
-use ::reflex::protocol::Event;
 use std::collections::{BTreeMap, HashSet};
 
 pub(super) const SCAN_CACHE_VERSION: u32 = 1;
-const CACHE_RETENTION_SECS: i64 = 35 * 86_400;
+pub(super) const CACHE_RETENTION_SECS: i64 = 35 * 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CachedThreadPainPoint {
@@ -79,6 +80,8 @@ pub(super) struct ScanSyncStats {
     pub(super) audit_threads_scanned: usize,
     pub(super) mine_threads_scanned: usize,
     pub(super) dirty: bool,
+    pub(super) pack_reset: bool,
+    pub(super) dirty_thread_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,58 +169,183 @@ impl UserReflexScanCache {
     }
 }
 
-pub(super) fn user_scan_cache_path(data_dir: &Path, user_id: &str) -> PathBuf {
-    data_dir
-        .join("users")
-        .join(format!("{user_id}.reflex-scan-cache.json"))
+/// O(1) single-thread point upsert into `reflex_thread_scans`.
+pub(super) fn upsert_thread_scan_in_tx(
+    tx: &Connection,
+    pack_hash: &str,
+    entry: &ThreadScanEntry,
+) -> Result<(), ApiError> {
+    let audit_summary_json = entry
+        .audit
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let mine_summary_json = entry
+        .mine
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    tx.execute(
+        "INSERT INTO reflex_thread_scans (
+           thread_id, title, updated_at, pack_hash,
+           audit_scanned_record_id, mine_scanned_record_id,
+           audit_summary_json, mine_summary_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           title = excluded.title,
+           updated_at = excluded.updated_at,
+           pack_hash = excluded.pack_hash,
+           audit_scanned_record_id = excluded.audit_scanned_record_id,
+           mine_scanned_record_id = excluded.mine_scanned_record_id,
+           audit_summary_json = excluded.audit_summary_json,
+           mine_summary_json = excluded.mine_summary_json",
+        params![
+            entry.thread_id,
+            entry.title,
+            entry.updated_at,
+            pack_hash,
+            entry.audit_scanned_record_id,
+            entry.mine_scanned_record_id,
+            audit_summary_json,
+            mine_summary_json,
+        ],
+    )?;
+    Ok(())
 }
 
-pub(super) fn load_user_scan_cache(data_dir: &Path, user_id: &str) -> UserReflexScanCache {
-    if data_dir.as_os_str().is_empty() {
-        return UserReflexScanCache::default();
-    }
-    let path = user_scan_cache_path(data_dir, user_id);
-    if !path.exists() {
-        return UserReflexScanCache::default();
-    }
-    match fs::read_to_string(&path)
-        .map_err(|err| err.to_string())
-        .and_then(|raw| {
-            serde_json::from_str::<UserReflexScanCache>(&raw).map_err(|err| err.to_string())
-        }) {
-        Ok(cache) if cache.version == SCAN_CACHE_VERSION => cache,
-        Ok(_) => UserReflexScanCache::default(),
-        Err(error) => {
-            tracing::warn!(
-                user_id,
-                path = %path.display(),
-                %error,
-                "invalid reflex scan cache; rebuilding incrementally"
-            );
-            UserReflexScanCache::default()
-        }
-    }
-}
-
-pub(super) fn save_user_scan_cache_atomic(
+pub(super) fn load_user_scan_cache_from_db(
+    connection: &Connection,
     data_dir: &Path,
     user_id: &str,
-    cache: &UserReflexScanCache,
-) -> Result<(), ApiError> {
-    if data_dir.as_os_str().is_empty() {
-        return Ok(());
+    default_shadow_rate: f64,
+) -> Result<UserReflexScanCache, ApiError> {
+    ensure_user_reflex_initialized(connection, data_dir, user_id, default_shadow_rate)?;
+
+    let (pack_hash, last_trainer_history_id, next_cooldown_due_at): (
+        String,
+        Option<i64>,
+        Option<i64>,
+    ) = connection
+        .query_row(
+            "SELECT pack_hash, last_trainer_history_id, next_cooldown_due_at
+             FROM reflex_trainer_state
+             WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_else(|| (String::new(), None, None));
+
+    let mut threads = BTreeMap::new();
+    if !pack_hash.is_empty() {
+        let mut stmt = connection.prepare(
+            "SELECT thread_id, title, updated_at, audit_scanned_record_id,
+                    mine_scanned_record_id, audit_summary_json, mine_summary_json
+             FROM reflex_thread_scans
+             WHERE pack_hash = ?1",
+        )?;
+        let rows = stmt.query_map([&pack_hash], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                thread_id,
+                title,
+                updated_at,
+                audit_scanned_record_id,
+                mine_scanned_record_id,
+                audit_json,
+                mine_json,
+            ) = row?;
+            let audit = audit_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<ThreadAuditSummary>(raw).ok());
+            let mine = mine_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<ThreadMineSummary>(raw).ok());
+            threads.insert(
+                thread_id.clone(),
+                ThreadScanEntry {
+                    thread_id,
+                    title,
+                    updated_at,
+                    audit_scanned_record_id,
+                    mine_scanned_record_id,
+                    audit,
+                    mine,
+                },
+            );
+        }
     }
-    let users_dir = data_dir.join("users");
-    fs::create_dir_all(&users_dir).map_err(ApiError::internal)?;
-    let path = user_scan_cache_path(data_dir, user_id);
-    let tmp = users_dir.join(format!(
-        "{user_id}.reflex-scan-cache.{}.tmp",
-        Uuid::new_v4().simple()
-    ));
-    let body = serde_json::to_vec(cache).map_err(ApiError::internal)?;
-    fs::write(&tmp, body).map_err(ApiError::internal)?;
-    fs::rename(&tmp, &path).map_err(ApiError::internal)?;
-    Ok(())
+
+    Ok(UserReflexScanCache {
+        version: SCAN_CACHE_VERSION,
+        pack_hash,
+        last_trainer_history_id,
+        next_cooldown_due_at,
+        threads,
+    })
+}
+
+/// Persists only the changed thread scan rows (O(dirty threads)) plus optional
+/// pack-hash reset, trainer watermarks, and retention pruning inside one
+/// transaction.
+pub(super) fn save_scan_cache_delta_to_db(
+    connection: &Connection,
+    pack_hash: &str,
+    pack_reset: bool,
+    dirty_entries: &[&ThreadScanEntry],
+    trainer_watermarks: Option<(Option<i64>, Option<i64>)>,
+    prune_before_ts: Option<i64>,
+) -> Result<(), ApiError> {
+    run_in_tx(connection, |tx| {
+        if pack_reset {
+            tx.execute(
+                "DELETE FROM reflex_thread_scans WHERE pack_hash != ?1",
+                [pack_hash],
+            )?;
+            tx.execute(
+                "INSERT INTO reflex_trainer_state (id, pack_hash, last_trainer_history_id, next_cooldown_due_at)
+                 VALUES (1, ?1, NULL, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                   pack_hash = excluded.pack_hash,
+                   last_trainer_history_id = NULL,
+                   next_cooldown_due_at = NULL",
+                [pack_hash],
+            )?;
+        }
+        for entry in dirty_entries {
+            upsert_thread_scan_in_tx(tx, pack_hash, entry)?;
+        }
+        if let Some((last_trainer_history_id, next_cooldown_due_at)) = trainer_watermarks {
+            tx.execute(
+                "INSERT INTO reflex_trainer_state (id, pack_hash, last_trainer_history_id, next_cooldown_due_at)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                   pack_hash = excluded.pack_hash,
+                   last_trainer_history_id = excluded.last_trainer_history_id,
+                   next_cooldown_due_at = excluded.next_cooldown_due_at",
+                params![pack_hash, last_trainer_history_id, next_cooldown_due_at],
+            )?;
+        }
+        if let Some(cutoff) = prune_before_ts {
+            tx.execute(
+                "DELETE FROM reflex_thread_scans WHERE updated_at < ?1 OR pack_hash != ?2",
+                params![cutoff, pack_hash],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// O(1) rightmost B-tree lookup on `history_records(id)`.
@@ -284,7 +412,7 @@ pub(super) fn list_window_thread_watermarks(
     Ok(rows)
 }
 
-/// Evaluates a single thread's mining tape using upstream `reflex::mine::mine_tapes`
+/// Evaluates a single thread's mining tape using embedded `reflex::mine::mine_tapes`
 /// so its per-thread pain-point counts can be cached and merged incrementally.
 pub(super) fn evaluate_thread_mine_summary(
     compiled: &CompiledPack,
@@ -444,6 +572,7 @@ pub(super) fn sync_audit_cache_for_window(
     let mut stats = ScanSyncStats::default();
     if cache.reset_if_pack_mismatch(&compiled.pack_hash) {
         stats.dirty = true;
+        stats.pack_reset = true;
     }
 
     let watermarks = list_window_thread_watermarks(connection, cutoff, AUDIT_MAX_THREADS)?;
@@ -459,6 +588,7 @@ pub(super) fn sync_audit_cache_for_window(
         };
 
         if !needs_audit_scan {
+            let mut meta_dirty = false;
             if let Some(entry) = cache.threads.get_mut(&wm.thread_id) {
                 if entry.title != wm.title {
                     entry.title = wm.title.clone();
@@ -467,18 +597,23 @@ pub(super) fn sync_audit_cache_for_window(
                             ev.thread_title = wm.title.clone();
                         }
                     }
-                    stats.dirty = true;
+                    meta_dirty = true;
                 }
                 if entry.updated_at != wm.updated_at {
                     entry.updated_at = wm.updated_at;
-                    stats.dirty = true;
+                    meta_dirty = true;
                 }
+            }
+            if meta_dirty {
+                stats.dirty = true;
+                stats.dirty_thread_ids.push(wm.thread_id);
             }
             continue;
         }
 
         stats.audit_threads_scanned += 1;
         stats.dirty = true;
+        stats.dirty_thread_ids.push(wm.thread_id.clone());
         let summary = if thread_has_reflex_feedback(connection, &wm.thread_id)? {
             let (tape, recent) = build_audit_tape(connection, &wm.thread_id, &wm.title)?;
             evaluate_thread_audit_summary(compiled, &tape, recent, config)?
