@@ -376,9 +376,9 @@ const WORKER_RELEASE_PLATFORMS: [ReleasePlatform; 6] = [
     },
 ];
 
-/// Official eXe desktop apps, CLI binaries, checksums and release scripts
-/// published by `zccz14/eXe` and mirrored through Cybion.
-const EXE_RELEASE_PATTERNS: [(&str, &[&str]); 9] = [
+/// Official eXe desktop apps, mobile apps, CLI binaries, checksums and
+/// release scripts published by `zccz14/eXe` and mirrored through Cybion.
+const EXE_RELEASE_PATTERNS: [(&str, &[&str]); 11] = [
     ("exe-app-aarch64-apple-darwin", &[".zip", ".zip.sha256"]),
     ("exe-app-x86_64-apple-darwin", &[".zip", ".zip.sha256"]),
     ("exe-app-x86_64-pc-windows-msvc", &[".zip", ".zip.sha256"]),
@@ -386,6 +386,8 @@ const EXE_RELEASE_PATTERNS: [(&str, &[&str]); 9] = [
         "exe-app-x86_64-unknown-linux-gnu",
         &[".tar.gz", ".tar.gz.sha256"],
     ),
+    ("exe-app-android-aarch64", &[".apk", ".apk.sha256"]),
+    ("exe-app-ios-aarch64", &[".ipa", ".ipa.sha256"]),
     (
         "exe-aarch64-apple-darwin",
         &[".tar.gz", ".tar.gz.sha256", ".bin"],

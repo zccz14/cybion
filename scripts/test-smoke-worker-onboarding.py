@@ -31,7 +31,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/worker-release":
             return self.reply(200, {"version": "v0.1.4", "platforms": [1, 2, 3, 4, 5], "android": {"version": "v0.3.1", "release_url": "https://github.com/zccz14/cybion-worker-for-android/releases/tag/v0.3.1"}})
         if self.path == "/api/exe-release":
-            return self.reply(200, {"version": "v0.12.1", "release_url": "https://github.com/zccz14/eXe/releases/tag/v0.12.1", "desktop": [1, 2, 3, 4], "cli": [1, 2, 3, 4, 5]})
+            return self.reply(200, {"version": "v0.13.0", "release_url": "https://github.com/zccz14/eXe/releases/tag/v0.13.0", "desktop": [1, 2, 3, 4], "mobile": [1, 2], "cli": [1, 2, 3, 4, 5]})
         if self.path.startswith("/worker-release/"):
             assets = {
                 "/worker-release/v0.1.4/cybion-worker-linux-x86_64.tar.gz": ("application/octet-stream", "cybion-worker-linux-x86_64.tar.gz", b"fixture-release-archive"),
@@ -45,8 +45,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "unknown release asset"})
         if self.path.startswith("/exe-release/"):
             assets = {
-                "/exe-release/v0.12.1/exe-app-aarch64-apple-darwin.zip": ("application/zip", "exe-app-aarch64-apple-darwin.zip", b"fixture-exe-desktop"),
-                "/exe-release/v0.12.1/exe-x86_64-unknown-linux-gnu.tar.gz": ("application/gzip", "exe-x86_64-unknown-linux-gnu.tar.gz", b"fixture-exe-cli"),
+                "/exe-release/v0.13.0/exe-app-aarch64-apple-darwin.zip": ("application/zip", "exe-app-aarch64-apple-darwin.zip", b"fixture-exe-desktop"),
+                "/exe-release/v0.13.0/exe-app-android-aarch64.apk": ("application/vnd.android.package-archive", "exe-app-android-aarch64.apk", b"fixture-exe-android"),
+                "/exe-release/v0.13.0/exe-app-ios-aarch64.ipa": ("application/octet-stream", "exe-app-ios-aarch64.ipa", b"fixture-exe-ios"),
+                "/exe-release/v0.13.0/exe-x86_64-unknown-linux-gnu.tar.gz": ("application/gzip", "exe-x86_64-unknown-linux-gnu.tar.gz", b"fixture-exe-cli"),
             }
             for route, (ctype, name, payload) in assets.items():
                 if self.path == route:
@@ -74,8 +76,9 @@ try:
     assert summary["release_download"] == "verified"
     assert summary["android_download"] == "verified"
     assert summary["android_version"] == "v0.3.1"
-    assert summary["exe_version"] == "v0.12.1"
+    assert summary["exe_version"] == "v0.13.0"
     assert summary["exe_desktop_download"] == "verified"
+    assert summary["exe_mobile_download"] == "verified"
     assert summary["exe_cli_download"] == "verified"
     assert summary["unauthorized_approval"] == "rejected"
     assert summary["wrong_device_proof"] == "rejected"
