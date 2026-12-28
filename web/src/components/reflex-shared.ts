@@ -2,7 +2,6 @@ import type { BayesianSankeyFlow } from "@/components/reflex-sankey"
 import type {
   ReflexRuleSummary,
   RuleOrigin,
-  RuleStage,
 } from "@/components/reflex-arc-card"
 
 export type Language = "en" | "zh"
@@ -83,10 +82,9 @@ export type ReflexEvolutionSummary = {
   auto_train_enabled: boolean
   last_run_at: number | null
   last_consolidate_at: number | null
-  active_rules: number
-  candidate_rules: number
-  pruned_rules: number
+  total_rules: number
   learned_rules: number
+  retired_rules: number
   uncovered_pain_points: PainPointSnapshot[]
   recent_evolution: EvolutionEvent[]
   last_error?: string | null
@@ -118,7 +116,6 @@ export type BayesianDecisionEngineStatus = {
 
 export type BayesianRuleAuditRow = {
   rule_id: string
-  stage: RuleStage
   origin: RuleOrigin
   apply_prob: number
   prior_apply_prob: number
@@ -145,7 +142,6 @@ export type BayesianRuleAuditRow = {
   stuck_sum: number
   derailed_sum: number
   unobservable_n: number
-  pruned_reason?: string | null
   sankey: BayesianSankeyFlow
 }
 
@@ -194,29 +190,15 @@ export type EffectivenessKind =
   | "effective_scaling"
   | "observing"
   | "decaying_watch"
-  | "pruned_harmful"
-  | "pruned_no_lift"
 
 export function classifyRuleEffectiveness(
   rule: {
-    stage?: RuleStage
     apply_prob?: number
     p_better?: number
-    pruned_reason?: string | null
     bayesian?: { n_t: number; n_c: number } | null
   },
   bayesianRow?: BayesianRuleAuditRow | null,
 ): EffectivenessKind {
-  const stage = bayesianRow?.stage ?? rule.stage ?? "active"
-  const prunedReason = (bayesianRow?.pruned_reason ?? rule.pruned_reason ?? "").toLowerCase()
-  const pDerail = bayesianRow?.p_derail_t_gt_c ?? 0
-  if (stage === "pruned") {
-    if (pDerail >= 0.8 || prunedReason.includes("harmful") || prunedReason.includes("derail")) {
-      return "pruned_harmful"
-    }
-    return "pruned_no_lift"
-  }
-
   const applyProb = bayesianRow?.apply_prob ?? rule.apply_prob ?? 0.5
   const pBetter = bayesianRow?.p_better ?? rule.p_better ?? 0.5
   const nTotal =

@@ -34,26 +34,12 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
     const { ReflexAudit } = await server.ssrLoadModule("/src/components/reflex-audit.tsx")
     client.setQueryData(["reflex-audit", "sess-overview", "30d"], {
       enabled: true,
-      shadow_rate: 0.2,
       window: "30d",
       generated_at: 1789373448,
       pack_id: "cybion-builtin-reflexes-v1",
       pack_hash: "abc",
       pack_source: "evolved",
       rules: [
-        {
-          id: "github-403-use-gh",
-          description: "Switch unauthenticated curl to gh api",
-          prompt: "Use gh api instead.",
-          max_lag: 4,
-          refractory_events: 8,
-          max_fires_per_session: 1,
-          origin: "builtin",
-          stage: "active",
-          shadow_rate: 0.2,
-          apply_prob: 0.824,
-          p_better: 0.912,
-        },
         {
           id: "learned-pnpm-path",
           description: "Prepend homebrew bin for pnpm",
@@ -62,24 +48,30 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
           refractory_events: 8,
           max_fires_per_session: 1,
           origin: "learned",
-          stage: "candidate",
-          shadow_rate: 0.5,
           apply_prob: 0.5,
           p_better: 0.5,
         },
         {
-          id: "bad-harmful-rule",
-          description: "Harmful rule auto-pruned",
-          prompt: "Bad advice.",
+          id: "github-403-use-gh",
+          description: "Switch unauthenticated curl to gh api",
+          prompt: "Use gh api instead.",
+          max_lag: 4,
+          refractory_events: 8,
+          max_fires_per_session: 1,
+          origin: "builtin",
+          apply_prob: 0.824,
+          p_better: 0.912,
+        },
+        {
+          id: "weak-decaying-rule",
+          description: "Underperforming rule throttled down",
+          prompt: "Check output carefully.",
           max_lag: 4,
           refractory_events: 8,
           max_fires_per_session: 1,
           origin: "learned",
-          stage: "pruned",
-          shadow_rate: 0.5,
-          apply_prob: 0,
-          p_better: 0.02,
-          pruned_reason: "Bayesian auto-prune harmful",
+          apply_prob: 0.18,
+          p_better: 0.21,
         },
       ],
       h2: {
@@ -167,10 +159,9 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
         auto_train_enabled: true,
         last_run_at: 1789373400,
         last_consolidate_at: 1789373400,
-        active_rules: 1,
-        candidate_rules: 1,
-        pruned_rules: 1,
+        total_rules: 3,
         learned_rules: 2,
+        retired_rules: 1,
         uncovered_pain_points: [
           {
             cluster_id: "c_1234",
@@ -184,9 +175,9 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
         recent_evolution: [
           {
             timestamp: 1789373400,
-            kind: "learned_candidate",
+            kind: "learned",
             rule_id: "learned-pnpm-path",
-            summary: "offline replay passed (hit=3/3, fp=0/4) -> candidate",
+            summary: "offline replay passed (hit=3/3, fp=0/4) -> admitted (50% Beta(2,2) prior)",
           },
         ],
       },
@@ -204,7 +195,6 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
         rules: [
           {
             rule_id: "github-403-use-gh",
-            stage: "active",
             origin: "builtin",
             apply_prob: 0.824,
             prior_apply_prob: 0.5,
@@ -234,36 +224,34 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
             sankey: sampleFlow,
           },
           {
-            rule_id: "bad-harmful-rule",
-            stage: "pruned",
+            rule_id: "weak-decaying-rule",
             origin: "learned",
-            apply_prob: 0,
+            apply_prob: 0.18,
             prior_apply_prob: 0.5,
-            p_better: 0.02,
-            p_derail_t_gt_c: 0.96,
-            alpha_t: 2.2,
-            beta_t: 14.0,
-            alpha_c: 6.0,
+            p_better: 0.21,
+            p_derail_t_gt_c: 0.3,
+            alpha_t: 2.5,
+            beta_t: 7.5,
+            alpha_c: 5.0,
             beta_c: 3.0,
             n_t: 5,
             n_c: 5,
-            resolved_rate_t: 0.1,
-            resolved_rate_c: 0.8,
-            derail_rate_t: 0.45,
-            derail_rate_c: 0.04,
-            window_delivered_t: 0,
-            window_withheld_c: 0,
+            resolved_rate_t: 0.2,
+            resolved_rate_c: 0.6,
+            derail_rate_t: 0.1,
+            derail_rate_c: 0.05,
+            window_delivered_t: 2,
+            window_withheld_c: 4,
             window_pending_cooldown: 0,
             window_unobservable: 0,
-            window_resolved: 0,
-            window_stuck: 0,
-            window_derailed: 0,
-            resolved_sum: 4.5,
+            window_resolved: 3,
+            window_stuck: 2,
+            window_derailed: 1,
+            resolved_sum: 3.0,
             stuck_sum: 2.0,
-            derailed_sum: 2.5,
+            derailed_sum: 1.0,
             unobservable_n: 0,
-            pruned_reason: "Bayesian auto-prune harmful",
-            sankey: { ...sampleFlow, total_triggered: 0 },
+            sankey: { ...sampleFlow, total_triggered: 6 },
           },
         ],
       },
@@ -282,12 +270,18 @@ test("reflex overview (/reflex) renders 4 clean modules, clickable arc links, H2
       // Module 2: Reflex arcs list with clickable links & Bayesian metrics
       assert.match(html, /href="\/reflex\/github-403-use-gh"/)
       assert.match(html, /href="\/reflex\/learned-pnpm-path"/)
-      assert.match(html, /href="\/reflex\/bad-harmful-rule"/)
+      assert.match(html, /href="\/reflex\/weak-decaying-rule"/)
       assert.ok(html.includes("50% → 82.4%"))
       assert.ok(html.includes("11 / 7"))
+      // Sorted by apply_prob descending: github-403-use-gh (82.4%) before learned-pnpm-path (50%) before weak-decaying-rule (18%)
+      assert.ok(html.indexOf("github-403-use-gh") < html.indexOf("learned-pnpm-path"))
+      assert.ok(html.indexOf("learned-pnpm-path") < html.indexOf("weak-decaying-rule"))
       assert.ok(html.includes(language === "en" ? "Effective · Scaling up" : "有效放量中"))
-      assert.ok(html.includes(language === "en" ? "Harmful · Pruned" : "有害已淘汰"))
-      assert.ok(html.includes(language === "en" ? "0% (Pruned)" : "0%（已淘汰）"))
+      assert.ok(html.includes(language === "en" ? "Underperforming · Watch" : "衰减观察"))
+      // Stage filter tabs & legacy badges must NOT exist
+      assert.ok(!html.includes("正式生效"))
+      assert.ok(!html.includes("试跑中"))
+      assert.ok(!html.includes("已淘汰"))
       // Module 3: H2 ITT
       assert.ok(html.includes("24 / 22 / 9 / 8"))
       assert.ok(html.includes("-$0.0300 (-21.4%)"))
@@ -361,7 +355,6 @@ test("reflex rule detail (/reflex/:ruleId) renders breadcrumb, effectiveness ver
     const { ReflexRuleDetail } = await server.ssrLoadModule("/src/components/reflex-rule-detail.tsx")
     client.setQueryData(["reflex-rule-detail", "sess-detail", "learned-pnpm-path", "30d"], {
       enabled: true,
-      shadow_rate: 0.2,
       window: "30d",
       generated_at: 1789373448,
       pack_id: "cybion-builtin-reflexes-v1",
@@ -384,7 +377,6 @@ test("reflex rule detail (/reflex/:ruleId) renders breadcrumb, effectiveness ver
         refractory_events: 8,
         max_fires_per_session: 2,
         origin: "learned",
-        stage: "active",
         apply_prob: 0.824,
         p_better: 0.912,
         created_at: 1789370000,
@@ -409,7 +401,6 @@ test("reflex rule detail (/reflex/:ruleId) renders breadcrumb, effectiveness ver
       },
       bayesian_rule: {
         rule_id: "learned-pnpm-path",
-        stage: "active",
         origin: "learned",
         apply_prob: 0.824,
         prior_apply_prob: 0.5,
@@ -441,7 +432,7 @@ test("reflex rule detail (/reflex/:ruleId) renders breadcrumb, effectiveness ver
       evolution_events: [
         {
           timestamp: 1789373400,
-          kind: "promoted_active",
+          kind: "learned",
           rule_id: "learned-pnpm-path",
           summary: "Bayesian posterior P(T>C)=91.2% promoted to active",
         },
@@ -491,43 +482,11 @@ test("reflex rule detail (/reflex/:ruleId) renders breadcrumb, effectiveness ver
   }
 })
 
-test("reflex rule detail renders pruned alert banner and friendly 404 empty state in en & zh", async () => {
+test("reflex rule detail renders friendly 404 empty state in en & zh", async () => {
   const server = await createTestServer({ server: { middlewareMode: true }, appType: "custom" })
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   try {
     const { ReflexRuleDetail } = await server.ssrLoadModule("/src/components/reflex-rule-detail.tsx")
-
-    // Pruned rule case
-    client.setQueryData(["reflex-rule-detail", "sess-pruned", "bad-rule", "30d"], {
-      enabled: true, shadow_rate: 0.2, window: "30d", generated_at: 1789373448,
-      pack_id: "cybion-builtin-reflexes-v1", pack_hash: "abc", pack_source: "evolved",
-      rule: {
-        id: "bad-rule",
-        description: "Harmful rule",
-        prompt: "Bad advice",
-        max_lag: 4, refractory_events: 8, max_fires_per_session: 1,
-        origin: "learned", stage: "pruned", apply_prob: 0, p_better: 0.02,
-        pruned_reason: "Bayesian auto-prune harmful (P(derail T>C)=96.0%)",
-      },
-      bayesian_rule: null,
-      recent_events: [],
-      evolution_events: [],
-    })
-
-    for (const language of ["en", "zh"] as const) {
-      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-        createElement(MemoryRouter, { initialEntries: ["/reflex/bad-rule"] },
-          createElement(ReflexRuleDetail, {
-            ruleId: "bad-rule",
-            language,
-            sessionId: "sess-pruned",
-            request: () => { throw new Error("cached") },
-          }),
-        ),
-      ))
-      assert.ok(html.includes("Bayesian auto-prune harmful"))
-      assert.ok(html.includes(language === "en" ? "This reflex arc has been automatically pruned" : "该反射弧已被自动淘汰"))
-    }
 
     // 404 Not Found case
     const err404 = Object.assign(new Error("reflex rule `missing-arc` not found"), { status: 404 })
@@ -587,7 +546,7 @@ test("reflex arc card renders full nested condition AST and primitive detectors 
       },
       prompt: "Prepend /opt/homebrew/bin before running pnpm.",
       max_lag: 4, refractory_events: 8, max_fires_per_session: 2,
-      origin: "learned", stage: "candidate", apply_prob: 0.785, p_better: 0.812,
+      origin: "learned", apply_prob: 0.785, p_better: 0.812,
       source_cluster_id: "cluster-pnpm-127",
     }
     for (const language of ["en", "zh"] as const) {
@@ -657,8 +616,6 @@ test("reflex arc card and rule detail render DSL v1 primitives (count, sequence/
       refractory_events: 12,
       max_fires_per_session: 2,
       origin: "builtin",
-      stage: "active",
-      shadow_rate: 0.2,
       apply_prob: 0.5,
       p_better: 0.5,
     }
@@ -670,7 +627,6 @@ test("reflex arc card and rule detail render DSL v1 primitives (count, sequence/
       rule: dslV1Rule,
       bayesian_rule: {
         rule_id: "dsl-v1-showcase-arc",
-        stage: "active",
         origin: "builtin",
         apply_prob: 0.5,
         p_better: 0.5,

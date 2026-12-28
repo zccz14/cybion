@@ -3,7 +3,6 @@ import { Badge } from "@/components/ui/badge"
 
 export type Language = "en" | "zh"
 export type RuleOrigin = "builtin" | "learned"
-export type RuleStage = "active" | "candidate" | "pruned"
 export type LexicalScope = "event" | "window" | "goal"
 
 export type WeightedTerm = {
@@ -94,14 +93,11 @@ export type ReflexRuleSummary = {
   cancel_if?: ReflexCondition | null
   decision_gate?: ReflexDecisionGate | null
   origin?: RuleOrigin
-  stage?: RuleStage
-  shadow_rate?: number
   apply_prob?: number
   p_better?: number
   created_at?: number
   updated_at?: number
   source_cluster_id?: string | null
-  pruned_reason?: string | null
   offline_replay?: CandidateReplaySummary | null
   bayesian?: BayesianRuleSnapshot | null
 }
@@ -110,11 +106,7 @@ const arcCopy = {
   en: {
     originBuiltin: "Built-in",
     originLearned: "Learned",
-    stageActive: "Active",
-    stageCandidate: "Trial",
-    stagePruned: "Pruned",
     applyProbTag: "apply {pct}",
-    prunedZero: "0% (Pruned)",
     pBetterTag: "P(T > C) {pct}",
     createdAt: "Created {time}",
     updatedAt: "Updated {time}",
@@ -174,7 +166,6 @@ const arcCopy = {
     offlineReplay: "Offline replay gate",
     replayTarget: "target hits {hits}/{tapes} ({pct})",
     replayCleanFp: "clean FP {fp}/{tapes} ({pct})",
-    prunedLabel: "Pruned reason",
     armTreatment: "Treatment (T)",
     armControl: "Control (C)",
     softCounts: "Resolved {r} · Stuck {s} · Derailed {d}",
@@ -188,11 +179,7 @@ const arcCopy = {
   zh: {
     originBuiltin: "内置",
     originLearned: "自动习得",
-    stageActive: "正式生效",
-    stageCandidate: "试跑中",
-    stagePruned: "已淘汰",
     applyProbTag: "应用概率 {pct}",
-    prunedZero: "0%（已淘汰）",
     pBetterTag: "P(T > C) {pct}",
     createdAt: "形成于 {time}",
     updatedAt: "更新于 {time}",
@@ -252,7 +239,6 @@ const arcCopy = {
     offlineReplay: "离线回放门禁",
     replayTarget: "目标命中 {hits}/{tapes} ({pct})",
     replayCleanFp: "干净磁带误报 {fp}/{tapes} ({pct})",
-    prunedLabel: "淘汰原因",
     armTreatment: "实验臂 (T)",
     armControl: "对照臂 (C)",
     softCounts: "破局 {r} · 未解决 {s} · 跑偏 {d}",
@@ -602,17 +588,7 @@ export function ReflexArcCard({
   language: Language
 }) {
   const t = arcCopy[language]
-  const isPruned = rule.stage === "pruned"
   const promptChars = Array.from(rule.prompt).length
-
-  const stageBadge =
-    rule.stage === "candidate" ? (
-      <Badge variant="secondary">{t.stageCandidate}</Badge>
-    ) : rule.stage === "pruned" ? (
-      <Badge variant="outline">{t.stagePruned}</Badge>
-    ) : (
-      <Badge>{t.stageActive}</Badge>
-    )
 
   const hasTimestamps =
     (typeof rule.created_at === "number" && rule.created_at > 0) ||
@@ -621,7 +597,6 @@ export function ReflexArcCard({
   const hasOriginOrPosterior =
     Boolean(rule.source_cluster_id) ||
     Boolean(rule.offline_replay) ||
-    Boolean(rule.pruned_reason) ||
     Boolean(rule.bayesian)
 
   return (
@@ -631,15 +606,12 @@ export function ReflexArcCard({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <code className="font-mono text-xs font-semibold text-foreground">{rule.id}</code>
-            {stageBadge}
             <Badge variant="outline">
               {rule.origin === "learned" ? t.originLearned : t.originBuiltin}
             </Badge>
             {typeof rule.apply_prob === "number" && (
-              <Badge variant={isPruned ? "destructive" : "secondary"} className="font-mono tabular-nums">
-                {isPruned
-                  ? t.prunedZero
-                  : t.applyProbTag.replace("{pct}", fmtPct(rule.apply_prob))}
+              <Badge variant="secondary" className="font-mono tabular-nums">
+                {t.applyProbTag.replace("{pct}", fmtPct(rule.apply_prob))}
               </Badge>
             )}
             {typeof rule.p_better === "number" && (
@@ -717,12 +689,6 @@ export function ReflexArcCard({
         <div className="flex min-w-0 flex-col gap-2 border-t pt-3">
           <div className="text-[11px] font-medium text-muted-foreground">{t.sectionPosterior}</div>
 
-          {rule.pruned_reason && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
-              <span className="font-medium">{t.prunedLabel}: </span>
-              <span className="break-words">{rule.pruned_reason}</span>
-            </div>
-          )}
 
           {(rule.source_cluster_id || rule.offline_replay) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border bg-muted/20 px-2.5 py-1.5 text-xs">

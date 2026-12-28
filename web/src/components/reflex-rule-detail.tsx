@@ -14,7 +14,6 @@ import {
   ReflexCancelIfBlock,
   ReflexConditionTree,
   ReflexDecisionGateBlock,
-  type RuleStage,
 } from "@/components/reflex-arc-card"
 import { ReflexSankey, type BayesianSankeyFlow } from "@/components/reflex-sankey"
 import {
@@ -43,27 +42,18 @@ const copy = {
     retry: "Retry",
     originBuiltin: "Built-in",
     originLearned: "Learned",
-    stageActive: "Active",
-    stageCandidate: "Trial",
-    stagePruned: "Pruned",
     createdAt: "Created {time}",
     updatedAt: "Updated {time}",
-    prunedBannerTitle: "This reflex arc has been automatically pruned",
     effTitle: "Effectiveness Verdict & Two-Arm Bayesian Posterior",
     effDesc: "Starts at a 50% symmetric prior Beta(2, 2) vs Beta(2, 2), adapts continuously in [5%, 95%] from blinded post-24h evaluations, and penalizes derailment 2.5x.",
     effBadgeScaling: "Effective · Scaling up",
     effBadgeObserving: "Observing · Collecting",
     effBadgeDecaying: "Underperforming · Throttled",
-    effBadgePrunedHarmful: "Harmful · Pruned",
-    effBadgePrunedNoLift: "No lift · Pruned",
     verdictScaling: "Delivery significantly outperforms withholding; apply probability is scaling up automatically.",
     verdictObserving: "Collecting independent post-24h evaluations; maintaining balanced exploration near prior.",
     verdictDecaying: "Delivery is underperforming control; apply probability has been automatically throttled down.",
-    verdictPrunedHarmful: "Detected elevated derailment risk; this reflex arc was automatically pruned to 0%.",
-    verdictPrunedNoLift: "No measurable lift over control after sufficient evaluations; automatically pruned to 0%.",
     applyProbHeading: "Bayesian apply probability",
     applyProbPriorToNow: "{prior}% prior → {now}",
-    prunedZero: "0% (Pruned)",
     scaleMin: "5% min",
     scalePrior: "50% prior",
     scaleMax: "95% max",
@@ -114,10 +104,8 @@ const copy = {
     evolutionTitle: "Evolution History (This Arc Only)",
     evolutionDesc: "Complete lifecycle decisions recorded for this reflex arc.",
     evolutionEmpty: "No evolution events recorded for this reflex arc yet.",
-    evLearned: "Trial admitted",
-    evPromoted: "Promoted",
-    evPrunedNoLift: "Pruned (no lift)",
-    evPrunedHarmful: "Pruned (harmful)",
+    evLearned: "Learned",
+    evRetired: "Auto-retired",
     evRejected: "Gate rejected",
   },
   zh: {
@@ -135,27 +123,18 @@ const copy = {
     retry: "重试",
     originBuiltin: "内置",
     originLearned: "自动习得",
-    stageActive: "正式生效",
-    stageCandidate: "试跑中",
-    stagePruned: "已淘汰",
     createdAt: "形成于 {time}",
     updatedAt: "更新于 {time}",
-    prunedBannerTitle: "该反射弧已被自动淘汰",
     effTitle: "本弧有效性核心判定与双臂贝叶斯后验",
     effDesc: "以 50% 对称先验 Beta(2, 2) vs Beta(2, 2) 起步，依据 24h 冷却后的匿名盲评在 [5%, 95%] 区间连续自适应调整应用概率，并对跑偏恶化施加 2.5 倍重罚。",
     effBadgeScaling: "有效放量中",
     effBadgeObserving: "观察收集中",
     effBadgeDecaying: "衰减观察",
-    effBadgePrunedHarmful: "有害已淘汰",
-    effBadgePrunedNoLift: "无效已淘汰",
     verdictScaling: "送达显著优于留空，正在自动放量。",
     verdictObserving: "样本积累中，维持探索。",
     verdictDecaying: "效果不佳，已自动压低应用概率。",
-    verdictPrunedHarmful: "存在跑偏风险，已自动淘汰至 0%。",
-    verdictPrunedNoLift: "充分评估后未见正向增益，已自动淘汰至 0%。",
     applyProbHeading: "贝叶斯应用概率",
     applyProbPriorToNow: "{prior}% 先验 → 当前 {now}",
-    prunedZero: "0%（已淘汰）",
     scaleMin: "5% 下界",
     scalePrior: "50% 先验",
     scaleMax: "95% 上界",
@@ -204,12 +183,10 @@ const copy = {
     jumpConversation: "对话位置",
     jumpArchive: "原始 JSON",
     evolutionTitle: "本弧专属演化轨迹",
-    evolutionDesc: "记录本条反射弧从诞生、试跑到晋升或淘汰的全部演化事件。",
+    evolutionDesc: "记录本条反射弧从习得、贝叶斯演化到自动退场的全部演化事件。",
     evolutionEmpty: "本条反射弧尚无演化日志记录。",
-    evLearned: "新学入试跑",
-    evPromoted: "自动晋升",
-    evPrunedNoLift: "无增益自动淘汰",
-    evPrunedHarmful: "有害自动淘汰",
+    evLearned: "自动习得",
+    evRetired: "自动退场",
     evRejected: "离线门禁拦截",
   },
 } as const
@@ -328,10 +305,8 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
   const rule = data.rule
   const bRow = data.bayesian_rule ?? null
   const bSnap = rule.bayesian ?? null
-  const stage: RuleStage = bRow?.stage ?? rule.stage ?? "active"
-  const isPruned = stage === "pruned"
   const effectiveness = classifyRuleEffectiveness(rule, bRow)
-  const applyProb = isPruned ? 0 : (bRow?.apply_prob ?? rule.apply_prob ?? 0.5)
+  const applyProb = bRow?.apply_prob ?? rule.apply_prob ?? 0.5
   const priorApplyProb = bRow?.prior_apply_prob ?? 0.5
   const pBetter = bRow?.p_better ?? rule.p_better ?? 0.5
   const pDerail = bRow?.p_derail_t_gt_c ?? null
@@ -350,14 +325,8 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
   const derailRateC = bRow?.derail_rate_c ?? (bSnap && bSnap.n_c > 0 ? bSnap.derailed_sum_c / bSnap.n_c : null)
   const pendingCooldown = bRow?.window_pending_cooldown ?? bSnap?.pending_cooldown_n ?? 0
   const unobservableN = bRow?.unobservable_n ?? bSnap?.unobservable_n ?? 0
-  const prunedReason = bRow?.pruned_reason ?? rule.pruned_reason ?? null
   const sankeyFlow = bRow?.sankey ?? EMPTY_SANKEY
   const promptChars = Array.from(rule.prompt).length
-
-  const stageBadge =
-    stage === "candidate" ? <Badge variant="secondary">{t.stageCandidate}</Badge>
-      : stage === "pruned" ? <Badge variant="outline">{t.stagePruned}</Badge>
-        : <Badge>{t.stageActive}</Badge>
 
   const effectivenessMeta: Record<EffectivenessKind, { badge: React.ReactNode; conclusion: string; bannerClass: string }> = {
     effective_scaling: {
@@ -375,16 +344,6 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
       conclusion: t.verdictDecaying,
       bannerClass: "border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200",
     },
-    pruned_harmful: {
-      badge: <Badge variant="destructive">{t.effBadgePrunedHarmful}</Badge>,
-      conclusion: t.verdictPrunedHarmful,
-      bannerClass: "border-destructive/40 bg-destructive/10 text-destructive",
-    },
-    pruned_no_lift: {
-      badge: <Badge variant="secondary">{t.effBadgePrunedNoLift}</Badge>,
-      conclusion: t.verdictPrunedNoLift,
-      bannerClass: "border-border bg-muted/40 text-muted-foreground",
-    },
   }
   const effInfo = effectivenessMeta[effectiveness]
 
@@ -395,10 +354,10 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
   }
 
   const evolutionBadge = (kind: string) => {
-    if (kind === "promoted_active") return <Badge>{t.evPromoted}</Badge>
-    if (kind === "learned_candidate") return <Badge variant="secondary">{t.evLearned}</Badge>
-    if (kind === "pruned_harmful") return <Badge variant="destructive">{t.evPrunedHarmful}</Badge>
-    if (kind === "pruned_no_lift") return <Badge variant="secondary">{t.evPrunedNoLift}</Badge>
+    if (kind === "learned" || kind === "learned_candidate") return <Badge variant="secondary">{t.evLearned}</Badge>
+    if (kind === "retired" || kind === "pruned_harmful" || kind === "pruned_no_lift") {
+      return <Badge variant="destructive">{t.evRetired}</Badge>
+    }
     return <Badge variant="outline">{t.evRejected}</Badge>
   }
 
@@ -428,7 +387,6 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-mono text-lg font-semibold text-foreground">{rule.id}</h2>
-              {stageBadge}
               <Badge variant="outline">{rule.origin === "learned" ? t.originLearned : t.originBuiltin}</Badge>
               {effInfo.badge}
             </div>
@@ -443,12 +401,6 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
             </div>
           </div>
 
-          {isPruned && prunedReason && (
-            <Alert variant="destructive">
-              <AlertTitle>{t.prunedBannerTitle}</AlertTitle>
-              <AlertDescription className="break-words">{prunedReason}</AlertDescription>
-            </Alert>
-          )}
         </CardContent>
       </Card>
 
@@ -467,11 +419,9 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <span className="text-xs font-medium text-muted-foreground">{t.applyProbHeading}</span>
                 <span className="font-mono text-base font-semibold tabular-nums">
-                  {isPruned
-                    ? t.prunedZero
-                    : t.applyProbPriorToNow
-                        .replace("{prior}", String(Math.round(priorApplyProb * 100)))
-                        .replace("{now}", fmtPct(applyProb))}
+                  {t.applyProbPriorToNow
+                    .replace("{prior}", String(Math.round(priorApplyProb * 100)))
+                    .replace("{now}", fmtPct(applyProb))}
                 </span>
               </div>
               <div className="relative h-3 w-full overflow-hidden rounded-full bg-muted">
@@ -479,10 +429,9 @@ export function ReflexRuleDetail({ ruleId, language, sessionId, request }: Props
                 <div aria-hidden="true" className="absolute inset-y-0 w-px bg-foreground/40" style={{ left: "50%" }} />
                 <div
                   className={
-                    isPruned ? "h-full bg-destructive"
-                      : applyProb >= 0.65 ? "h-full bg-emerald-500"
-                        : applyProb <= 0.35 ? "h-full bg-amber-500"
-                          : "h-full bg-foreground/80"
+                    applyProb >= 0.65 ? "h-full bg-emerald-500"
+                      : applyProb <= 0.35 ? "h-full bg-amber-500"
+                        : "h-full bg-foreground/80"
                   }
                   style={{ width: `${barWidth}%` }}
                 />

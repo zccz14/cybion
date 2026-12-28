@@ -28,7 +28,6 @@ pub(super) const AUTO_PRUNE_MIN_TOTAL_N: usize = 10;
 pub(super) const AUTO_PRUNE_NO_LIFT_P_BETTER: f64 = 0.05;
 pub(super) const AUTO_PRUNE_DERAIL_MEAN_DIFF: f64 = 0.10;
 pub(super) const AUTO_PRUNE_DERAIL_PROB: f64 = 0.90;
-pub(super) const PROMOTE_CANDIDATE_P_BETTER: f64 = 0.85;
 
 fn default_prior_alpha() -> f64 {
     PRIOR_ALPHA
@@ -75,10 +74,7 @@ pub(super) enum AutoPruneReason {
 
 impl AutoPruneReason {
     pub(super) fn evolution_kind(&self) -> &'static str {
-        match self {
-            Self::HarmfulDerail { .. } => "pruned_harmful",
-            Self::NoLift { .. } => "pruned_no_lift",
-        }
+        "retired"
     }
 
     pub(super) fn summary(&self) -> String {
@@ -414,14 +410,6 @@ impl BayesianRuleState {
             });
         }
         None
-    }
-
-    pub(super) fn should_promote_candidate(&self) -> bool {
-        self.n_t >= AUTO_PRUNE_MIN_ARM_N
-            && self.n_c >= AUTO_PRUNE_MIN_ARM_N
-            && self.n_t.saturating_add(self.n_c) >= AUTO_PRUNE_MIN_TOTAL_N
-            && self.p_better() >= PROMOTE_CANDIDATE_P_BETTER
-            && self.check_auto_prune().is_none()
     }
 }
 

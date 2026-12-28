@@ -18,9 +18,9 @@
 use super::reflex_bayesian::{BayesianObservation, PRIOR_APPLY_PROB};
 use super::reflex_runtime::{FEEDBACK_TYPE, resolve_root_thread_id};
 use super::reflex_store::{
-    EvolutionEvent, ManagedReflexRule, RuleOrigin, RuleStage, UserReflexStore,
-    append_evolution_events_in_tx, ensure_user_reflex_initialized, run_in_tx,
-    upsert_managed_rule_in_tx,
+    EvolutionEvent, ManagedReflexRule, RetiredReflexRule, RuleOrigin, UserReflexStore,
+    append_evolution_events_in_tx, delete_managed_rule_in_tx, ensure_user_reflex_initialized,
+    insert_retired_rule_in_tx, run_in_tx, upsert_managed_rule_in_tx,
 };
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -201,8 +201,7 @@ pub(super) struct EvalBatchSummary {
     pub(super) decision_calls: usize,
     pub(super) pending_cooldown: usize,
     pub(super) deferred_retry: usize,
-    pub(super) promoted: usize,
-    pub(super) pruned: usize,
+    pub(super) retired: usize,
     pub(super) next_cooldown_due_at: Option<i64>,
     pub(super) ledger_dirty: bool,
     pub(super) store_dirty: bool,
@@ -268,7 +267,6 @@ impl BayesianSankeyFlow {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct BayesianRuleAuditRow {
     pub(super) rule_id: String,
-    pub(super) stage: RuleStage,
     pub(super) origin: RuleOrigin,
     pub(super) apply_prob: f64,
     pub(super) prior_apply_prob: f64,
@@ -295,8 +293,6 @@ pub(super) struct BayesianRuleAuditRow {
     pub(super) stuck_sum: f64,
     pub(super) derailed_sum: f64,
     pub(super) unobservable_n: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) pruned_reason: Option<String>,
     pub(super) sankey: BayesianSankeyFlow,
 }
 
@@ -389,9 +385,8 @@ pub(super) fn load_user_eval_ledger_from_db(
     connection: &Connection,
     data_dir: &Path,
     user_id: &str,
-    default_shadow_rate: f64,
 ) -> Result<UserReflexEvalLedger, ApiError> {
-    ensure_user_reflex_initialized(connection, data_dir, user_id, default_shadow_rate)?;
+    ensure_user_reflex_initialized(connection, data_dir, user_id)?;
     let mut stmt = connection.prepare(
         "SELECT root_thread_id, rule_id, hint_id, thread_id, status, shadow_scope,
                 apply_prob, exposure_created_at, evaluated_at, outcome,
@@ -1471,9 +1466,9 @@ pub(super) async fn evaluate_cooled_exposures_once(
 pub(super) struct CommittedEvalUpdate {
     pub(super) entry: EvalLedgerEntry,
     pub(super) updated_rule: Option<(usize, ManagedReflexRule)>,
+    pub(super) retired_rule: Option<RetiredReflexRule>,
     pub(super) evolution_events: Vec<EvolutionEvent>,
-    pub(super) promoted: usize,
-    pub(super) pruned: usize,
+    pub(super) retired: usize,
     pub(super) store_dirty: bool,
 }
 
@@ -1481,14 +1476,12 @@ fn compute_bayesian_rule_transition(
     managed: &mut ManagedReflexRule,
     entry: &EvalLedgerEntry,
     now_ts: i64,
-) -> (bool, Vec<EvolutionEvent>, usize, usize) {
+) -> (bool, Option<RetiredReflexRule>, Vec<EvolutionEvent>) {
     let mut evolution_events = Vec::new();
-    let mut promoted = 0usize;
-    let mut pruned = 0usize;
 
     if entry.outcome == EvalOutcomeLabel::Unobservable {
         managed.bayesian.record_unobservable();
-        return (false, evolution_events, promoted, pruned);
+        return (false, None, evolution_events);
     }
     let is_treatment = entry.status == "delivered";
     managed.bayesian.record_observable(BayesianObservation {
@@ -1502,47 +1495,31 @@ fn compute_bayesian_rule_transition(
     });
     managed.updated_at = now_ts;
 
-    if managed.stage != RuleStage::Pruned {
-        if let Some(prune_reason) = managed.bayesian.check_auto_prune() {
-            let text = prune_reason.summary();
-            managed.stage = RuleStage::Pruned;
-            managed.shadow_rate = 1.0;
-            managed.pruned_reason = Some(text.clone());
-            evolution_events.push(EvolutionEvent {
-                timestamp: now_ts,
-                kind: prune_reason.evolution_kind().to_owned(),
-                rule_id: managed.rule.id.clone(),
-                summary: text,
-            });
-            pruned += 1;
-        } else if managed.stage == RuleStage::Candidate
-            && managed.bayesian.should_promote_candidate()
-        {
-            managed.stage = RuleStage::Active;
-            let text = format!(
-                "Bayesian promoted active (roots={}/{}, P(T>C)={:.1}%, apply_prob={:.1}%)",
-                managed.bayesian.n_t,
-                managed.bayesian.n_c,
-                managed.bayesian.p_better() * 100.0,
-                managed.bayesian.apply_prob() * 100.0
-            );
-            evolution_events.push(EvolutionEvent {
-                timestamp: now_ts,
-                kind: "promoted_active".to_owned(),
-                rule_id: managed.rule.id.clone(),
-                summary: text,
-            });
-            promoted += 1;
-        }
+    if let Some(prune_reason) = managed.bayesian.check_auto_prune() {
+        let text = prune_reason.summary();
+        let retired = RetiredReflexRule {
+            rule_id: managed.rule.id.clone(),
+            source_cluster_id: managed.source_cluster_id.clone(),
+            retired_at: now_ts,
+            reason: text.clone(),
+        };
+        evolution_events.push(EvolutionEvent {
+            timestamp: now_ts,
+            kind: prune_reason.evolution_kind().to_owned(),
+            rule_id: managed.rule.id.clone(),
+            summary: text,
+        });
+        return (true, Some(retired), evolution_events);
     }
 
-    (true, evolution_events, promoted, pruned)
+    (true, None, evolution_events)
 }
 
 /// Atomically commits ONE frozen evaluation ledger row AND the matching rule's
-/// updated Bayesian posterior + evolution log inside a single SQLite
-/// transaction. If `(root_thread_id, rule_id)` already exists in
-/// `reflex_eval_ledger`, neither table is modified and `Ok(None)` is returned.
+/// updated Bayesian posterior (or retirement + tombstone record) + evolution log
+/// inside a single SQLite transaction. If `(root_thread_id, rule_id)` already
+/// exists in `reflex_eval_ledger`, neither table is modified and `Ok(None)` is
+/// returned.
 pub(super) fn commit_eval_rule_in_db(
     connection: &Connection,
     rule_slot: Option<(usize, ManagedReflexRule)>,
@@ -1563,27 +1540,34 @@ pub(super) fn commit_eval_rule_in_db(
         }
 
         let mut updated_rule = None;
+        let mut retired_rule = None;
         let mut evolution_events = Vec::new();
-        let mut promoted = 0usize;
-        let mut pruned = 0usize;
+        let mut retired_count = 0usize;
         let mut store_dirty = false;
 
         if let Some((sort_idx, mut managed)) = rule_slot {
-            let (applied, evs, p, pr) =
+            let (applied, retired_opt, evs) =
                 compute_bayesian_rule_transition(&mut managed, &entry, now_ts);
             entry.applied_to_bayesian = applied;
             evolution_events = evs;
-            promoted = p;
-            pruned = pr;
             store_dirty = true;
-            updated_rule = Some((sort_idx, managed));
+            if let Some(retired) = retired_opt {
+                retired_rule = Some(retired);
+                retired_count = 1;
+            } else {
+                updated_rule = Some((sort_idx, managed));
+            }
         }
 
         if !insert_eval_ledger_entry_in_tx(tx, &entry)? {
             return Ok(None);
         }
 
-        if let Some((sort_idx, ref managed)) = updated_rule {
+        if let Some(ref retired) = retired_rule {
+            delete_managed_rule_in_tx(tx, &retired.rule_id)?;
+            insert_retired_rule_in_tx(tx, retired)?;
+            append_evolution_events_in_tx(tx, &evolution_events)?;
+        } else if let Some((sort_idx, ref managed)) = updated_rule {
             upsert_managed_rule_in_tx(tx, managed, i64::try_from(sort_idx).unwrap_or(0))?;
             append_evolution_events_in_tx(tx, &evolution_events)?;
         }
@@ -1591,9 +1575,9 @@ pub(super) fn commit_eval_rule_in_db(
         Ok(Some(CommittedEvalUpdate {
             entry,
             updated_rule,
+            retired_rule,
             evolution_events,
-            promoted,
-            pruned,
+            retired: retired_count,
             store_dirty,
         }))
     })
@@ -1605,7 +1589,16 @@ fn apply_committed_eval_to_memory(
     commit: CommittedEvalUpdate,
     summary: &mut EvalBatchSummary,
 ) {
-    if let Some((_idx, updated)) = commit.updated_rule
+    if let Some(retired) = commit.retired_rule {
+        store.rules.retain(|r| r.rule.id != retired.rule_id);
+        if !store
+            .retired_rules
+            .iter()
+            .any(|r| r.rule_id == retired.rule_id)
+        {
+            store.retired_rules.push(retired);
+        }
+    } else if let Some((_idx, updated)) = commit.updated_rule
         && let Some(slot) = store
             .rules
             .iter_mut()
@@ -1619,8 +1612,7 @@ fn apply_committed_eval_to_memory(
     if commit.store_dirty {
         summary.store_dirty = true;
     }
-    summary.promoted += commit.promoted;
-    summary.pruned += commit.pruned;
+    summary.retired += commit.retired;
     if ledger.insert_frozen(commit.entry) {
         summary.ledger_dirty = true;
         summary.evaluated_new += 1;
@@ -1730,7 +1722,6 @@ pub(super) fn build_bayesian_audit_summary(
         let apply_prob = managed.effective_apply_prob();
         rules.push(BayesianRuleAuditRow {
             rule_id: managed.rule.id.clone(),
-            stage: managed.stage,
             origin: managed.origin,
             apply_prob,
             prior_apply_prob: PRIOR_APPLY_PROB,
@@ -1757,7 +1748,6 @@ pub(super) fn build_bayesian_audit_summary(
             stuck_sum: managed.bayesian.stuck_sum(),
             derailed_sum: managed.bayesian.derailed_sum(),
             unobservable_n: managed.bayesian.unobservable_n,
-            pruned_reason: managed.pruned_reason.clone(),
             sankey: flow,
         });
     }
