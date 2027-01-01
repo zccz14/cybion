@@ -99,7 +99,8 @@ request surface stays identical; changing it is changing the cache key.
 
 Only the final validated Markdown is appended as a `checkpoint` record. The
 source records and every ordinary Responses output remain available through
-the history API and their original record indices.
+the history API, the built-in `read_history_record` tool, and their original
+record indices.
 
 ## Language
 

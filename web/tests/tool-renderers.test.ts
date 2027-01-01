@@ -24,6 +24,7 @@ const samples: Record<string, unknown> = {
   create_thread_token: { type: "function_call", name: "create_thread_token", arguments: "{}" },
   block_thread: { type: "function_call", name: "block_thread", arguments: "{}" },
   compact_context: { type: "function_call", name: "compact_context", arguments: "{}" },
+  read_history_record: { type: "function_call", name: "read_history_record", arguments: '{"record_id":42}' },
   create_thread: { type: "function_call", name: "create_thread", arguments: '{"task":"read three filings","budget_usd":0.5}' },
   list_thread_tree: { type: "function_call", name: "list_thread_tree", arguments: "{}" },
   wait_for_thread: { type: "function_call", name: "wait_for_thread", arguments: '{"thread_ids":["0190a2e4-0000-7000-8000-000000000000"]}' },

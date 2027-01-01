@@ -209,3 +209,40 @@ async fn recovery_reads_each_running_threads_own_latest_input() {
         "recovery would replay B with the wrong record"
     );
 }
+
+/// HYPOTHESIS 5: read_history_record lets an ordinary Thread read another Thread's record by #id.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_history_record_cannot_read_another_threads_record() {
+    let (_root, state) = test_state();
+    let user = user_for_subject(&state, "isolation-history-tool").unwrap();
+    let a = new_thread(&state, &user, "alpha").await;
+    let b = new_thread(&state, &user, "beta").await;
+    let a_turn = thread_input(&state, &user, &a.id, "ALPHA-SECRET").await;
+    let b_turn = thread_input(&state, &user, &b.id, "BETA-OWN").await;
+
+    let own = controller_tool_output(
+        &state,
+        &user,
+        &b.id,
+        "read_history_record",
+        &json!({ "record_id": b_turn }).to_string(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(own["id"], b_turn);
+    assert_eq!(own["thread_id"], b.id);
+    assert!(own["payload"].as_str().unwrap().contains("BETA-OWN"));
+
+    let foreign = controller_tool_output(
+        &state,
+        &user,
+        &b.id,
+        "read_history_record",
+        &json!({ "record_id": a_turn }).to_string(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND);
+}

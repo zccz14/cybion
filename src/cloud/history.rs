@@ -1,9 +1,9 @@
-use super::{ApiError, AppState, Caller, user_db};
+use super::{ApiError, AppState, Caller, User, user_db};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
 };
-use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
 const COLUMNS: [&str; 5] = ["id", "thread_id", "kind", "payload", "created_at"];
@@ -21,6 +21,12 @@ pub(super) struct HistoryQuery {
     created_from: Option<i64>,
     created_to: Option<i64>,
     q: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadHistoryRecordArguments {
+    record_id: i64,
 }
 
 #[derive(Serialize)]
@@ -74,6 +80,35 @@ pub(super) async fn read(
     .map(Json)
 }
 
+pub(super) async fn read_tool_output(
+    state: &AppState,
+    user: &User,
+    thread_id: &str,
+    input: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let arguments: ReadHistoryRecordArguments = serde_json::from_str(input).map_err(|error| {
+        ApiError::bad_request(format!(
+            "read_history_record arguments are invalid: {error}"
+        ))
+    })?;
+    if arguments.record_id < 1 {
+        return Err(ApiError::bad_request(
+            "record_id must be a positive integer",
+        ));
+    }
+    let caller = thread_id.to_owned();
+    let record_id = arguments.record_id;
+    user_db(state, user, true, move |connection| {
+        let record = if super::subthreads::has_workspace_control(connection, &caller)? {
+            load_record(connection, record_id)?
+        } else {
+            load_thread_record(connection, &caller, record_id)?
+        };
+        serde_json::to_value(record).map_err(ApiError::internal)
+    })
+    .await
+}
+
 fn raw_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHistoryRecord> {
     Ok(RawHistoryRecord {
         id: row.get(0)?,
@@ -90,6 +125,22 @@ fn load_record(connection: &Connection, id: i64) -> Result<RawHistoryRecord, Api
             "SELECT id,thread_id,kind,payload,created_at
          FROM history_records WHERE id=?",
             [id],
+            raw_record,
+        )
+        .optional()?
+        .ok_or_else(|| ApiError::not_found("history record not found"))
+}
+
+fn load_thread_record(
+    connection: &Connection,
+    thread_id: &str,
+    id: i64,
+) -> Result<RawHistoryRecord, ApiError> {
+    connection
+        .query_row(
+            "SELECT id,thread_id,kind,payload,created_at
+         FROM history_records WHERE id=? AND thread_id=?",
+            params![id, thread_id],
             raw_record,
         )
         .optional()?
@@ -505,5 +556,119 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn read_tool_returns_complete_record_and_enforces_thread_and_user_isolation() {
+        let (_root, state) = test_state();
+        let owner = cloud::user_for_subject(&state, "history-tool-owner").unwrap();
+        let stranger = cloud::user_for_subject(&state, "history-tool-stranger").unwrap();
+        let thread_a = create_test_thread(&state, &owner).await;
+        let thread_b = create_test_thread(&state, &owner).await;
+        let workspace_thread = create_test_thread(&state, &owner).await;
+        let stranger_workspace = create_test_thread(&state, &stranger).await;
+
+        let large_payload = format!("{{\"raw\":\"{}\"\nnot-json-tail}}", "数据🧪".repeat(200));
+        let (record_a, record_b) = user_db(&state, &owner, false, {
+            let a = thread_a.id.clone();
+            let b = thread_b.id.clone();
+            let wc = workspace_thread.id.clone();
+            let payload_a = large_payload.clone();
+            move |connection| {
+                connection.execute(
+                    "UPDATE threads SET workspace_control=1 WHERE id=?",
+                    [&wc],
+                )?;
+                connection.execute(
+                    "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?,'tool_output',?,456)",
+                    params![a, payload_a],
+                )?;
+                let id_a = connection.last_insert_rowid();
+                connection.execute(
+                    "INSERT INTO history_records(thread_id,kind,payload,created_at) VALUES(?,'activity','secret-from-b',789)",
+                    [b],
+                )?;
+                let id_b = connection.last_insert_rowid();
+                Ok((id_a, id_b))
+            }
+        })
+        .await
+        .unwrap();
+
+        user_db(&state, &stranger, false, {
+            let wc = stranger_workspace.id.clone();
+            move |connection| {
+                connection.execute("UPDATE threads SET workspace_control=1 WHERE id=?", [&wc])?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        // Ordinary Thread reads its own full, untruncated record verbatim.
+        let own = read_tool_output(
+            &state,
+            &owner,
+            &thread_a.id,
+            &json!({"record_id": record_a}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(own["id"], record_a);
+        assert_eq!(own["thread_id"], thread_a.id);
+        assert_eq!(own["kind"], "tool_output");
+        assert_eq!(own["payload"], large_payload);
+        assert_eq!(own["created_at"], 456);
+
+        // Ordinary Thread cannot read another Thread's record.
+        let cross_thread = read_tool_output(
+            &state,
+            &owner,
+            &thread_a.id,
+            &json!({"record_id": record_b}).to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cross_thread.status, StatusCode::NOT_FOUND);
+
+        // Workspace-control Thread can read any Thread's record in the same account.
+        let cross_wc = read_tool_output(
+            &state,
+            &owner,
+            &workspace_thread.id,
+            &json!({"record_id": record_b}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_wc["id"], record_b);
+        assert_eq!(cross_wc["thread_id"], thread_b.id);
+        assert_eq!(cross_wc["kind"], "activity");
+        assert_eq!(cross_wc["payload"], "secret-from-b");
+        assert_eq!(cross_wc["created_at"], 789);
+
+        // Another user's workspace-control Thread still cannot read owner's database.
+        let cross_user = read_tool_output(
+            &state,
+            &stranger,
+            &stranger_workspace.id,
+            &json!({"record_id": record_a}).to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cross_user.status, StatusCode::NOT_FOUND);
+
+        // Invalid arguments are rejected with 400 Bad Request.
+        for bad in [
+            "{}",
+            r#"{"record_id":0}"#,
+            r#"{"record_id":-5}"#,
+            r#"{"record_id":"1"}"#,
+            r#"{"record_id":1,"extra":true}"#,
+        ] {
+            let err = read_tool_output(&state, &owner, &thread_a.id, bad)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "input: {bad}");
+        }
     }
 }

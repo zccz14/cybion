@@ -211,6 +211,15 @@ existing payloads.
 Both endpoints resolve the database from the authenticated identity. A thread
 filter or record ID cannot select another user's database.
 
+Threads can also read a single complete `history_records` row directly via the
+built-in `read_history_record` Controller tool by passing its positive integer
+`record_id` (`#id`). It returns the same five raw columns (`id`, `thread_id`,
+`kind`, `payload`, `created_at`) verbatim without truncating `payload` or
+expanding object references. An ordinary Thread may only read records belonging
+to itself (other Threads' IDs return not found); a Thread with
+`workspace_control` enabled may read any record in the authenticated user's
+database.
+
 ## Shared conversation projection
 
 [Shared Threads](../guides/thread-sharing.md) reuse these history windows through a separate

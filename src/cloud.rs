@@ -13304,6 +13304,7 @@ async fn controller_tool_output(
         "add_notes" => notes::add_tool_output(state, user, thread_id, input).await,
         "cross_out_notes" => notes::cross_out_tool_output(state, user, thread_id, input).await,
         "block_thread" => blocked::tool_output(state, user, thread_id, input).await,
+        "read_history_record" => history::read_tool_output(state, user, thread_id, input).await,
         "create_thread_token" => {
             thread_tokens::tool_output(state, &user.id, thread_id, input).await
         }
@@ -16648,7 +16649,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(before["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(before["tools"].as_array().unwrap().len(), 24);
         connection.execute(
             "UPDATE workers SET status='offline',last_seen_at=NULL,resource_json='changed runtime data'", [],
         ).unwrap();
@@ -17230,7 +17231,7 @@ mod tests {
     #[test]
     fn responses_tools_follow_controller_worker_and_thread_switches() {
         let tools = responses_tools(false, true, true, true, false);
-        assert_eq!(tools.as_array().unwrap().len(), 21);
+        assert_eq!(tools.as_array().unwrap().len(), 22);
         assert_eq!(tools[0]["name"], "list_manuals");
         assert_eq!(tools[1]["name"], "cybion_list_workers");
         assert_eq!(tools[2]["name"], "load_manual");
@@ -17255,24 +17256,26 @@ mod tests {
         assert_eq!(tools[12]["parameters"]["required"], json!(null));
         assert_eq!(tools[13]["name"], "compact_context");
         assert_eq!(tools[13]["parameters"]["properties"], json!({}));
-        assert_eq!(tools[14]["name"], "create_thread");
-        assert_eq!(tools[14]["parameters"]["required"], json!(["task"]));
-        assert_eq!(tools[15]["name"], "cybion_list_thread_presets");
-        assert_eq!(tools[16]["name"], "list_thread_tree");
-        assert_eq!(tools[17]["name"], "wait_for_thread");
-        assert_eq!(tools[18]["name"], "control_thread");
-        assert_eq!(tools[19], TOOL_CATALOG["native"]["normai_web_search"]);
-        assert_eq!(tools[20], TOOL_CATALOG["native"]["normai_image_generation"]);
+        assert_eq!(tools[14]["name"], "read_history_record");
+        assert_eq!(tools[14]["parameters"]["required"], json!(["record_id"]));
+        assert_eq!(tools[15]["name"], "create_thread");
+        assert_eq!(tools[15]["parameters"]["required"], json!(["task"]));
+        assert_eq!(tools[16]["name"], "cybion_list_thread_presets");
+        assert_eq!(tools[17]["name"], "list_thread_tree");
+        assert_eq!(tools[18]["name"], "wait_for_thread");
+        assert_eq!(tools[19]["name"], "control_thread");
+        assert_eq!(tools[20], TOOL_CATALOG["native"]["normai_web_search"]);
+        assert_eq!(tools[21], TOOL_CATALOG["native"]["normai_image_generation"]);
         let worker_and_native = responses_tools(true, true, true, true, false);
-        assert_eq!(worker_and_native.as_array().unwrap().len(), 23);
-        assert_eq!(worker_and_native[19]["name"], "bash");
-        assert_eq!(worker_and_native[20]["name"], "view_image");
-        assert_eq!(worker_and_native[21]["name"], "normai_web_search");
-        assert_eq!(worker_and_native[22]["name"], "normai_image_generation");
+        assert_eq!(worker_and_native.as_array().unwrap().len(), 24);
+        assert_eq!(worker_and_native[20]["name"], "bash");
+        assert_eq!(worker_and_native[21]["name"], "view_image");
+        assert_eq!(worker_and_native[22]["name"], "normai_web_search");
+        assert_eq!(worker_and_native[23]["name"], "normai_image_generation");
         let web_search_only = responses_tools(false, true, true, false, false);
-        assert_eq!(web_search_only.as_array().unwrap().len(), 20);
+        assert_eq!(web_search_only.as_array().unwrap().len(), 21);
         assert_eq!(
-            web_search_only[19],
+            web_search_only[20],
             TOOL_CATALOG["native"]["normai_web_search"]
         );
         let context_only = responses_tools(false, true, false, false, false);
@@ -17298,6 +17301,7 @@ mod tests {
                 "create_thread_token",
                 "block_thread",
                 "compact_context",
+                "read_history_record",
                 "create_thread",
                 "cybion_list_thread_presets",
                 "list_thread_tree",
@@ -17342,6 +17346,7 @@ mod tests {
                 "create_thread_token",
                 "block_thread",
                 "compact_context",
+                "read_history_record",
                 "create_thread",
                 "cybion_list_thread_presets",
                 "list_thread_tree",
@@ -17622,7 +17627,7 @@ mod tests {
         assert_eq!(request["store"], false);
         assert_eq!(request["input"], json!([{"role":"user","content":"hello"}]));
         let tools = request["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         assert_eq!(tools[0], TOOL_CATALOG["kernel"][0]);
         assert_eq!(tools[1], TOOL_CATALOG["kernel"][1]);
         assert_eq!(tools[2], TOOL_CATALOG["kernel"][2]);
@@ -17635,14 +17640,15 @@ mod tests {
         assert_eq!(tools[11], TOOL_CATALOG["thread"][0]);
         assert_eq!(tools[12], TOOL_CATALOG["thread"][1]);
         assert_eq!(tools[13], TOOL_CATALOG["thread"][2]);
-        assert_eq!(tools[14]["name"], "create_thread");
-        assert_eq!(tools[14]["parameters"]["required"], json!(["task"]));
-        assert_eq!(tools[15]["name"], "cybion_list_thread_presets");
-        assert_eq!(tools[16]["name"], "list_thread_tree");
-        assert_eq!(tools[17]["name"], "wait_for_thread");
-        assert_eq!(tools[18]["name"], "control_thread");
-        assert_eq!(tools[19], TOOL_CATALOG["native"]["normai_web_search"]);
-        assert_eq!(tools[20], TOOL_CATALOG["native"]["normai_image_generation"]);
+        assert_eq!(tools[14], TOOL_CATALOG["thread"][3]);
+        assert_eq!(tools[15]["name"], "create_thread");
+        assert_eq!(tools[15]["parameters"]["required"], json!(["task"]));
+        assert_eq!(tools[16]["name"], "cybion_list_thread_presets");
+        assert_eq!(tools[17]["name"], "list_thread_tree");
+        assert_eq!(tools[18]["name"], "wait_for_thread");
+        assert_eq!(tools[19]["name"], "control_thread");
+        assert_eq!(tools[20], TOOL_CATALOG["native"]["normai_web_search"]);
+        assert_eq!(tools[21], TOOL_CATALOG["native"]["normai_image_generation"]);
         assert_eq!(request["tool_choice"], "auto");
         let audit = user_db(&state, &user, false, |connection| {
             connection.query_row(
