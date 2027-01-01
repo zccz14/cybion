@@ -125,12 +125,55 @@ export function recordInFlight(record: { kind: string; payload: unknown }, inFli
 export type ThreadHistoryWindow = {
   records: HistoryRecord[]
   hasOlder: boolean
+  /** Record id this older page was fetched strictly before (`?before=<id>`). */
+  beforeId?: number
 }
 
-// INVARIANT: olderPages stays ordered oldest first, so flattening it before the live window
-// keeps every loaded record in ascending record order.
+// INVARIANT: a Thread's transcript must be one contiguous suffix of its append-only history.
+// Host-managed older pages can outlive a garbage-collected live tail window; walking back
+// from the live window's oldest record drops any stale/disjoint pages instead of stitching
+// them across a missing middle gap.
+export function contiguousOlderPages(
+  pages: readonly ThreadHistoryWindow[],
+  window: ThreadHistoryWindow | undefined,
+): ThreadHistoryWindow[] {
+  if (!window) return []
+  let cursor = oldestRecordId(window.records)
+  const accepted: ThreadHistoryWindow[] = []
+  for (let index = pages.length - 1; index >= 0; index -= 1) {
+    const page = pages[index]
+    if (cursor === null) break
+    if (page.beforeId !== undefined && page.beforeId !== cursor) break
+    if (page.records.length > 0 && newestRecordId(page.records) >= cursor) break
+    accepted.push(page)
+    if (page.records.length > 0) cursor = oldestRecordId(page.records)
+  }
+  accepted.reverse()
+  return accepted
+}
+
+// INVARIANT: olderPages stays ordered oldest first, so flattening only the pages contiguous
+// with the live window keeps every loaded record in ascending order with no silent gaps.
 export function loadedThreadRecords(pages: readonly ThreadHistoryWindow[], window: ThreadHistoryWindow | undefined) {
-  return [...pages.flatMap((page) => page.records), ...(window?.records ?? [])]
+  if (!window) return []
+  return [...contiguousOlderPages(pages, window).flatMap((page) => page.records), ...window.records]
+}
+
+// Prepend a page fetched with `?before=<before>` onto the live window only while `before`
+// still matches the window's oldest record, preventing both gaps and duplicate records when
+// concurrent loads or cache reloads settle out of order.
+export function prependHistoryPage(
+  current: ThreadHistoryWindow | undefined,
+  before: number,
+  page: ThreadHistoryWindow,
+): ThreadHistoryWindow | undefined {
+  if (!current) return current
+  if (oldestRecordId(current.records) !== before) return current
+  const earlier = page.records.filter((record) => record.id < before)
+  return {
+    records: [...earlier, ...current.records],
+    hasOlder: page.hasOlder,
+  }
 }
 
 export function newestRecordId(records: readonly HistoryRecord[]) {
@@ -145,14 +188,23 @@ export function oldestRecordId(records: readonly HistoryRecord[]) {
 
 // INVARIANT: thread history is append-only, so incremental polling can ask the server for
 // records newer than the newest loaded one instead of reloading the whole thread. The first
-// load asks for the tail window that starts at the most recent user input.
+// load asks for the tail window that starts at the most recent user input. Reading the latest
+// cached window again after the network round trip ensures a concurrent load-earlier prepend
+// is never overwritten by an in-flight poll.
 export async function pollThreadHistory(
-  previous: ThreadHistoryWindow | undefined,
+  previous: ThreadHistoryWindow | undefined | (() => ThreadHistoryWindow | undefined),
   loadWindow: () => Promise<ThreadHistoryWindow>,
   fetchAfter: (after: number) => Promise<HistoryRecord[]>,
 ): Promise<ThreadHistoryWindow> {
-  if (!previous) return loadWindow()
-  return { ...previous, records: [...previous.records, ...await fetchAfter(newestRecordId(previous.records))] }
+  const read = () => (typeof previous === "function" ? previous() : previous)
+  const start = read()
+  if (!start) return loadWindow()
+  const fresh = await fetchAfter(newestRecordId(start.records))
+  const latest = (typeof previous === "function" ? read() : undefined) ?? start
+  const newest = newestRecordId(latest.records)
+  const unseen = fresh.filter((record) => record.id > newest)
+  if (unseen.length === 0) return latest
+  return { ...latest, records: [...latest.records, ...unseen] }
 }
 
 export function groupThreadHistory(records: readonly HistoryRecord[]): ThreadHistoryEntry[] {

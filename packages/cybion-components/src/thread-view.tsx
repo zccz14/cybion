@@ -26,7 +26,7 @@ import { useComposerFiles } from "./hooks/use-composer-files"
 import { useComposerImages } from "./hooks/use-composer-images"
 import { composeComposerInput, maxInputChars } from "./lib/composer-files"
 import { composerAction, handleChatInputKeyDown } from "./lib/chat-input"
-import { findThreadHistoryEntryKey, pollThreadHistory, oldestRecordId, recordInFlight, inFlightCallIds, loadedThreadRecords, type HistoryRecord, type ThreadHistoryWindow } from "./lib/thread-history"
+import { contiguousOlderPages, findThreadHistoryEntryKey, pollThreadHistory, prependHistoryPage, oldestRecordId, recordInFlight, inFlightCallIds, loadedThreadRecords, type HistoryRecord, type ThreadHistoryWindow } from "./lib/thread-history"
 import { fillCopy } from "./copy"
 import { latestAudioTranscripts } from "./lib/history-payload"
 import { pendingResponseRecords, type ThreadResponseView } from "./lib/thread-response"
@@ -140,11 +140,13 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   // The refusal is latched, not read from the last error: the cache it wipes takes that
   // error with it, and a refused Thread must keep saying so until the reader rechecks.
   const [denied, setDenied] = useState(false)
-  const cachedOlderPages = useQuery<ThreadHistoryWindow[]>({ queryKey: ["history-older", threadId, userId], initialData: [], enabled: false })
-  const olderPages = hostOlderPages ?? cachedOlderPages.data
-  const rememberOlderPage = (id: string, page: ThreadHistoryWindow) => {
-    if (onOlderPage) onOlderPage(id, page)
-    else client.setQueryData<ThreadHistoryWindow[]>(["history-older", id, userId], (pages) => [page, ...(pages ?? [])])
+  const historyKey = source ? [...source.scope, "history", threadId] : ["history", threadId, userId]
+  const rememberOlderPage = (id: string, before: number, page: ThreadHistoryWindow) => {
+    if (onOlderPage) {
+      onOlderPage(id, { ...page, beforeId: before })
+      return
+    }
+    client.setQueryData<ThreadHistoryWindow>(historyKey, (current) => prependHistoryPage(current, before, page))
   }
   // The list already holds this Thread's row — the server sends whole Threads, not summaries —
   // so the header and the composer render from it while the detail read is still in flight, and
@@ -177,14 +179,17 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
         `/api/threads/${encodeURIComponent(threadId)}/history/window${qs ? `?${qs}` : ""}`,
       ).then((page) => ({ records: page.records, hasOlder: page.has_older }))
     }
-  const historyKey = source ? [...source.scope, "history", threadId] : ["history", threadId, userId]
   const history = useQuery({
     queryKey: historyKey,
     queryFn: () => pollThreadHistory(
-      client.getQueryData<ThreadHistoryWindow>(historyKey),
+      () => client.getQueryData<ThreadHistoryWindow>(historyKey),
       () => fetchHistoryWindow(),
       source ? source.history : (after) => transport.request<HistoryRecord[]>(`/api/threads/${encodeURIComponent(threadId)}/history?after=${after}`),
     ),
+    // Keep an owned Thread's loaded window (including any older turns prepended into it)
+    // cached across switches for 30 minutes; when React Query evicts it, older turns and
+    // the live tail leave together so returning never stitches stale pages across a gap.
+    gcTime: source ? undefined : 30 * 60 * 1000,
     refetchInterval: thread.data?.status === "running" ? 1200 : 2500,
     // A source's transcript opens only after its own metadata read proved the reader may
     // see this Thread, so a refused link never asks for a transcript or a live preview.
@@ -198,20 +203,24 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
     refetchInterval: thread.data?.status === "running" ? 750 : false,
     enabled: Boolean(threadId) && !halted && (!source || thread.data !== undefined),
   })
-  const durableRecords = useMemo(() => loadedThreadRecords(olderPages, history.data), [olderPages, history.data])
+  const activeOlderPages = useMemo(
+    () => (hostOlderPages ? contiguousOlderPages(hostOlderPages, history.data) : []),
+    [hostOlderPages, history.data],
+  )
+  const durableRecords = useMemo(() => loadedThreadRecords(activeOlderPages, history.data), [activeOlderPages, history.data])
   const records = useMemo(() => [
     ...durableRecords,
     ...pendingResponseRecords(liveResponse.data, durableRecords, threadId),
   ], [durableRecords, liveResponse.data, threadId])
-  const hasOlder = olderPages[0]?.hasOlder ?? history.data?.hasOlder ?? false
+  const hasOlder = activeOlderPages[0]?.hasOlder ?? history.data?.hasOlder ?? false
   const loadEarlier = useMutation({
     mutationFn: async () => {
       const before = oldestRecordId(durableRecords)
       if (before === null) return null
-      return { threadId, page: await fetchHistoryWindow(before) }
+      return { threadId, before, page: await fetchHistoryWindow(before) }
     },
     onSuccess: (loaded) => {
-      if (loaded) rememberOlderPage(loaded.threadId, loaded.page)
+      if (loaded) rememberOlderPage(loaded.threadId, loaded.before, loaded.page)
     },
   })
   const rootRef = useRef<HTMLElement>(null)
@@ -227,11 +236,12 @@ function ThreadConversation({ threadId, className, onTitleChange, onThreadChange
   const loadTargetRecord = useMutation({
     mutationFn: async ({ before, record }: { before: number; record: number }) => ({
       threadId,
+      before,
       record,
       page: await fetchHistoryWindow(before, record),
     }),
     onSuccess: (loaded) => {
-      rememberOlderPage(loaded.threadId, loaded.page)
+      rememberOlderPage(loaded.threadId, loaded.before, loaded.page)
       if (!loaded.page.records.some((record) => record.id === loaded.record)) {
         setMissingFocusRecordId(loaded.record)
       }
