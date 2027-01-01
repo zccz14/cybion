@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { it as test } from "vitest"
-import { formatThreadProcessDuration, groupThreadHistory, groupThreadHistoryMinimal, inFlightCallIds, isControllerNotice, isRestartNotice, isRetryNotice, liveThreadProcessKey, loadedThreadRecords, newestRecordId, oldestRecordId, pollThreadHistory, recordInFlight, threadHistoryRecordKey, threadProcessDuration, type HistoryRecord } from "../src/lib/thread-history"
+import { contiguousOlderPages, formatThreadProcessDuration, groupThreadHistory, groupThreadHistoryMinimal, inFlightCallIds, isControllerNotice, isRestartNotice, isRetryNotice, liveThreadProcessKey, loadedThreadRecords, newestRecordId, oldestRecordId, pollThreadHistory, prependHistoryPage, recordInFlight, threadHistoryRecordKey, threadProcessDuration, type HistoryRecord, type ThreadHistoryWindow } from "../src/lib/thread-history"
 import { pendingResponseRecords, type ThreadResponseView } from "../src/lib/thread-response"
 
 function record(id: number, kind: HistoryRecord["kind"], payload: unknown = null, created_at = id, screenshot = false): HistoryRecord {
@@ -533,4 +533,65 @@ test("reflex_assignment activity folds into the process group in both normal and
   const minimal = groupThreadHistoryMinimal(records)
   assert.deepEqual(minimal.map((entry) => entry.type), ["message", "process", "message"])
   assert.deepEqual(minimal[1].type === "process" && minimal[1].records.map((item) => item.id), [2])
+})
+
+test("stale host older pages fetched before an earlier tail are dropped instead of leaving a middle gap", () => {
+  const stalePages: ThreadHistoryWindow[] = [
+    { records: [record(10, "input"), record(11, "response_output", { id: "msg_11", type: "message" })], hasOlder: true, beforeId: 20 },
+  ]
+  // Live history cache was evicted and reloaded on a newer turn starting at #500.
+  const newerTail: ThreadHistoryWindow = { records: [record(500, "input")], hasOlder: true }
+  assert.deepEqual(contiguousOlderPages(stalePages, newerTail), [])
+  assert.deepEqual(loadedThreadRecords(stalePages, newerTail).map((item) => item.id), [500])
+  // While live window is still loading, stale older pages are not rendered ahead of it.
+  assert.deepEqual(loadedThreadRecords(stalePages, undefined), [])
+})
+
+test("contiguous chained older pages with matching beforeId cursors are kept in ascending order", () => {
+  const pages: ThreadHistoryWindow[] = [
+    { records: [record(1, "input"), record(2, "activity")], hasOlder: false, beforeId: 5 },
+    { records: [record(5, "input"), record(6, "tool_output")], hasOlder: true, beforeId: 9 },
+  ]
+  const live: ThreadHistoryWindow = { records: [record(9, "input"), record(12, "activity")], hasOlder: true }
+  assert.equal(contiguousOlderPages(pages, live).length, 2)
+  assert.deepEqual(loadedThreadRecords(pages, live).map((item) => item.id), [1, 2, 5, 6, 9, 12])
+
+  // If the older of two pages has a broken beforeId link, only the contiguous tail page survives.
+  const brokenChain: ThreadHistoryWindow[] = [
+    { records: [record(1, "input")], hasOlder: false, beforeId: 3 },
+    { records: [record(5, "input"), record(6, "tool_output")], hasOlder: true, beforeId: 9 },
+  ]
+  assert.deepEqual(loadedThreadRecords(brokenChain, live).map((item) => item.id), [5, 6, 9, 12])
+})
+
+test("prependHistoryPage prepends only when before still matches the live window oldest record", () => {
+  const live: ThreadHistoryWindow = { records: [record(100, "input"), record(105, "activity")], hasOlder: true }
+  const page: ThreadHistoryWindow = { records: [record(50, "input"), record(60, "activity")], hasOlder: false }
+  const merged = prependHistoryPage(live, 100, page)
+  assert.deepEqual(merged?.records.map((item) => item.id), [50, 60, 100, 105])
+  assert.equal(merged?.hasOlder, false)
+
+  // A duplicate or stale prepend with an outdated cursor is ignored instead of duplicating or creating a gap.
+  const duplicate = prependHistoryPage(merged, 100, page)
+  assert.equal(duplicate, merged)
+  assert.equal(prependHistoryPage(undefined, 100, page), undefined)
+})
+
+test("pollThreadHistory preserves an older page prepended while an incremental poll is in flight", async () => {
+  let cached: ThreadHistoryWindow = { records: [record(100, "input"), record(105, "activity")], hasOlder: true }
+  const polled = await pollThreadHistory(
+    () => cached,
+    async () => { throw new Error("should not reload tail") },
+    async (after) => {
+      assert.equal(after, 105)
+      // Simulate user clicking "Load earlier" while fetchAfter(105) is in flight.
+      cached = prependHistoryPage(cached, 100, {
+        records: [record(50, "input"), record(60, "activity")],
+        hasOlder: false,
+      })!
+      return [record(105, "activity"), record(110, "tool_output")]
+    },
+  )
+  assert.deepEqual(polled.records.map((item) => item.id), [50, 60, 100, 105, 110])
+  assert.equal(polled.hasOlder, false)
 })

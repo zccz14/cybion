@@ -77,7 +77,7 @@ import { parseThreadListFilters, serializeThreadListFilters, type ThreadListFilt
 import { historyPayloadObject, historyPayloadText, type AudioTranscriptionFunctionCall } from "@zccz14/cybion-components/internal"
 import { formatBytes } from "@zccz14/cybion-components/internal"
 import { formattedTime } from "@zccz14/cybion-components/internal"
-import { type HistoryRecord, type ThreadHistoryWindow } from "@zccz14/cybion-components"
+import { type HistoryRecord } from "@zccz14/cybion-components"
 import { type ThreadManualLoadsView } from "@zccz14/cybion-components/internal"
 import { handleChatInputKeyDown } from "@zccz14/cybion-components/internal"
 import { useComposerDraft } from "@zccz14/cybion-components/internal"
@@ -1512,7 +1512,7 @@ function NewThreadPage({ sdk, userId, filters, onFiltersChange }: ThreadListRout
 // sit under the transcript — plus the lookups the record cards resolve.
 const ThreadRouterLink: import("@zccz14/cybion-components").CybionLink = ({ href, ...props }) => <Link to={href} {...props} />
 
-function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: AuthMiniApi; userId: string; olderPages: ThreadHistoryWindow[]; onOlderPage: (id: string, page: ThreadHistoryWindow) => void }) {
+function ThreadConversation({ sdk, userId }: { sdk: AuthMiniApi; userId: string }) {
   const { threadId = "" } = useParams()
   const { t, language } = useUi()
   const location = useLocation()
@@ -1661,8 +1661,6 @@ function ThreadConversation({ sdk, userId, olderPages, onOlderPage }: { sdk: Aut
         onClearFocusRecord={clearFocusRecord}
         onThreadChange={setCurrent}
         onRecordsChange={setRecords}
-        olderPages={olderPages}
-        onOlderPage={onOlderPage}
         loadAudio={loadAudio}
         workers={workers.data}
         manuals={manualLookup}
@@ -1710,18 +1708,11 @@ function ThreadConversationPage({ sdk, userId, filters, onFiltersChange }: Threa
   const navigate = useNavigate()
   const desktop = useIsDesktopLayout()
   const request = useApiRequest(sdk)
-  // Older history pages outlive a Thread switch, so coming back to a Thread still shows the
-  // pages it had already loaded instead of paging them in again.
-  const [olderPagesByThread, setOlderPagesByThread] = useState<Record<string, ThreadHistoryWindow[]>>({})
-  const olderPages = useMemo(() => olderPagesByThread[threadId] ?? [], [olderPagesByThread, threadId])
-  const rememberOlderPage = useCallback((id: string, page: ThreadHistoryWindow) => {
-    setOlderPagesByThread((current) => ({ ...current, [id]: [page, ...(current[id] ?? [])] }))
-  }, [])
   return <main className="flex h-full flex-col lg:flex-row">
     {desktop && <aside className="border-b bg-sidebar/40 p-3 lg:w-64 lg:shrink-0 lg:border-b-0 lg:border-r">
       <ThreadListPane layout="sidebar" sessionId={sdk.session.getState().sessionId} request={request} language={language} filters={filters} onFiltersChange={onFiltersChange} onCreate={() => navigate({ pathname: "/threads", search: location.search })} />
     </aside>}
-    <ThreadConversation key={threadId} sdk={sdk} userId={userId} olderPages={olderPages} onOlderPage={rememberOlderPage} />
+    <ThreadConversation key={threadId} sdk={sdk} userId={userId} />
   </main>
 }
 
