@@ -454,10 +454,29 @@
     {
       "type": "function",
       "name": "compact_context",
-      "description": "Shrink this Thread's context into a checkpoint and keep working in the same turn: the controller replaces the conversation so far with a validated checkpoint, and the next request of this same turn starts from it. Use it when the budget line says the context is running low — it is the alternative to ending the turn, and a Thread must not trade a small piece of work for a stop. It takes no arguments because the compaction pass writes what must survive; every original record stays readable afterwards. A compaction costs an inference, so call it when the context is actually short, not to tidy up.",
+      "description": "Shrink this Thread's context into a checkpoint and keep working in the same turn: the controller replaces the conversation so far with a validated checkpoint, and the next request of this same turn starts from it. Use it when the budget line says the context is running low — it is the alternative to ending the turn, and a Thread must not trade a small piece of work for a stop. It takes no arguments because the compaction pass writes what must survive; every original record stays readable afterwards via read_history_record. A compaction costs an inference, so call it when the context is actually short, not to tidy up.",
       "parameters": {
         "type": "object",
         "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "function",
+      "name": "read_history_record",
+      "description": "Read one complete durable history record by its exact positive integer `record_id` (the `#id` referenced in checkpoints, history, or Archive). Returns `id`, `thread_id`, `kind`, the full stored `payload` text verbatim (keeping any object references like `image_ref`/`result_ref` intact rather than expanding inline media), and `created_at` (Unix seconds). Ordinary Threads can only read records belonging to themselves; a Thread with workspace control enabled can read any record in this account.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Exact positive integer id of the history_records row to read (for example 42 for record #42)."
+          }
+        },
+        "required": [
+          "record_id"
+        ],
         "additionalProperties": false
       }
     },

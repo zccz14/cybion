@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { groupThreadHistory, inFlightCallIds, newestRecordId, oldestRecordId, recordInFlight, type HistoryRecord } from "../src/lib/thread-history"
+import { cybionToolFunctionCall } from "../src/lib/history-payload"
 import { pendingResponseRecords } from "../src/lib/thread-response"
 
 const record = (id: number, kind: HistoryRecord["kind"], payload: unknown): HistoryRecord => ({
@@ -69,5 +70,13 @@ describe("thread history", () => {
     expect(entries.map((entry) => entry.type)).toEqual(["message", "message", "process", "message"])
     const folded = entries[2]
     expect(folded.type === "process" ? folded.records.map((item) => item.id) : []).toEqual([3])
+  })
+
+  it("parses read_history_record calls only for positive safe integer record_id", () => {
+    expect(cybionToolFunctionCall({ type: "function_call", name: "read_history_record", arguments: '{"record_id":42}' })).toEqual({ tool: "read_history_record", recordId: 42 })
+    expect(cybionToolFunctionCall({ type: "function_call", name: "read_history_record", arguments: '{"record_id":0}' })).toBeNull()
+    expect(cybionToolFunctionCall({ type: "function_call", name: "read_history_record", arguments: '{"record_id":-3}' })).toBeNull()
+    expect(cybionToolFunctionCall({ type: "function_call", name: "read_history_record", arguments: '{"record_id":1.5}' })).toBeNull()
+    expect(cybionToolFunctionCall({ type: "function_call", name: "read_history_record", arguments: '{"record_id":"42"}' })).toBeNull()
   })
 })

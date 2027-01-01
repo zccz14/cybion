@@ -8,13 +8,13 @@ const copy = {
     listManuals: "List manuals", listPresets: "List Thread presets", listWorkers: "List Workers", loadManual: "Load manual", unloadManual: "Unload manual", writeManual: "Edit manual", createManual: "Create manual", parent: "Parent", movedToTrash: "Moved to trash", listMachines: "List Ultimate Machines",
     getMachine: "Read Ultimate Machine", updateMachine: "Update Ultimate Machine", createMachine: "Create Ultimate Machine", deleteMachine: "Delete Ultimate Machine",
     name: "Name", worker: "Worker", interval: "Interval", state: "State", enabled: "Enabled", paused: "Paused", command: "Command", intent: "Intent",
-    addNotes: "Add notes", crossOutNotes: "Cross out notes", blockThread: "Block the Thread", signThreadToken: "Sign a Thread token", compactContext: "Checkpoint the context", createThread: "Subcontract a Thread", listBranch: "Read the branch", waitThread: "Wait for a child Thread", controlThread: "Steer a Thread", listWorkspaceThreads: "List workspace Threads", readThread: "Read a Thread",
+    addNotes: "Add notes", crossOutNotes: "Cross out notes", blockThread: "Block the Thread", signThreadToken: "Sign a Thread token", compactContext: "Checkpoint the context", readHistoryRecord: "Read history record", createThread: "Subcontract a Thread", listBranch: "Read the branch", waitThread: "Wait for a child Thread", controlThread: "Steer a Thread", listWorkspaceThreads: "List workspace Threads", readThread: "Read a Thread",
   },
   zh: {
     listManuals: "列出手册", listPresets: "列出线程预设", listWorkers: "列出 Worker", loadManual: "加载手册", unloadManual: "卸载手册", writeManual: "编辑手册", createManual: "新建手册", parent: "父级", movedToTrash: "已移入回收站", listMachines: "列出终极机器",
     getMachine: "读取终极机器", updateMachine: "更新终极机器", createMachine: "创建终极机器", deleteMachine: "删除终极机器",
     name: "名称", worker: "Worker", interval: "间隔", state: "状态", enabled: "启用", paused: "已暂停", command: "命令", intent: "意图",
-    addNotes: "添加便签", crossOutNotes: "划掉便签", blockThread: "标记受阻", signThreadToken: "签发 Thread 令牌", compactContext: "压缩上下文", createThread: "分包一个线程", listBranch: "查看分支", waitThread: "等待子线程", controlThread: "操控线程", listWorkspaceThreads: "列出工作区线程", readThread: "读取线程消息",
+    addNotes: "添加便签", crossOutNotes: "划掉便签", blockThread: "标记受阻", signThreadToken: "签发 Thread 令牌", compactContext: "压缩上下文", readHistoryRecord: "读取历史记录", createThread: "分包一个线程", listBranch: "查看分支", waitThread: "等待子线程", controlThread: "操控线程", listWorkspaceThreads: "列出工作区线程", readThread: "读取线程消息",
   },
 } as const
 
@@ -51,6 +51,7 @@ export function CybionToolCall({ language, call, workers, manuals, time, childre
       case "block_thread": return text.blockThread
       case "create_thread_token": return text.signThreadToken
       case "compact_context": return text.compactContext
+      case "read_history_record": return text.readHistoryRecord
       case "create_thread": return text.createThread
       case "list_thread_tree": return text.listBranch
       case "wait_for_thread": return text.waitThread
@@ -130,6 +131,8 @@ function CybionToolDetail({ language, call, workers, manuals }: {
     case "control_thread":
     case "list_workspace_threads":
       return null
+    case "read_history_record":
+      return <Link className="mt-2 block w-fit font-mono text-xs text-muted-foreground hover:underline" href={`/archive?id=${call.recordId}`}>#{call.recordId}</Link>
     case "read_thread":
       return <Link className="mt-2 block w-fit font-mono text-xs text-muted-foreground hover:underline" href={`/threads/${encodeURIComponent(call.threadId)}`}>{call.threadId}</Link>
     case "cybion_set_ultimate_machine": {

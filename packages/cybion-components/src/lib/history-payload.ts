@@ -484,6 +484,7 @@ export type CybionToolFunctionCall =
   | { tool: "block_thread" }
   | { tool: "create_thread_token" }
   | { tool: "compact_context" }
+  | { tool: "read_history_record"; recordId: number }
   | { tool: "create_thread"; title: string | null; budgetUsd: number | null }
   | { tool: "list_thread_tree" }
   | { tool: "wait_for_thread"; threadIds: string[] }
@@ -539,6 +540,10 @@ export function cybionToolFunctionCall(payload: unknown): CybionToolFunctionCall
       return { tool: "create_thread_token" }
     case "compact_context":
       return { tool: "compact_context" }
+    case "read_history_record": {
+      const recordId = typeof args.record_id === "number" && Number.isSafeInteger(args.record_id) && args.record_id >= 1 ? args.record_id : null
+      return recordId === null ? null : { tool: "read_history_record", recordId }
+    }
     case "create_thread":
       return {
         tool: "create_thread",
